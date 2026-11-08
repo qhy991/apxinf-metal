@@ -383,6 +383,12 @@ Serve browser clients from the same origin, or place a reverse proxy in front of
 These routes implement the declared subset only.
 They do not establish compatibility with the OpenAI Responses API or every Anthropic extension.
 
+Anthropic Messages requests may carry system instructions either in the top-level
+`system` field or as `role: "system"` entries inside `messages` (current Claude Code
+releases use the latter). The gateway merges both forms, in order, into the single
+system prompt that the serial worker renders. Other message roles remain limited to
+`user` and `assistant`.
+
 The request body limit is 1000000 bytes.
 The decoder rejects duplicate JSON keys, excessive nesting, and integers outside the safe-integer range.
 The gateway checks the complete normalized input before queue admission.

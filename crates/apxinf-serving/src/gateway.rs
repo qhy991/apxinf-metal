@@ -810,9 +810,10 @@ fn normalize(
         }
     }
     let mut messages = Vec::new();
-    if let Some(system) = value.get("system") {
-        messages.push(json!({"role":"system","content":content_text(system)?}));
-    }
+    let mut system_text = match value.get("system") {
+        Some(system) => Some(content_text(system)?),
+        None => None,
+    };
     for message in array(&value["messages"], "Messages")? {
         if api == Api::OpenAi {
             unknown(
@@ -943,6 +944,17 @@ fn normalize(
         }
         unknown(message, &["role", "content"], "Message")?;
         let role = text(&message["role"], "Message role")?;
+        if role == "system" {
+            // Newer Anthropic clients (for example Claude Code) can place
+            // system instructions in the messages array. Merge them into the
+            // single system message that the serial worker renders.
+            let extra = content_text(&message["content"])?;
+            system_text = Some(match system_text {
+                Some(existing) if !existing.is_empty() => existing + "\n\n" + &extra,
+                _ => extra,
+            });
+            continue;
+        }
         if role != "user" && role != "assistant" {
             return Err(ApiError::invalid(
                 "Messages require user or assistant roles.",
@@ -1031,6 +1043,9 @@ fn normalize(
             }
             messages.push(normalized);
         }
+    }
+    if let Some(system) = system_text {
+        messages.insert(0, json!({"role":"system","content":system}));
     }
     if messages.is_empty() || messages.len() > 256 {
         return Err(ApiError::invalid(
@@ -2401,6 +2416,43 @@ mod tests {
             request.messages[1],
             json!({"role": "tool", "tool_call_id": "call-a", "content": "file text"})
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_system_messages_merge_into_the_rendered_system_prompt() {
+        let (service, _) = gateway_test_service();
+        let value = json!({
+            "model": "test-model", "max_tokens": 4,
+            "system": [{"type": "text", "text": "Top level."}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Question."}]},
+                {"role": "system", "content": [{"type": "text", "text": "Inline system instructions."}]},
+                {"role": "user", "content": "Follow up."}
+            ]
+        });
+        let (request, _) = normalize(&value, Api::Anthropic, false, &service).unwrap();
+        assert_eq!(
+            request.messages[0],
+            json!({"role": "system", "content": "Top level.\n\nInline system instructions."})
+        );
+        assert_eq!(request.messages.len(), 3);
+        assert_eq!(request.messages[1]["content"], "Question.");
+        assert_eq!(request.messages[2]["content"], "Follow up.");
+    }
+
+    #[tokio::test]
+    async fn anthropic_string_system_message_without_a_top_level_prompt_renders_once() {
+        let (service, _) = gateway_test_service();
+        let value = json!({
+            "model": "test-model", "max_tokens": 4,
+            "messages": [
+                {"role": "system", "content": "Only inline."},
+                {"role": "user", "content": "Question."}
+            ]
+        });
+        let (request, _) = normalize(&value, Api::Anthropic, false, &service).unwrap();
+        assert_eq!(request.messages[0], json!({"role": "system", "content": "Only inline."}));
+        assert_eq!(request.messages.len(), 2);
     }
 
     #[tokio::test]
