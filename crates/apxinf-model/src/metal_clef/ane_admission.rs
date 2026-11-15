@@ -309,6 +309,40 @@ impl<'a> Admission<'a> {
                 && function.operations.len() == self.operations.len(),
             "unsupported compiled graph rewrite",
         )?;
+        if std::env::var_os("APXINF_CLEF_PLAN_TRACE").is_some() {
+            let runtime = self
+                .operations
+                .iter()
+                .zip(&self.kinds)
+                .zip(&function.operations)
+                .enumerate()
+                .filter(|(_, ((_, kind), _))| matches!(kind, RowKind::Runtime))
+                .map(|(index, ((source, _), compiled))| {
+                    let usage = compiled.usage.as_ref();
+                    let preferred = usage
+                        .and_then(|usage| usage.preferred.as_ref())
+                        .map(|device| format!("{:?}", device.kind))
+                        .unwrap_or_else(|| "none".into());
+                    let supported = usage
+                        .map(|usage| {
+                            usage
+                                .supported
+                                .iter()
+                                .map(|device| format!("{:?}", device.kind))
+                                .collect::<Vec<_>>()
+                                .join("+")
+                        })
+                        .unwrap_or_default();
+                    format!("    #{index} {:?} preferred={preferred} supported=[{supported}]", source.r#type)
+                })
+                .collect::<Vec<_>>();
+            eprintln!(
+                "Clef plan trace: {} runtime ops (of {} total)\n{}",
+                runtime.len(),
+                self.operations.len(),
+                runtime.join("\n")
+            );
+        }
         for (index, ((source, kind), compiled)) in self
             .operations
             .iter()
@@ -366,21 +400,41 @@ impl<'a> Admission<'a> {
                 }
             }
             if matches!(kind, RowKind::Runtime) {
-                let usage = compiled
-                    .usage
+                let usage = compiled.usage.as_ref().ok_or_else(|| {
+                    Error::Other(format!(
+                        "Clef runtime placement is unknown for operation #{index} {:?}                          (inputs {:?}, outputs {:?})",
+                        source.r#type,
+                        source.inputs.keys().collect::<Vec<_>>(),
+                        source.outputs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+                    ))
+                })?;
+                let preferred_ane = usage
+                    .preferred
                     .as_ref()
-                    .ok_or(Error::Contract("Clef runtime placement is unknown"))?;
-                check(
-                    usage
+                    .is_some_and(|device| device.kind == ComputeDeviceKind::NeuralEngine);
+                let supported_ane = usage
+                    .supported
+                    .iter()
+                    .any(|device| device.kind == ComputeDeviceKind::NeuralEngine);
+                if !(preferred_ane && supported_ane) {
+                    let preferred = usage
                         .preferred
                         .as_ref()
-                        .is_some_and(|device| device.kind == ComputeDeviceKind::NeuralEngine)
-                        && usage
-                            .supported
-                            .iter()
-                            .any(|device| device.kind == ComputeDeviceKind::NeuralEngine),
-                    "runtime operation is not ANE-preferred and supported",
-                )?;
+                        .map(|device| format!("{:?}", device.kind))
+                        .unwrap_or_else(|| "none".into());
+                    let supported = usage
+                        .supported
+                        .iter()
+                        .map(|device| format!("{:?}", device.kind))
+                        .collect::<Vec<_>>()
+                        .join("+");
+                    return Err(Error::Other(format!(
+                        "runtime operation #{index} {:?} is not ANE-preferred and supported                          (preferred={preferred}, supported=[{supported}],                          inputs {:?}, outputs {:?})",
+                        source.r#type,
+                        source.inputs.keys().collect::<Vec<_>>(),
+                        source.outputs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+                    )));
+                }
             }
         }
         Ok(())

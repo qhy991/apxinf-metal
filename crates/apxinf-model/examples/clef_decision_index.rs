@@ -76,6 +76,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_started = Instant::now();
     let options = LoadOptions {
         model_name: Some("clef".into()),
+        // Optional composition override for probes: `auto`/`reference`/
+        // `gpu-ane-columns`/`gpu-ane-neurons`. Unset keeps `auto`.
+        model_variant: std::env::var("APXINF_CLEF_VARIANT")
+            .ok()
+            .filter(|value| !value.is_empty()),
         ..LoadOptions::default()
     };
     let mut model = AutoModel::load_model(Device::Metal(0), model_dir, &options)?;

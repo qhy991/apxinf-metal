@@ -14,6 +14,19 @@ use apxinf_coreml::{ComputeUnits, Model, Operand, Package, ProgramBuilder, Progr
 use apxinf_mlx::{Array, MlxDType, Stream};
 use half::f16;
 
+/// How long to wait for Core ML's compute-plan inspection. 60 s is enough on the
+/// qualified M1 Pro/M4; a newly enabled architecture can raise it without a
+/// rebuild. Values outside 1-900 fall back to the 60 s default.
+fn plan_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        std::env::var("APXINF_COREML_PLAN_TIMEOUT_S")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|seconds| (1..=900).contains(seconds))
+            .unwrap_or(60),
+    )
+}
+
 /// Hidden width and MLP width of the only geometry this split was built for.
 const HIDDEN: usize = 4096;
 const INTERMEDIATE: usize = 12288;
@@ -560,7 +573,7 @@ impl AneMlp {
             model: cache.load_with_placement(
                 package,
                 ComputeUnits::CpuAndNeuralEngine,
-                std::time::Duration::from_secs(60),
+                plan_timeout(),
                 |facts| admission.check(facts),
             )?,
             tile,
