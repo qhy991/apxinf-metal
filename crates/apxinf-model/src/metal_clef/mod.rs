@@ -31,9 +31,14 @@ pub struct ClefRunner {
 }
 
 /// MLX architectures where the optimized GPU composition passed its quality
-/// and paired latency gates: the M1 Pro (2026-10-17). `auto` uses the
-/// reference composition everywhere else.
-const GPU_QUALIFIED_ARCHITECTURES: &[&str] = &["applegpu_g13s"];
+/// and paired latency gates: the M1 Pro (2026-10-17) and the M2 (2026-11-05).
+/// `auto` uses the reference composition everywhere else.
+///
+/// The M2 admission is a parity check on the Mario demo's three crops, not the
+/// full campaign gate: on `applegpu_g14g` the GPU composition answers within
+/// max|dp| = 0.0024 of the reference composition (gate 0.035). The Neural
+/// Engine compositions stay unqualified on the M2, so `auto` still refuses them.
+const GPU_QUALIFIED_ARCHITECTURES: &[&str] = &["applegpu_g13s", "applegpu_g14g"];
 
 /// Device-independent option admission, checked before the checkpoint is read.
 /// Returns the requested composition; `None` is `auto`, which picks the
@@ -253,10 +258,13 @@ mod tests {
     fn auto_runs_the_gpu_composition_only_on_qualified_architectures() {
         assert_eq!(select(None, "applegpu_g13s"), Composition::Gpu);
         assert_eq!(select(None, "applegpu_g16g"), Composition::Reference);
-        for other in ["applegpu_g14g", "applegpu_g13g", ""] {
+        // The M2 is GPU-qualified but must never pick a Neural Engine
+        // composition it has not passed gates on.
+        assert_eq!(select(None, "applegpu_g14g"), Composition::Gpu);
+        for other in ["applegpu_g13g", ""] {
             assert_eq!(select(None, other), Composition::Reference, "{other}");
         }
-        for architecture in ["applegpu_g13s", "applegpu_g16g"] {
+        for architecture in ["applegpu_g13s", "applegpu_g14g", "applegpu_g16g"] {
             assert_eq!(
                 select(Some(Composition::Reference), architecture),
                 Composition::Reference
