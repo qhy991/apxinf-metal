@@ -120,3 +120,29 @@ APXINF_COREML_CACHE=/tmp/m2neu \
 | `APXINF_CLEF_PLAN_TRACE=1` | 打印每个运行时算子的 preferred/supported 设备 |
 | `APXINF_CLEF_VARIANT` | 示例驱动的组合覆盖（`auto`/`reference`/`gpu-ane-columns`/`gpu-ane-neurons`） |
 | admission 错误 | 现在会带 op 序号、MIL 算子名、preferred/supported 与输入输出名，便于定位 |
+
+## 配对测量（2026-11-16，`main` 代码，release 驱动）
+
+同一行文本请求（`Is this urgent?`，一个 Noul），GPU 组合 3 次、neuron ANE 组合 3 次：
+
+| 项 | GPU 组合（`auto`） | neuron ANE（`gpu-ane-neurons`） |
+| --- | --- | --- |
+| 加载 | 12.1 s | **未完成**：32/32 个程序在约 41 分钟内编译完，进程在 `ready` 前退出，stderr 没有错误 |
+| 请求 | 16.5 / 7.5 / 8.1 s | — |
+| `noul` | 0.0680404（三次一致） | — |
+| 峰值内存 | 5.63 GiB | 未到 ready（M1 Pro 上同一组合记录 8.68 GiB） |
+
+## 与 M1 Pro、M4 的对照
+
+| 机器 | 组合 | 加载 | 完整请求 | 判定 |
+| --- | --- | --- | --- | --- |
+| M1 Pro | GPU + ANE 列切分 | 每层秒级（32 程序） | 2790 ms，对 GPU-only 3603 ms = **1.29×** | KEEP，已资格 |
+| M4 | GPU + ANE 神经元 | 93–130 s | 每层 1.1–1.3 ms/512 tok | KEEP，已资格 |
+| M2 | GPU + ANE 列切分 | **28.9 min** | 30–94 s，对 GPU 5.5 s | NOT-WORTH |
+| M2 | GPU + ANE 神经元 | **> 41 min 仍未 ready** | 未测到 | NOT-WORTH |
+
+结论不变，但依据更硬：M2 的瓶颈不是 ANE 吞吐（单层 7.63 TF/s 的记录仍在
+`doc/coreml-ane.md`），而是每层的 Core ML plan 检查/编排成本比 M1 Pro 与 M4 高 1–2 个数量级；
+再加上 16 GB 机器上 neuron 组合峰值接近 M1 Pro 的 8.68 GB，可能根本到不了 `ready`。
+M2 保持 GPU-only；要重开，先解决 plan 检查的摊销（多层合一的 program 或持久化 placement facts），
+并把内存余量算进去。
