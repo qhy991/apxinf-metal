@@ -38,6 +38,8 @@ Qwen3.8-27B-NVFP4 is a text LLM behind `LlmTrait` with the same
 - [model-port-workflow](../skills/model-port-workflow/SKILL.md): a complete new-family port, including module ownership, registration, public integration and GPU evidence.
 - [analyze-model-impl](../skills/analyze-model-impl/SKILL.md): trace the selected implementation from model/runner through actual backend calls; source inspection alone is not a benchmark.
 - [l3-reference-testing](../skills/l3-reference-testing/SKILL.md): independent numerical tests for `apxinf-cuda-new` L3 semantics/candidates; these are separate from current PI0.5 backend and model-level acceptance.
+- [perf-verdict-gate](../skills/perf-verdict-gate/SKILL.md): pre-declared gates, arm-actuation and artifact identity, attribution arithmetic, and dated supersession for performance/quality verdicts and default changes (see also [when an optimization transfers](optimization-transfer-rules.md)).
+- [rework-retro](../skills/rework-retro/SKILL.md): reconstruct a period of bugs, reverts and repeated edits into shared root causes, then give each prevention exactly one owner; `scripts/retro_scan.py` collects the git evidence it starts from.
 
 Skills resolve these documents from the checkout/worktree being modified,
 even when installed globally through a symlink to another branch. Repository

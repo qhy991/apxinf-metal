@@ -223,14 +223,17 @@ So the quantization does **not** degrade intelligibility; if anything the W8 arm
 better, which is sampling noise, not an improvement. The earlier per-code agreement of 7–10 % was a red
 herring: different codec codes produced *different but equally intelligible* speech.
 
-**Why it is still not the default.** Quantizing 231 projections (35 predictor + 196 talker) at load costs
-seconds — a one-shot CLI invocation goes from ~6 s to ~17 s and up on a loaded host. That is a real
-regression for the CLI shape and the right answer is not a default flip but one of:
+**Why it was not the default.** *Superseded 2026-11-14 by
+[Predictor W8 is the default](#predictor-w8-is-the-default-2026-11-14); kept for the record because the
+objection below is the example the verdict discipline is written against.* Quantizing 231 projections
+(35 predictor + 196 talker) at load costs seconds — a one-shot CLI invocation goes from ~6 s to ~17 s and
+up on a loaded host. That is a real regression for the CLI shape and the right answer is not a default
+flip but one of:
 
 1. pre-quantize once and cache the copies as an artifact next to the checkpoint, or
 2. enable by default only in the resident/server shape where the cost is paid once.
 
-Until then `APXINF_TTS_W8_PREDICTOR=1 APXINF_TTS_W8_TALKER=1` stays the explicit opt-in, and the speed it
+Until then `APXINF_TTS_W8_PREDICTOR=1 APXINF_TTS_W8_TALKER=1` was the explicit opt-in, and the speed it
 buys remains what was measured: **RTF 0.90 → 0.77 (predictor) and → 0.64 (both)**.
 
 Note on measurement hygiene: the load-time comparison above was taken while another measurement campaign

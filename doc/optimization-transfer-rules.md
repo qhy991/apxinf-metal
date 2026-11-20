@@ -71,6 +71,16 @@ skeleton's implied dispatch share is below ~10 % of the token, fusion will hide 
 4. Revert when it does not pay. A rejected direction ships as a measurement in the line's document,
    never as dead code on `main`.
 
+## Recording the verdict
+
+The rules above say what to measure; the ledger still has to be readable months later. Write the
+verdict with a pre-declared gate, the artifact identity and host state of the run, the paired arms, and
+a `Supersedes:` link when it replaces an earlier claim — and amend a wrong claim in place with a date
+instead of appending a section that contradicts it. The full protocol, including the actuation check
+(two arms producing identical output are usually one arm), is in
+[perf-verdict-gate](../skills/perf-verdict-gate/SKILL.md); the mandatory part is summarized in
+[AGENTS.md](../AGENTS.md#claiming-a-performance-or-quality-result).
+
 ## Host noise comes from the desktop session, not from throttling
 
 The TTS line spent a day treating its own variance as thermal: the same configuration read RTF 0.83 to
