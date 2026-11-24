@@ -46,8 +46,8 @@ use apxinf_model::tts_trait::{
 };
 use apxinf_model::{
     AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ImageLayout, LoadOptions,
-    LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer, SyntheticWeights,
-    VisionObservation, VlaContract, VlaMetadata, VlaRequest,
+    LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer,
+    SyntheticWeights, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
 };
 use apxinf_tokenizer::{SentencePieceTokenizer as NativeSentencePiece, Tokenizer as NativeHf};
 
@@ -2287,6 +2287,19 @@ impl ModelRunner {
     fn initial_latent_shape(&self) -> PyResult<Vec<usize>> {
         Ok(self.model.vla().map_err(runtime_err)?.initial_latent_shape())
     }
+
+    /// Execution path the runtime is actually on: `"unprepared"`, `"eager"`,
+    /// `"graph"`, `"invalidated"` or `"runtime-managed"`.
+    ///
+    /// Ask after a run, not after loading: the plan is built on first use. A
+    /// `"eager"` here after asking for `"require-graph"` cannot happen - that
+    /// combination fails the run - while after `"prefer-graph"` it means the
+    /// capture fell back.
+    #[getter]
+    fn execution_mode(&self) -> PyResult<&'static str> {
+        Ok(self.model.vla().map_err(runtime_err)?.execution_mode())
+    }
+
     #[getter]
     fn action_dim(&self) -> usize {
         self.action_shape()[1]

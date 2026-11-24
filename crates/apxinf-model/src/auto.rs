@@ -22,7 +22,9 @@ use crate::pi05::Pi05Config;
 use crate::profiling::GenerationProfile;
 use crate::registry;
 use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
-use crate::vla::{Action, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime};
+use crate::vla::{
+    Action, ExecutionPolicy, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime,
+};
 
 /// User-level precision policy. Hardware/tactic dispatch remains in kernels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +56,9 @@ pub struct LoadOptions {
     pub model_variant: Option<String>,
     /// Legacy selection for model families not yet migrated to model_variant.
     pub precision: ModelPrecision,
+    /// How a VLA runtime that owns implicit plans should build them. `None`
+    /// keeps the family's own default (PI0.5 runs `PreferGraph`).
+    pub execution_policy: Option<ExecutionPolicy>,
     /// Optional text-model weight dtype. `None` preserves checkpoint dtype
     /// (except CPU backends, which currently require f32).
     pub text_weight_dtype: Option<DType>,
@@ -61,7 +66,7 @@ pub struct LoadOptions {
     /// For cuda-new, override the recipe directory. None uses the shared
     /// hardware/toolkit tuning directory; legacy JSON records are not loaded.
     pub tuning_path: Option<PathBuf>,
-    /// PI0.5 BF16/FP8: maximum extra bytes for language gate/up layout copies.
+    /// CUDA PI0.5 BF16/FP8: maximum extra bytes for language gate/up layout copies.
     /// None permits one extra live layout per weight for concurrent consumers.
     /// Copies die with their last execution/graph; retired bases can transition
     /// in place. Some(0) fixes canonical without additional copies.
@@ -586,6 +591,7 @@ impl AutoModel {
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
+            // Metal owns its own admission below; CPU has no registry suffix.
             Device::Metal(_) | Device::Cpu => None,
         };
 
@@ -785,13 +791,18 @@ fn hip_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::hip_pi05::Confi
     }
 }
 
+/// The family a backend-qualified name refers to: `pi05-hip` is `pi05`.
+///
+/// The qualifier says which backend the caller had in mind; `device` is what
+/// decides, and admission is only asked whether the *family* supports variants.
+/// Stripping it here is what lets a family listed once admit `<family>`,
+/// `<family>-cuda`, `<family>-hip` and `<family>-mlx`, so a
+/// family that grows a port on another backend needs no entry — or edit — here.
 fn family_name(model_name: &str) -> &str {
-    for suffix in ["-cuda", "-hip", "-cpu", "-mlx"] {
-        if let Some(stem) = model_name.strip_suffix(suffix) {
-            return stem;
-        }
-    }
-    model_name
+    ["-cuda", "-hip", "-mlx"]
+        .iter()
+        .find_map(|suffix| model_name.strip_suffix(suffix))
+        .unwrap_or(model_name)
 }
 
 // Admission only: supported variant names and precision semantics are owned by
@@ -963,8 +974,7 @@ mod tests {
     }
 
     #[test]
-    fn metal_variant_admission_is_family_and_device_specific() {
-        // Metal defers to the registered family factory; other devices keep the list.
+    fn metal_admission_defers_to_the_registered_factory() {
         for name in [
             "qwen3",
             "metal_qwen3",
@@ -1005,6 +1015,18 @@ mod tests {
         }
     }
 
+    /// A backend qualifier names the backend the caller meant, not a different
+    /// family: admission answers for the family, on every device it can name.
+    #[test]
+    fn a_backend_qualifier_does_not_decide_admission() {
+        for name in ["pi05", "pi05-cuda", "pi05-hip", "pi05-mlx"] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+            assert!(supports_model_variant(name, Device::Hip(0)), "{name}");
+        }
+        // The qualifier does not invent a family that has no variants either.
+        assert!(!supports_model_variant("llama-mlx", Device::Cpu));
+    }
+
     /// Cosmos Policy answers under both the family name and the name it
     /// registers its factory as, and `cosmos-policy-cuda` reaches it through
     /// the stripped qualifier rather than an entry of its own.
@@ -1016,12 +1038,12 @@ mod tests {
     }
 
     /// `Pi05Policy.from_pretrained(model_name="pi05-hip")` always sends a
-    /// model_variant (`"auto"` by default). Both must pass admission and reach
-    /// the PI0.5 loader; here that loader then fails for lack of a device or a
+    /// model_variant (`"auto"` by default). It must pass admission and reach the
+    /// PI0.5 loader; here that loader then fails for lack of a device or a
     /// checkpoint, which is fine — only the admission rejection is the bug.
     #[test]
-    fn pi05_hip_alias_admits_auto_and_bf16_model_variants() {
-        let path = temporary_directory("pi05-hip-admission");
+    fn pi05_backend_aliases_admit_auto_and_bf16_model_variants() {
+        let path = temporary_directory("pi05-alias-admission");
         for variant in ["auto", "bf16"] {
             let options = LoadOptions {
                 model_name: Some("pi05-hip".into()),
@@ -1034,7 +1056,8 @@ mod tests {
             };
             assert!(
                 !error.contains("does not yet support model_variant"),
-                "model_variant={variant} was rejected before the PI0.5 loader: {error}"
+                "model_name=pi05-hip model_variant={variant} was rejected before the PI0.5 \
+                 loader: {error}"
             );
         }
         std::fs::remove_dir_all(path).unwrap();

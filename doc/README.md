@@ -64,7 +64,6 @@ mkdir -p ~/.agents/skills && ln -s "$(pwd)/skills/finish-work-session" ~/.agents
 
 Then say "finish this session", or invoke `/finish-work-session` (Claude Code) or `$finish-work-session` (Codex). The helper also runs directly with
 `python3 skills/finish-work-session/scripts/session_usage.py --agent claude-code` (or `--agent codex`). Reports are snapshots of locally recorded usage; running requests and the final reporting response are not included. Save reports under `devlocal/<feat-name>/reports/`.
-
 Skills resolve these documents from the checkout/worktree being modified,
 even when installed globally through a symlink to another branch. Repository
 skills and their linked guides are maintained together; task evidence lives in
