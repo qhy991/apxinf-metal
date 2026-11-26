@@ -92,7 +92,7 @@ extern "C" {
         array: *mut Handle,
     ) -> i32;
     pub fn apx_mlx_safetensors_free(loaded: Handle);
-    pub fn apx_mlx_metal_new(
+    pub fn apx_mlx_metal_new_opts(
         name: *const c_char,
         source: *const c_char,
         header: *const c_char,
@@ -101,10 +101,11 @@ extern "C" {
         outputs: *const *const c_char,
         output_count: usize,
         row_contiguous: i32,
+        atomic_outputs: i32,
         out: *mut Handle,
     ) -> i32;
     pub fn apx_mlx_metal_free(kernel: Handle);
-    pub fn apx_mlx_metal_call(
+    pub fn apx_mlx_metal_call_opts(
         stream: Handle,
         kernel: Handle,
         inputs: *const *const c_void,
@@ -119,6 +120,8 @@ extern "C" {
         template_kinds: *const i32,
         template_values: *const i32,
         template_count: usize,
+        has_init_value: i32,
+        init_value: f32,
         outputs: *mut Handle,
     ) -> i32;
 }

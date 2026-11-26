@@ -21,7 +21,7 @@ pub use quantized::Quantized;
 pub use array::{
     clear_cache, load_safetensors, loaded_library_path, memory_stats, reset_peak_memory,
     runtime_version, set_cache_limit, set_memory_limit, Array, Compiled, MemoryStats, MetalKernel,
-    MlxDType, Stream, StreamCounters, TemplateArg, DEFAULT_CACHE_LIMIT_BYTES,
+    MlxDType, QuantMode, Stream, StreamCounters, TemplateArg, DEFAULT_CACHE_LIMIT_BYTES,
 };
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use backend::{greedy_token_arrays, MlxBackend};
