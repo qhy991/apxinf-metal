@@ -22,7 +22,7 @@ pub(crate) fn create_backend_with_recipe_options(
     recipe_cache_dir: Option<String>,
 ) -> Result<Arc<dyn Backend>> {
     match device {
-        Device::Cpu => Ok(Arc::new(apxinf_core::CpuBackend)),
+        Device::Cpu => Ok(Arc::new(apxinf_cpu::CpuBackend)),
         #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
         Device::Metal(id) => Ok(Arc::new(apxinf_mlx::MlxBackend::new(id)?)),
         #[cfg(not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64")))]
@@ -44,11 +44,8 @@ pub(crate) fn create_backend_with_recipe_options(
 
 /// AMD ROCm/HIP seam.
 ///
-/// Deliberately thin compared to [`cuda`]: models reach this backend only
-/// through `dyn Backend`, so there is no downcast helper. A family that needs
-/// HIP-specific fused kernels would add one here, the same way PI0.5 does for
-/// CUDA — but nothing needs that yet, and adding it before something does would
-/// invite the coupling this backend was built to avoid.
+/// Portable models reach HIP through `dyn Backend`. Native ports such as
+/// `hip_pi05` own their concrete backend imports separately.
 #[cfg(feature = "hip")]
 pub(crate) mod hip {
     use std::sync::Arc;
@@ -58,6 +55,14 @@ pub(crate) mod hip {
     pub(crate) fn create(device_id: usize) -> Result<Arc<dyn Backend>> {
         Ok(Arc::new(apxinf_hip::HipBackend::new(device_id)?))
     }
+}
+
+/// Apple seam. What `profiling::trace` needs from this backend is its marker
+/// module, and it is compiled exactly when Apple is the backend that module
+/// picks.
+#[cfg(all(feature = "mlx-signpost", not(feature = "cuda")))]
+pub(crate) mod mlx {
+    pub(crate) use apxinf_mlx::signpost;
 }
 
 /// Create a backend on the `apxinf-cuda-new` runtime.
@@ -88,8 +93,8 @@ pub(crate) fn create_cuda_new_backend_with_recipe_options(
 
 /// Recover the concrete cuda-new backend from an `Arc<dyn Backend>`.
 ///
-/// Mirrors `cuda::downcast_arc` for families whose executors call the
-/// cuda-new kernel seam directly (π0-FAST).
+/// Used by families whose executors call the cuda-new kernel seam directly
+/// (π0-FAST).
 #[cfg(feature = "cuda")]
 pub(crate) fn downcast_cuda_new_arc(
     backend: Arc<dyn Backend>,

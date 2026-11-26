@@ -247,7 +247,6 @@ impl<'a, M: LlmTrait + ?Sized> SyncTokenSequence<'a, M> {
     ) -> Self {
         Self { model, first: Some(first), sampler: GenerationSampler::Caller(sampler), previous: None, position }
     }
-
 }
 
 impl<M: LlmTrait + ?Sized> TokenSequence for SyncTokenSequence<'_, M> {
@@ -294,6 +293,29 @@ pub trait LlmTrait {
     /// Modalities accepted by [`Self::prefill`]. Text is always supported.
     fn capabilities(&self) -> LlmCapabilities {
         LlmCapabilities::TEXT_ONLY
+    }
+
+    /// Maximum prompt + generation length admitted by the actual runtime.
+    /// Static implementations report allocated KV size; dynamic ones report
+    /// the limit their request allocator can safely satisfy. None means unknown.
+    fn sequence_capacity(&self) -> Option<usize> {
+        self.preparation_status().kv_capacity
+    }
+
+    /// Checkpoint-owned decoded-image contract, independent of transport.
+    fn vision_contract(&self) -> Option<&crate::vision_preprocess::VisionContract> {
+        None
+    }
+
+    fn prepare_images(
+        &self,
+        tokens: &[u32],
+        images: &[crate::vision_preprocess::DecodedImage],
+        max_prompt_tokens: usize,
+    ) -> Result<crate::vision_preprocess::PreparedVision> {
+        self.vision_contract()
+            .ok_or_else(|| Error::Other("model has no decoded-image contract".into()))?
+            .prepare(tokens, images, max_prompt_tokens)
     }
 
     /// Inspect family-owned preparation without performing compilation, changing
@@ -573,6 +595,13 @@ fn generation_sampling_spec<M: LlmTrait + ?Sized>(
         .len()
         .checked_add(options.max_new_tokens)
         .ok_or_else(|| Error::Other("generation sequence length overflow".into()))?;
+    if let Some(limit) = model.sequence_capacity() {
+        if capacity > limit {
+            return Err(Error::Other(format!(
+                "prompt + generation requires {capacity} tokens; runtime KV capacity is {limit}"
+            )));
+        }
+    }
     Ok(TokenSamplingSpec {
         vocab_size: model.vocab_size(),
         max_sequence_len: capacity,
