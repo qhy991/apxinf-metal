@@ -59,3 +59,11 @@ pub use rms_norm_add::RmsNormAdd;
 pub mod qmm_bm64;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod swiglu_gemv;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub mod banded_attn;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub mod exact_gemv;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub mod loop_glue;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub mod moe_qmv;
