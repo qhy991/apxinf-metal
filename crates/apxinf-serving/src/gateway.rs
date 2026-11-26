@@ -205,6 +205,7 @@ async fn ready(State(service): State<Arc<Service>>) -> Response {
     let tools = match service.output_profile() {
         crate::output::OutputProfile::MiniCpm5 => "minicpm5_xml",
         crate::output::OutputProfile::Qwen => "qwen_xml_or_json",
+        crate::output::OutputProfile::Inkling2 => "inkling2_json",
     };
     let mut body = json!({"ready":status==StatusCode::OK,"worker_available":worker_available,"host_pressure":host_pressure,"model":service.model_id,"worker":service.ready_snapshot(),"profile":public_profile(&service),"public_capabilities":{"anthropic_messages":true,"openai_chat_completions":true,"tools":tools,"tool_choice":["auto","none"],"thinking":false,"sampling":sampled,"images":false,"sessions":false,"batching":false,"prompt_cache":false,"output_effort":"advisory_only"}});
     if service.image_enabled() {

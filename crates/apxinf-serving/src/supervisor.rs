@@ -572,7 +572,11 @@ pub struct Service {
 
 impl Service {
     pub(crate) fn output_profile(&self) -> OutputProfile {
-        if self.ready["model_manifest"]["execution"]["parser"] == "minicpm5_xml"
+        if self.ready["model_manifest"]["execution"]["parser"] == "inkling2_json"
+            || self.ready["runtime"]["kind"] == "native_inkling2"
+        {
+            OutputProfile::Inkling2
+        } else if self.ready["model_manifest"]["execution"]["parser"] == "minicpm5_xml"
             || self.ready["runtime"]["kind"] == "native_minicpm5"
         {
             OutputProfile::MiniCpm5

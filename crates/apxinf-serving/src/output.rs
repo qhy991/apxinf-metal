@@ -1,11 +1,13 @@
 use serde_json::{json, Map, Value};
 
+mod inkling2;
 mod minicpm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputProfile {
     Qwen,
     MiniCpm5,
+    Inkling2,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +136,9 @@ enum Mode {
     Tool(ToolBoundary),
     MiniOpening(minicpm::OpeningBoundary),
     MiniTool(minicpm::ToolBoundary),
+    InklingHeader(inkling2::HeaderBoundary),
+    InklingThinking,
+    InklingToolJson(inkling2::ToolJsonBoundary),
 }
 
 #[derive(Default)]
@@ -209,9 +214,17 @@ impl OutputParser {
         loop {
             match &mut self.mode {
                 Mode::Text => {
-                    let markers = match self.profile {
-                        OutputProfile::Qwen => ["<tool_call>", "<think>"],
-                        OutputProfile::MiniCpm5 => ["<function name=\"", "<think>"],
+                    let markers: &[&str] = match self.profile {
+                        OutputProfile::Qwen => &["<tool_call>", "<think>"],
+                        OutputProfile::MiniCpm5 => &["<function name=\"", "<think>"],
+                        OutputProfile::Inkling2 => &[
+                            "<|message_model|>",
+                            "<|content_thinking|>",
+                            "<|content_text|>",
+                            "<|end_message|>",
+                            "<|content_model_end_sampling|>",
+                            "<|endoftext|>",
+                        ],
                     };
                     let found = markers
                         .iter()
@@ -222,21 +235,34 @@ impl OutputParser {
                             parts.push(Part::Text(self.pending[..i].to_owned()));
                         }
                         self.pending.drain(..i + marker.len());
-                        self.mode = if marker == markers[1] {
-                            Mode::Thinking
-                        } else {
-                            match self.profile {
-                                OutputProfile::Qwen => Mode::Tool(ToolBoundary::default()),
-                                OutputProfile::MiniCpm5 => {
+                        self.mode = match self.profile {
+                            OutputProfile::Qwen => {
+                                if marker == "<think>" {
+                                    Mode::Thinking
+                                } else {
+                                    Mode::Tool(ToolBoundary::default())
+                                }
+                            }
+                            OutputProfile::MiniCpm5 => {
+                                if marker == "<think>" {
+                                    Mode::Thinking
+                                } else {
                                     Mode::MiniOpening(minicpm::OpeningBoundary::default())
                                 }
                             }
+                            OutputProfile::Inkling2 => match marker {
+                                "<|message_model|>" => {
+                                    Mode::InklingHeader(inkling2::HeaderBoundary::default())
+                                }
+                                "<|content_thinking|>" => Mode::InklingThinking,
+                                _ => Mode::Text,
+                            },
                         };
                     } else {
                         let keep = if last {
                             0
                         } else {
-                            suffix_prefix_len(&self.pending, &markers)
+                            suffix_prefix_len(&self.pending, markers)
                         };
                         let split = self.pending.len() - keep;
                         if split > 0 {
@@ -291,6 +317,61 @@ impl OutputParser {
                     if let Some(i) = boundary.find_end(&self.pending) {
                         let (name, input) = minicpm::parse_tool(&self.pending[..i], &self.tools)?;
                         self.pending.drain(..i + "</function>".len());
+                        parts.push(Part::Tool {
+                            id: format!("toolu_{}", uuid::Uuid::new_v4().simple()),
+                            name,
+                            input,
+                        });
+                        self.tool_count += 1;
+                        self.mode = Mode::Text;
+                    } else {
+                        break;
+                    }
+                }
+                Mode::InklingHeader(boundary) => match boundary.check(&self.pending) {
+                    inkling2::Header::Thinking(consumed) => {
+                        self.pending.drain(..consumed);
+                        self.mode = Mode::InklingThinking;
+                    }
+                    inkling2::Header::Text(consumed)
+                    | inkling2::Header::EndSampling(consumed)
+                    | inkling2::Header::EndOfText(consumed) => {
+                        self.pending.drain(..consumed);
+                        self.mode = Mode::Text;
+                    }
+                    inkling2::Header::ToolInvoke { name, consumed } => {
+                        self.pending.drain(..consumed);
+                        self.mode = Mode::InklingToolJson(inkling2::ToolJsonBoundary::new(name));
+                    }
+                    inkling2::Header::Invalid => {
+                        parts.push(Part::Text("<|message_model|>".into()));
+                        self.mode = Mode::Text;
+                    }
+                    inkling2::Header::Incomplete if last => {
+                        parts.push(Part::Text(format!("<|message_model|>{}", self.pending)));
+                        self.pending.clear();
+                        self.mode = Mode::Text;
+                        break;
+                    }
+                    inkling2::Header::Incomplete => break,
+                },
+                Mode::InklingThinking => {
+                    if let Some(i) = self.pending.find(inkling2::END_MESSAGE_TAG) {
+                        self.pending.drain(..i + inkling2::END_MESSAGE_TAG.len());
+                        self.mode = Mode::Text;
+                    } else {
+                        let keep =
+                            suffix_prefix_len(&self.pending, &[inkling2::END_MESSAGE_TAG]);
+                        self.pending.drain(..self.pending.len() - keep);
+                        break;
+                    }
+                }
+                Mode::InklingToolJson(boundary) => {
+                    if let Some(i) = boundary.find_end(&self.pending) {
+                        let expected_name = boundary.expected_name.clone();
+                        let (name, input) =
+                            inkling2::parse_tool(&expected_name, &self.pending[..i], &self.tools)?;
+                        self.pending.drain(..i + inkling2::END_MESSAGE_TAG.len());
                         parts.push(Part::Tool {
                             id: format!("toolu_{}", uuid::Uuid::new_v4().simple()),
                             name,
