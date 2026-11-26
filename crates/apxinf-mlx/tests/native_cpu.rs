@@ -854,3 +854,24 @@ fn cache_limit_returns_the_previous_process_policy() -> Result<()> {
     restore?;
     Ok(())
 }
+
+#[test]
+fn pinned_mlx_runtime_version_matches_0_32_4() -> Result<()> {
+    assert_eq!(apxinf_mlx::runtime_version(), "0.32.4");
+    let _cpu = Stream::cpu()?;
+    let metal = Stream::metal(0)?;
+    let caps = metal.metal_caps().expect("Metal stream reports device caps");
+    assert!(
+        caps.architecture.starts_with("applegpu_g"),
+        "unexpected Metal architecture string: {}",
+        caps.architecture
+    );
+    eprintln!(
+        "apxinf-mlx runtime: mx::version()={}, device='{}', arch='{}', lib={}",
+        apxinf_mlx::runtime_version(),
+        caps.device_name,
+        caps.architecture,
+        apxinf_mlx::loaded_library_path()?.display()
+    );
+    Ok(())
+}

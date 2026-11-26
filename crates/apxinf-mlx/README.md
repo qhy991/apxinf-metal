@@ -1,6 +1,6 @@
 # Native MLX backend
 
-This crate adapts the MLX **0.32.3** C++ API to owned Rust arrays and the ApxInf
+This crate adapts the MLX **0.32.4** C++ API to owned Rust arrays and the ApxInf
 public tensor/sampling boundary. Metal models use its native array API directly. It contains no Python interpreter or external model provider.
 The `native` feature requires Apple Silicon macOS; the default empty feature set
 does not discover or link an MLX SDK.
@@ -101,11 +101,11 @@ SafeTensors files (for example the list from
 `apxinf_loader::safetensors::safetensors_files`) into evaluated arrays. Other
 tensors are never read. MLX reads on its CPU device; there is no host staging
 copy.
-Native checkpoint loading requires the pinned MLX 0.32.3 runtime. Its CPU lazy
-reader propagates payload-read exceptions; 0.31.2 can report successful
-evaluation after a read fails. The native CPU regression truncates a fixture
-after header validation and requires a filename-labelled load error without
-publishing arrays or recording successful upload bytes.
+Native checkpoint loading requires the pinned MLX 0.32.4 runtime (preserving
+the 0.32.3+ CPU lazy reader's payload-read exception propagation; 0.31.2 can
+report successful evaluation after a read fails). The native CPU regression
+truncates a fixture after header validation and requires a filename-labelled
+load error without publishing arrays or recording successful upload bytes.
 
 This covers MLX-format affine checkpoints, whose packed weights are U32 and
 have no core `DType`. Duplicate names across files, tensors without a bridge

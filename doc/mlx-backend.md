@@ -327,7 +327,7 @@ The ordinary public forward output contract remains unchanged.
 
 ## Native dependency and ABI
 
-The implemented bridge wraps the **MLX 0.32.3** C++ SDK with a small C ABI.
+The implemented bridge wraps the **MLX 0.32.4** C++ SDK with a small C ABI.
 `MLX_ROOT` identifies the matching `include/mlx/` and `lib/` distribution;
 headers are checked at build time and the linked version at stream construction.
 Do not combine arbitrary system headers with another wheel's library. A wheel
@@ -425,8 +425,8 @@ does not represent. Load them with `apxinf_mlx::load_safetensors` over
 keep only the keys the family uses. The family owns the key map, group size,
 bit width and every shape check.
 
-This native loader depends on the pinned MLX 0.32.3 SDK upgrade, including its
-lazy payload-read error propagation. Matching function signatures in 0.31.2
+This native loader depends on the pinned MLX 0.32.4 SDK (retaining 0.32.3+'s
+lazy payload-read error propagation). Matching function signatures in 0.31.2
 do not establish that guarantee. Native CPU regression tests cover failure
 after header validation, before payload evaluation completes.
 

@@ -4,6 +4,7 @@ pub type Callback =
     unsafe extern "C" fn(Handle, *const *const c_void, usize, *mut Handle, usize) -> i32;
 extern "C" {
     pub fn apx_mlx_error() -> *const c_char;
+    pub fn apx_mlx_version() -> *const c_char;
     pub fn apx_mlx_loaded_library_path(out: *mut *const c_char) -> i32;
     pub fn apx_mlx_stream_new(gpu: i32, index: i32, out: *mut Handle) -> i32;
     pub fn apx_mlx_stream_free(stream: Handle);
@@ -13,7 +14,6 @@ extern "C" {
     pub fn apx_mlx_reset_peak_memory() -> i32;
     pub fn apx_mlx_set_cache_limit(limit: usize, previous: *mut usize) -> i32;
     pub fn apx_mlx_clear_cache() -> i32;
-    pub fn apx_mlx_set_cache_limit(limit: usize, previous: *mut usize) -> i32;
     pub fn apx_mlx_device_info(
         index: i32,
         name: *mut *const c_char,
