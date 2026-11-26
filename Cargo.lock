@@ -83,6 +83,7 @@ dependencies = [
  "apxinf-loader",
  "apxinf-mlx",
  "apxinf-model",
+ "apxinf-serving",
  "apxinf-tokenizer",
  "base64 0.13.1",
  "clap",
@@ -128,7 +129,6 @@ dependencies = [
  "apxinf-core",
  "cc",
  "half",
- "libc",
  "prost",
  "sha2",
  "tempfile",
@@ -176,6 +176,7 @@ dependencies = [
  "apxinf-core",
  "cc",
  "half",
+ "serde_json",
 ]
 
 [[package]]
@@ -190,6 +191,7 @@ dependencies = [
  "apxinf-mlx",
  "apxinf-tokenizer",
  "cc",
+ "flate2",
  "half",
  "image",
  "libc",
@@ -198,6 +200,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 
