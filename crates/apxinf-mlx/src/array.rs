@@ -61,6 +61,11 @@ pub fn memory_stats() -> Result<MemoryStats> {
     })?;
     Ok(stats)
 }
+pub fn runtime_version() -> &'static str {
+    unsafe { CStr::from_ptr(ffi::apx_mlx_version()) }
+        .to_str()
+        .unwrap_or("")
+}
 pub fn loaded_library_path() -> Result<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut path = std::ptr::null();

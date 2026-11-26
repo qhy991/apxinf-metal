@@ -32,16 +32,17 @@ template<class T>A upload(const uint8_t* bytes,size_t len,mx::Shape sh,mx::Dtype
 }
 extern "C" {
 const char* apx_mlx_error(void){return last_error.c_str();}
+const char* apx_mlx_version(void){return mx::version();}
 int apx_mlx_loaded_library_path(const char** out){TRY
  Dl_info image{};
  if(!dladdr(reinterpret_cast<const void*>(&mx::get_active_memory),&image)||!image.dli_fname)
    throw std::runtime_error("Cannot identify loaded MLX library");
  *out=image.dli_fname;CATCH}
 int apx_mlx_stream_new(int32_t gpu,int32_t index,void** out){TRY
- if(std::string(mx::version())!="0.32.3")throw std::runtime_error("linked MLX runtime differs from pinned 0.32.3 SDK");
+ if(std::string(mx::version())!="0.32.4")throw std::runtime_error("linked MLX runtime differs from pinned 0.32.4 SDK");
  mx::Device d(gpu?mx::Device::gpu:mx::Device::cpu,index);
  if(!mx::is_available(d))throw std::runtime_error("requested MLX device unavailable");
- // Reuse MLX's thread-local device stream: MLX 0.32.3 has no individual
+ // Reuse MLX's thread-local device stream: MLX 0.32.4 has no individual
  // stream-destruction API, so new_stream per model would retain global queues.
  *out=new S(mx::default_stream(d));CATCH}
 void apx_mlx_stream_free(void* p){delete static_cast<S*>(p);}
@@ -55,7 +56,6 @@ int apx_mlx_memory_stats(size_t* active,size_t* cache,size_t* peak){TRY *active=
 int apx_mlx_reset_peak_memory(void){TRY mx::reset_peak_memory();CATCH}
 int apx_mlx_set_cache_limit(size_t limit,size_t* previous){TRY *previous=mx::set_cache_limit(limit);CATCH}
 int apx_mlx_clear_cache(void){TRY mx::clear_cache();CATCH}
-int apx_mlx_set_cache_limit(size_t limit,size_t* previous){TRY *previous=mx::set_cache_limit(limit);CATCH}
 // gpu::device_info returns MLX's function-local static map, so both strings
 // live for the process. `architecture` is what MLX's own Metal dispatch reads.
 int apx_mlx_device_info(int32_t index,const char** name,const char** architecture){TRY
