@@ -10,7 +10,7 @@ members = [
     "crates/apxinf-model",
     "crates/apxinf-tokenizer",
     "crates/apxinf-py",
-    "crates/apxinf-serving",
+    "crates/apxinf-serve-gateway",
 ]
 
 [package]

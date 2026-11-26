@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use apxinf_serving::{host_pressure::HostPressurePolicy, supervisor::Config};
+use apxinf_serve_gateway::{host_pressure::HostPressurePolicy, supervisor::Config};
 use std::{
     fs,
     io::{Read, Write},

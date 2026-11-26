@@ -1,5 +1,5 @@
 [package]
-name = "apxinf-serving"
+name = "apxinf-serve-gateway"
 version = "0.1.0"
 edition = "2021"
 

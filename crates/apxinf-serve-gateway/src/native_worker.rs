@@ -7,7 +7,7 @@ use apxinf_model::{
     generate_streaming_controlled_with_sampler, AutoModel, GenerationBoundary, GenerationOptions,
     GenerationRequest, LlmInput, LoadOptions, SamplingMode,
 };
-use apxinf_serving::{contracts, native_identity};
+use apxinf_serve_gateway::{contracts, native_identity};
 use apxinf_tokenizer::Tokenizer;
 use clap::Parser;
 use serde_json::{json, Value};

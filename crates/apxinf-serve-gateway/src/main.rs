@@ -1,4 +1,4 @@
-use apxinf_serving::{
+use apxinf_serve_gateway::{
     diagnostics, gateway,
     host_pressure::HostPressurePolicy,
     supervisor::{self, Config, WorkerRuntime},
