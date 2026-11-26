@@ -3,14 +3,20 @@
 mod accelerator;
 pub mod auto;
 pub mod builtin;
+pub mod cuda_cosmos_policy;
+#[cfg(feature = "cuda")]
+pub mod cuda_gpt_sovits;
 pub mod d3;
 pub mod debug;
 pub mod decision;
 mod generation_config;
 pub mod gr00t;
 #[cfg(feature = "hip")]
+pub mod hip_gr00t;
+#[cfg(feature = "hip")]
 pub mod hip_pi05;
 pub mod image;
+pub mod vision_preprocess;
 pub mod llama;
 pub mod llm_trait;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -23,6 +29,8 @@ pub mod metal_inkling2;
 pub mod metal_minicpm5;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen3;
+#[cfg(feature = "musa")]
+pub mod musa_pi05;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen_image;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -79,3 +87,6 @@ pub use vla::{
     PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
     VlaRuntime,
 };
+
+/// Self-contained FP32 CPU PI0.5 port.
+pub mod cpu_pi05;
