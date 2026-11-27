@@ -164,6 +164,7 @@ int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,co
  case 77:return mx::floor_divide(a.at(0),a.at(1),s);
  case 78:return mx::array_equal(a.at(0),a.at(1),s);
  case 79:return mx::full(shape(ints+1,nints-1),a.at(0),dtype(i(0)),s);
+ case 80:return mx::cumsum(a.at(0),i(0),i(1)!=0,mx::float32,s);
  default:throw std::invalid_argument("unknown MLX bridge operation");}}();
  *out=new A(std::move(result));CATCH}
 int apx_mlx_compile_new(apx_mlx_callback cb,void* ctx,size_t outputs,int32_t shapeless,void** out){TRY

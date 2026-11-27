@@ -1093,6 +1093,10 @@ impl Array {
     pub fn argsort(&self, axis: i32) -> Result<Self> {
         self.stream().op(68, &[self], &[axis], &[])
     }
+    /// Inclusive cumulative sum along `axis`, as `mx.cumsum(x, axis)`; float32.
+    pub fn cumsum(&self, axis: i32) -> Result<Self> {
+        self.stream().op(80, &[self], &[axis, 0], &[])
+    }
     pub fn take_along_axis(&self, indices: &Self, axis: i32) -> Result<Self> {
         self.stream().op(69, &[self, indices], &[axis], &[])
     }

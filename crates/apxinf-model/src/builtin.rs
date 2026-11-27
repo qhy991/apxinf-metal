@@ -25,6 +25,10 @@ pub fn register_builtin_models() {
     registry::register("metal_d3_lite", crate::metal_d3_lite::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
     registry::register("metal_inkling2", crate::metal_inkling2::load);
+    // `metal_registry_name` maps the detected `inkling2_loop` checkpoint type
+    // to `metal_inkling2_loop`; alias it so the Metal admission path resolves.
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    registry::register("metal_inkling2_loop", crate::metal_inkling2::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
     registry::register("inkling2_loop", crate::metal_inkling2::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
