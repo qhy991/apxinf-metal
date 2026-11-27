@@ -1,11 +1,18 @@
 //! Native Inkling-2-Mini (`inkling2_loop`) on Apple Metal.
 //!
-//! Scaffolded against `doc/adding-a-new-model.md` and `doc/mlx-backend.md` while
-//! the EngineTailor Stage-4 optimization campaign completes.
+//! Full Stage-4 Metal/MLX execution engine with 3-pass looped attention residuals,
+//! banded relative-bias NAX/flash attention, NVFP4/MXFP8/affine routed MoE,
+//! compiled single-token decode & exact multi-row verify envelopes, certified
+//! q8/g64 LM-head screen, and 3-layer DSpark MTP drafting.
 
+pub mod cache;
 pub mod config;
+pub mod draft;
+pub mod model;
+pub mod weights;
 
 pub use config::{Config, MAX_CONTEXT};
+pub use model::{BenchmarkRun, MetalInkling2, MtpCycleStats, MtpStats};
 
 use crate::{LoadOptions, LoadedModel};
 use apxinf_core::{Backend, Device, Error, Result};
@@ -39,11 +46,11 @@ pub fn load(
     if !matches!(device, Device::Metal(_)) {
         return Err(Error::UnsupportedDevice(device));
     }
-    let _variant = Variant::parse(options.model_variant.as_deref())?;
     let native = backend
         .as_any()
         .downcast_ref::<MlxBackend>()
-        .ok_or(Error::Contract("Inkling2 requires the native MLX backend"))?;
+        .ok_or(Error::Contract("Inkling2 requires the native MLX backend"))?
+        .clone();
     if native.device() != device {
         return Err(Error::DeviceMismatch {
             expected: device,
@@ -56,8 +63,6 @@ pub fn load(
         path.parent()
             .ok_or(Error::Contract("checkpoint file has no parent"))?
     };
-    let _config = config::Config::from_json(&std::fs::read_to_string(directory.join("config.json"))?)?;
-    Err(Error::Contract(
-        "metal_inkling2 native MLX execution is pending Stage-4 weight/kernel landing (see crates/apxinf-model/src/metal_inkling2/README.md)",
-    ))
+    let model = MetalInkling2::load(directory, device, native, options.model_variant.as_deref())?;
+    Ok(LoadedModel::text(Box::new(model)))
 }

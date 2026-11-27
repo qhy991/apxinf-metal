@@ -484,7 +484,11 @@ impl Array {
     }
     pub fn reshape(&self, shape: &[usize]) -> Result<Self> {
         if count(shape)? != self.numel() {
-            return Err(error("reshape changes element count"));
+            return Err(error(format!(
+                "reshape changes element count: {:?} -> {:?}",
+                self.shape(),
+                shape
+            )));
         }
         self.stream().op(1, &[self], &dims(shape)?, &[])
     }

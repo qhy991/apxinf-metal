@@ -921,6 +921,8 @@ fn full_query_block(b: usize, hq: usize, length: usize, nk: usize) -> usize {
 pub struct BandedAttnKernels {
     stream: Stream,
     attn_res: RefCell<HashMap<(usize, usize, bool), MetalKernel>>,
+    scale_scalars: RefCell<HashMap<u32, Array>>,
+    rev_indices: RefCell<HashMap<usize, Array>>,
     flash: OnceCell<MetalKernel>,
     nax: OnceCell<MetalKernel>,
     xattn_p1: OnceCell<MetalKernel>,
@@ -936,6 +938,8 @@ impl BandedAttnKernels {
         Self {
             stream,
             attn_res: RefCell::new(HashMap::new()),
+            scale_scalars: RefCell::new(HashMap::new()),
+            rev_indices: RefCell::new(HashMap::new()),
             flash: OnceCell::new(),
             nax: OnceCell::new(),
             xattn_p1: OnceCell::new(),
@@ -945,6 +949,29 @@ impl BandedAttnKernels {
             xattn_p2_gate: OnceCell::new(),
             xr_ok: Cell::new(None),
         }
+    }
+
+    fn cached_scale(&self, scale: f32) -> Result<Array> {
+        let key = scale.to_bits();
+        let mut cache = self.scale_scalars.borrow_mut();
+        if let Some(arr) = cache.get(&key) {
+            return Ok(arr.clone());
+        }
+        let arr = Array::from_f32(&self.stream, &[1], &[scale])?;
+        self.stream.eval(std::slice::from_ref(&arr))?;
+        cache.insert(key, arr.clone());
+        Ok(arr)
+    }
+
+    fn cached_rev(&self, n: usize) -> Result<Array> {
+        let mut cache = self.rev_indices.borrow_mut();
+        if let Some(arr) = cache.get(&n) {
+            return Ok(arr.clone());
+        }
+        let arr = Array::arange(&self.stream, (n as f32) - 1.0, -1.0, -1.0, MlxDType::I32)?;
+        self.stream.eval(std::slice::from_ref(&arr))?;
+        cache.insert(n, arr.clone());
+        Ok(arr)
     }
 
     pub fn stream(&self) -> &Stream {
@@ -1046,7 +1073,7 @@ impl BandedAttnKernels {
         } else {
             query.cast(MlxDType::F32)?
         });
-        inputs.push(Array::from_f32(&self.stream, &[1], &[scale])?);
+        inputs.push(self.cached_scale(scale)?);
 
         let out_shape = [b, length, queries, hidden];
         let mut outs = unsafe {
@@ -1089,7 +1116,7 @@ impl BandedAttnKernels {
         let n = r.min(sv);
         let hq = q.shape()[1];
         // rel: [1, 1, Hq, R] -> rel[0, 0, :, :n][:, ::-1]
-        let rev = Array::arange(&self.stream, (n as f32) - 1.0, -1.0, -1.0, MlxDType::I32)?;
+        let rev = self.cached_rev(n)?;
         let tail = rel
             .slice(&[0, 0, 0, 0], &[1, 1, hq, n])?
             .reshape(&[hq, n])?
@@ -1419,7 +1446,7 @@ impl BandedAttnKernels {
             })
         };
 
-        let scale_a = Array::from_f32(&self.stream, &[1], &[scale])?;
+        let scale_a = self.cached_scale(scale)?;
         let dims_a = Array::from_i32(&self.stream, &[1], &[base as i32])?;
         let p_shape = [hq * length, blocks, d];
         let sm_shape = [hq * length, blocks];
