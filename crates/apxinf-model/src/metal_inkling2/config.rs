@@ -1,10 +1,80 @@
 //! Inkling-2-Mini (`inkling2_loop`) checkpoint configuration and layer schedule.
 
 use apxinf_core::{Error, Result};
+use apxinf_mlx::QuantMode;
 use serde::Deserialize;
+use serde_json::Value;
 
 /// Maximum context capacity advertised for Inkling-2-Mini on Apple Silicon.
 pub const MAX_CONTEXT: usize = 1_048_576;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuantSpec {
+    pub mode: QuantMode,
+    pub bits: i32,
+    pub group_size: i32,
+}
+
+impl QuantSpec {
+    pub const NVFP4: Self = Self {
+        mode: QuantMode::Nvfp4,
+        bits: 4,
+        group_size: 16,
+    };
+    pub const MXFP8: Self = Self {
+        mode: QuantMode::Mxfp8,
+        bits: 8,
+        group_size: 32,
+    };
+    pub const AFFINE_Q8_G64: Self = Self {
+        mode: QuantMode::Affine,
+        bits: 8,
+        group_size: 64,
+    };
+    pub const AFFINE_Q4_G64: Self = Self {
+        mode: QuantMode::Affine,
+        bits: 4,
+        group_size: 64,
+    };
+
+    pub fn from_json(v: &Value, default: Option<Self>) -> Result<Self> {
+        let obj = v
+            .as_object()
+            .ok_or(Error::Contract("quantization spec must be a JSON object"))?;
+        let mode_str = obj
+            .get("mode")
+            .and_then(Value::as_str)
+            .or_else(|| default.map(|d| match d.mode {
+                QuantMode::Affine => "affine",
+                QuantMode::Nvfp4 => "nvfp4",
+                QuantMode::Mxfp8 => "mxfp8",
+            }))
+            .unwrap_or("affine");
+        let mode = match mode_str {
+            "nvfp4" => return Ok(Self::NVFP4),
+            "mxfp8" => return Ok(Self::MXFP8),
+            "affine" => QuantMode::Affine,
+            _ => return Err(Error::Contract("unsupported Inkling2 quantization mode")),
+        };
+        let bits = obj
+            .get("bits")
+            .and_then(Value::as_i64)
+            .map(|x| x as i32)
+            .or_else(|| default.map(|d| d.bits))
+            .unwrap_or(4);
+        let group_size = obj
+            .get("group_size")
+            .and_then(Value::as_i64)
+            .map(|x| x as i32)
+            .or_else(|| default.map(|d| d.group_size))
+            .unwrap_or(64);
+        Ok(Self {
+            mode,
+            bits,
+            group_size,
+        })
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct LoopConfig {
@@ -25,6 +95,7 @@ pub struct TextConfig {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,
     pub vocab_size: usize,
+    #[serde(default)]
     pub unpadded_vocab_size: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
@@ -124,6 +195,9 @@ fn default_up_softcap() -> f32 {
 fn default_route_scale() -> f32 {
     8.0
 }
+fn default_rope_theta() -> f32 {
+    1_000_000.0
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct MtpConfig {
@@ -133,29 +207,46 @@ pub struct MtpConfig {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub intermediate_size: usize,
+    #[serde(default = "default_rms_eps")]
+    pub rms_norm_eps: f32,
+    #[serde(default = "default_rope_theta")]
+    pub rope_theta: f32,
+    #[serde(default)]
+    pub local_layer_ids: Vec<usize>,
+    #[serde(default = "default_sliding_window")]
+    pub sliding_window_size: usize,
     #[serde(default)]
     pub block_size: Option<usize>,
     #[serde(default)]
     pub markov_rank: Option<usize>,
     #[serde(default)]
+    pub markov_head_type: Option<String>,
+    #[serde(default)]
+    pub q_bias: bool,
+    #[serde(default)]
+    pub o_bias: bool,
+    #[serde(default)]
     pub target_layer_ids: Vec<usize>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct QuantizationConfig {
-    pub quant_method: String,
-    pub quant_algo: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Config {
     pub model_type: String,
+    #[serde(default = "default_eos")]
     pub eos_token_id: u32,
     pub text_config: TextConfig,
     #[serde(default)]
     pub mtp_config: Option<MtpConfig>,
+    /// Either ModelOpt `{quant_method, quant_algo}` or MLX per-layer map.
     #[serde(default)]
-    pub quantization_config: Option<QuantizationConfig>,
+    pub quantization_config: Option<Value>,
+    /// MLX-format per-layer quantization map (present on `oQ4e-mtp` checkpoints).
+    #[serde(default)]
+    pub quantization: Option<Value>,
+}
+
+fn default_eos() -> u32 {
+    200_006
 }
 
 impl Config {
@@ -204,6 +295,45 @@ impl Config {
         Ok(())
     }
 
+    /// Returns the MLX per-layer quantization table if this is a converted `oQ` checkpoint.
+    pub fn mlx_quantization_map(&self) -> Option<&serde_json::Map<String, Value>> {
+        if let Some(obj) = self.quantization.as_ref().and_then(Value::as_object) {
+            return Some(obj);
+        }
+        let obj = self.quantization_config.as_ref().and_then(Value::as_object)?;
+        if obj.get("quant_method").and_then(Value::as_str) == Some("modelopt") {
+            return None;
+        }
+        if obj.contains_key("bits") || obj.contains_key("group_size") {
+            Some(obj)
+        } else {
+            None
+        }
+    }
+
+    /// True if this checkpoint uses MLX per-layer affine quantization (e.g. `oQ4e-mtp`).
+    pub fn is_mlx_quantized(&self) -> bool {
+        self.mlx_quantization_map().is_some()
+    }
+
+    /// Lookup quantization spec for a sanitized module path (e.g. `"lm_head"`,
+    /// `"model.layers.0.attn.in_proj"`, `"model.layers.20.mlp.experts.w13"`).
+    pub fn quant_spec_for(&self, path: &str) -> Result<Option<QuantSpec>> {
+        let Some(map) = self.mlx_quantization_map() else {
+            return Ok(None);
+        };
+        let default = QuantSpec::from_json(&Value::Object(map.clone()), None)?;
+        if let Some(entry) = map.get(path) {
+            if entry.is_object() {
+                return Ok(Some(QuantSpec::from_json(entry, Some(default))?));
+            }
+            if entry.as_bool() == Some(false) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(default))
+    }
+
     /// Returns `(layer_idx, pass_idx)` in execution order, expanding looped middle layers.
     pub fn layer_schedule(&self) -> Vec<(usize, usize)> {
         let n = self.text_config.num_hidden_layers;
@@ -238,6 +368,14 @@ impl Config {
             return local.contains(&layer_idx);
         }
         (layer_idx + 1) % 6 != 0
+    }
+
+    pub fn unpadded_vocab_size(&self) -> usize {
+        if self.text_config.unpadded_vocab_size > 0 {
+            self.text_config.unpadded_vocab_size
+        } else {
+            self.text_config.vocab_size
+        }
     }
 }
 
