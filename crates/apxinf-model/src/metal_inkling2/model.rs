@@ -164,6 +164,13 @@ pub struct MetalInkling2 {
     planned_tokens: Option<usize>,
     planned_max_new: usize,
     last_mtp_stats: Option<MtpStats>,
+    /// Tokens from the last prefilled prompt, for prefix-cache reuse.
+    cached_prompt_tokens: Vec<u32>,
+    /// Number of tokens at the start of `cached_prompt_tokens` whose KV is
+    /// still valid in `self.cache` (i.e. not overwritten by a later prefill).
+    cached_kv_valid: usize,
+    /// Total tokens ever prefilled into the current cache (including decode).
+    cache_generation: usize,
 }
 
 fn log_tau(stream: &Stream, offset: usize, length: usize, floor: usize, alpha: f32) -> Result<Array> {
@@ -981,6 +988,9 @@ impl MetalInkling2 {
             planned_tokens: None,
             planned_max_new: 0,
             last_mtp_stats: None,
+            cached_prompt_tokens: Vec::new(),
+            cached_kv_valid: 0,
+            cache_generation: 0,
         })
     }
 
@@ -2165,6 +2175,9 @@ impl MetalInkling2 {
         }
         let n_prompt = prompt_ids.len();
         let stream = self.stream().clone();
+        // Benchmark runs must be independent: drop any cached prefix state so
+        // back-to-back MTP-off/MTP-on runs start from identical cache state.
+        self.invalidate_cache();
         self.reset();
         let _ = apxinf_mlx::reset_peak_memory();
         let start = Instant::now();
@@ -2367,6 +2380,58 @@ impl MetalInkling2 {
     }
 }
 
+impl MetalInkling2 {
+    /// Hard-invalidate the prefix cache: drop all KV/conv state and the
+    /// cached prompt. Callers that need deterministic per-run behavior
+    /// (parity tests, greedy reference comparisons) must call this after
+    /// `reset()`; serving-style callers skip it to allow cross-request reuse.
+    pub fn invalidate_cache(&mut self) {
+        self.cache.reset();
+        self.cached_prompt_tokens.clear();
+        self.cached_kv_valid = 0;
+    }
+
+    /// Prefix reuse is opt-in (`APXINF_INKLING2_PREFIX_CACHE=1`): reusing
+    /// cached KV skips recompute but is not bit-exact with a fresh prefill
+    /// (MTP draft-ring and conv-window state are rebuilt rather than restored),
+    /// so it stays off unless a serving deployment accepts that trade-off.
+    fn prefix_cache_enabled() -> bool {
+        std::env::var("APXINF_INKLING2_PREFIX_CACHE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    /// Length of the longest common prefix between `tokens` and the cached
+    /// prompt whose KV state is still valid.
+    fn common_prefix_len(&self, tokens: &[u32]) -> usize {
+        if !Self::prefix_cache_enabled() {
+            return 0;
+        }
+        if self.cached_kv_valid == 0 || self.cached_prompt_tokens.is_empty() {
+            return 0;
+        }
+        let valid = self.cached_kv_valid.min(self.cached_prompt_tokens.len());
+        let limit = valid.min(tokens.len());
+        // For safety, require the reuse to be at least 4 tokens and exclude
+        // the last token (the KV at position N-1 was consumed to produce the
+        // first decode logits; the cache may have been extended since).
+        if limit < 4 {
+            return 0;
+        }
+        let mut prefix = 0;
+        for i in 0..limit {
+            if self.cached_prompt_tokens[i] != tokens[i] {
+                break;
+            }
+            prefix = i + 1;
+        }
+        // Don't reuse the very last cached token: the cache offset after
+        // generation includes decode tokens appended after the prompt, so
+        // the boundary is ambiguous. Conservatively drop the last token.
+        prefix.saturating_sub(1)
+    }
+}
+
 impl DeviceDecode for MetalInkling2 {
     fn stream(&self) -> &Stream {
         self.backend.stream()
@@ -2555,6 +2620,25 @@ impl LlmTrait for MetalInkling2 {
         }
         let n_prompt = token_ids.len();
         let stream = self.stream().clone();
+
+        // Prefix-cache: find the longest common prefix with the last prefilled
+        // prompt whose KV is still valid, and skip prefilling those tokens.
+        let reuse = self.common_prefix_len(token_ids);
+        if reuse > 0 {
+            // Trim decode tokens appended after the previous prompt so the
+            // cache offset matches the prefix we are about to reuse.
+            self.cache.trim_to(reuse);
+            eprintln!(
+                "inkling2 prefix-cache: reusing {} / {} tokens",
+                reuse, n_prompt
+            );
+        } else if self.cached_kv_valid > 0 || self.cache.offset() > 0 {
+            // No reusable prefix; clear any stale cache (decode tokens from a
+            // previous generation, or a previous prompt's KV).
+            self.cache.reset();
+        }
+        self.cached_kv_valid = 0;
+
         let reserve = self
             .planned_tokens
             .unwrap_or(n_prompt + 256)
@@ -2572,7 +2656,7 @@ impl LlmTrait for MetalInkling2 {
             (n_prompt, Vec::new())
         };
 
-        let mut i = 0usize;
+        let mut i = reuse;
         while i + 1 < n_prompt {
             let j = (i + PREFILL_STEP).min(n_prompt - 1);
             let chunk = Array::from_u32(&stream, &[1, j - i], &token_ids[i..j])?;
@@ -2607,6 +2691,11 @@ impl LlmTrait for MetalInkling2 {
             .logits_from_hidden(&hidden, false)?
             .reshape(&[1, self.config.text_config.vocab_size])?;
         self.last_prefill_logits = Some(logits.clone());
+        // Record the prompt for prefix-cache reuse. The full prompt's KV is
+        // now in the cache, so `cached_kv_valid` covers all n_prompt tokens.
+        self.cached_prompt_tokens = token_ids.to_vec();
+        self.cached_kv_valid = n_prompt;
+        self.cache_generation += 1;
         self.backend.from_array(logits)
     }
 
@@ -2620,7 +2709,10 @@ impl LlmTrait for MetalInkling2 {
     }
 
     fn reset(&mut self) {
-        self.cache.reset();
+        // Preserve KV cache for potential prefix reuse. The framework calls
+        // reset() before every generation; we defer the actual cache clear
+        // to prefill() where we can compare the new prompt against the cached
+        // one and skip the common prefix.
         self.draft_state = None;
         self.last_prefill_logits = None;
         self.planned_tokens = None;

@@ -236,6 +236,18 @@ impl ModelCache {
         self.visits.first().map_or(0, |v| v.kv.capacity)
     }
 
+    /// Trim all KV caches back to `tokens` total offset, discarding any
+    /// decode tokens appended after the prompt. Call before reusing the cache
+    /// for a new prompt that shares a prefix with the previous one.
+    pub fn trim_to(&mut self, tokens: usize) {
+        for v in &mut self.visits {
+            let excess = v.kv.offset.saturating_sub(tokens);
+            if excess > 0 {
+                v.kv.trim(excess);
+            }
+        }
+    }
+
     /// Preallocate all 48 KV caches to `tokens` (rounded to `KV_STEP`) and evaluate them once.
     pub fn reserve_capacity(&mut self, stream: &Stream, tokens: usize, dtype: MlxDType) -> Result<()> {
         let mut to_eval = Vec::with_capacity(self.visits.len() * 2);
