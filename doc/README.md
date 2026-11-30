@@ -64,7 +64,6 @@ mkdir -p ~/.agents/skills && ln -s "$(pwd)/skills/finish-work-session" ~/.agents
 
 Then say "finish this session", or invoke `/finish-work-session` (Claude Code) or `$finish-work-session` (Codex). The helper also runs directly with
 `python3 skills/finish-work-session/scripts/session_usage.py --agent claude-code` (or `--agent codex`). Reports are snapshots of locally recorded usage; running requests and the final reporting response are not included. Save reports under `devlocal/<feat-name>/reports/`.
-
 Skills resolve these documents from the checkout/worktree being modified,
 even when installed globally through a symlink to another branch. Repository
 skills and their linked guides are maintained together; task evidence lives in
@@ -85,5 +84,6 @@ ignored `devlocal/<feat-name>/` according to [AGENTS.md](../AGENTS.md).
 - [PI0.5 CUDA regression](pi05-cuda-regression.md)
 - [PI0.5 one-step warm-start evaluation](run_warmstart_with_onestep.md)
 - [GR00T N1.7](gr00t-n1.7.md)
+- [MiniMax-H3-Image (INT8 ConvRot, CUDA)](minimax-h3-image.md)
 - [Python API and policies](../python/apxinf/README.md)
 - [Native binding](../crates/apxinf-py/README.md)
