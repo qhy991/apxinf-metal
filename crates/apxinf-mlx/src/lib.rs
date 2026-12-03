@@ -63,6 +63,7 @@ mod swiglu_gemv;
 pub mod banded_attn;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub mod exact_gemv;
+pub mod dense12;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub mod loop_glue;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]

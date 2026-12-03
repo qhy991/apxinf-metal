@@ -748,6 +748,10 @@ impl TokenSampler for NativeSampler<'_> {
         self.cpu.spec()
     }
 
+    fn rng_key(&self) -> Option<apxinf_core::RngKey> {
+        self.cpu.rng_key()
+    }
+
     fn begin(&mut self, init: TokenSamplingInit<'_>) -> apxinf_core::Result<()> {
         self.cpu.begin(init)
     }

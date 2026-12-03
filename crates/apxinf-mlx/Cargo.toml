@@ -24,3 +24,7 @@ required-features = ["native"]
 [[example]]
 name = "lfm3_mlp_parity_reference"
 required-features = ["native"]
+
+[[example]]
+name = "dense12_parity"
+required-features = ["native"]

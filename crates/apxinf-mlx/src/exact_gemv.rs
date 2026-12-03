@@ -4,9 +4,37 @@
 //! Ported from EngineTailor's Stage-4 Inkling-2 MLX kernels (Apache-2.0) and
 //! Apple MLX 0.32.4's `gemv.h` (MIT).
 
-use crate::{Array, MetalKernel, MlxDType, Stream, TemplateArg};
+use crate::{dense12::Dense12Weight, Array, MetalKernel, MlxDType, Stream, TemplateArg};
 use apxinf_core::Result;
 use std::cell::OnceCell;
+
+/// Deterministic per-(seed, pos, token) Gumbel(0, 1) noise via SplitMix64.
+/// Matches `et_gumbel` in `GUMBEL_HEADER` so GPU and host paths draw the exact
+/// same noise for every `(seed, pos, token)`.
+#[inline]
+pub fn gumbel_noise_f32(seed: u64, pos: u32, token: u32) -> f32 {
+    let mut x = seed
+        ^ u64::from(pos).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(token).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let u = (((x >> 40) & 0x00FF_FFFF) as f32 + 0.5) * (1.0 / 16_777_216.0);
+    -(-u.ln()).ln()
+}
+
+const GUMBEL_HEADER: &str = r#"
+static inline float et_gumbel(uint seed_lo, uint seed_hi, uint pos, uint token) {
+  ulong x = (ulong(seed_hi) << 32) | ulong(seed_lo);
+  x ^= ulong(pos) * 0x9E3779B97F4A7C15ULL;
+  x ^= ulong(token) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  x ^= x >> 31;
+  const float u = (float((x >> 40) & 0x00FFFFFFu) + 0.5f) * (1.0f / 16777216.0f);
+  return -metal::precise::log(-metal::precise::log(u));
+}
+"#;
 
 const LOOPMIX_U: usize = 8;
 const LOOPMIX_TN: usize = 1;
@@ -350,22 +378,11 @@ const Q8_SCREEN_SOURCE: &str = r#"
     float bnd[R][TM];
     float l1[R];
     for (int j = 0; j < R; j++) { l1[j] = 0; for (int m = 0; m < TM; m++) { acc[j][m] = 0; bnd[j][m] = 0; } }
-    for (int it = 0; it < NIT; it++) {
-      const int k0 = it * 256 + int(lane) * 8;
-      const int g = k0 / 64;
-      float xv[R][8];
-      float xs[R];
-      float xa[R];
-      for (int j = 0; j < R; j++) {
-        xs[j] = 0; xa[j] = 0;
-        for (int t = 0; t < 8; t++) {
-          float v = static_cast<float>(x[j * H + k0 + t]);
-          xv[j][t] = v; xs[j] += v; xa[j] += metal::abs(v);
-        }
-        l1[j] += xa[j];
-      }
-      for (int m = 0; m < TM; m++) {
-        const int row = min(base + m, V - 1);
+    if constexpr (TM == 1) {
+      const int row = min(base, V - 1);
+      for (int it = 0; it < NIT; it++) {
+        const int k0 = it * 256 + int(lane) * 8;
+        const int g = k0 / 64;
         const uint2 q = *((const device uint2*)(wq + size_t(row) * (H / 4) + k0 / 4));
         const float s = static_cast<float>(sc[row * G + g]);
         const float b = static_cast<float>(bi[row * G + g]);
@@ -373,10 +390,48 @@ const Q8_SCREEN_SOURCE: &str = r#"
         float qf[8];
         for (int t = 0; t < 4; t++) { qf[t] = float((q.x >> (8 * t)) & 0xffu); qf[4 + t] = float((q.y >> (8 * t)) & 0xffu); }
         for (int j = 0; j < R; j++) {
-          float d = 0;
-          for (int t = 0; t < 8; t++) d += qf[t] * xv[j][t];
-          acc[j][m] += s * d + b * xs[j];
-          bnd[j][m] += e * xa[j];
+          const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + j * H + k0);
+          const float4 x0 = float4(xp[0]);
+          const float4 x1 = float4(xp[1]);
+          const float xs = (x0.x + x0.y) + (x0.z + x0.w) + (x1.x + x1.y) + (x1.z + x1.w);
+          const float xa = (metal::abs(x0.x) + metal::abs(x0.y)) + (metal::abs(x0.z) + metal::abs(x0.w))
+                         + (metal::abs(x1.x) + metal::abs(x1.y)) + (metal::abs(x1.z) + metal::abs(x1.w));
+          l1[j] += xa;
+          const float d = qf[0]*x0.x + qf[1]*x0.y + qf[2]*x0.z + qf[3]*x0.w
+                        + qf[4]*x1.x + qf[5]*x1.y + qf[6]*x1.z + qf[7]*x1.w;
+          acc[j][0] += s * d + b * xs;
+          bnd[j][0] += e * xa;
+        }
+      }
+    } else {
+      for (int it = 0; it < NIT; it++) {
+        const int k0 = it * 256 + int(lane) * 8;
+        const int g = k0 / 64;
+        float xv[R][8];
+        float xs[R];
+        float xa[R];
+        for (int j = 0; j < R; j++) {
+          xs[j] = 0; xa[j] = 0;
+          for (int t = 0; t < 8; t++) {
+            float v = static_cast<float>(x[j * H + k0 + t]);
+            xv[j][t] = v; xs[j] += v; xa[j] += metal::abs(v);
+          }
+          l1[j] += xa[j];
+        }
+        for (int m = 0; m < TM; m++) {
+          const int row = min(base + m, V - 1);
+          const uint2 q = *((const device uint2*)(wq + size_t(row) * (H / 4) + k0 / 4));
+          const float s = static_cast<float>(sc[row * G + g]);
+          const float b = static_cast<float>(bi[row * G + g]);
+          const float e = static_cast<float>(err[row * G + g]);
+          float qf[8];
+          for (int t = 0; t < 4; t++) { qf[t] = float((q.x >> (8 * t)) & 0xffu); qf[4 + t] = float((q.y >> (8 * t)) & 0xffu); }
+          for (int j = 0; j < R; j++) {
+            float d = 0;
+            for (int t = 0; t < 8; t++) d += qf[t] * xv[j][t];
+            acc[j][m] += s * d + b * xs[j];
+            bnd[j][m] += e * xa[j];
+          }
         }
       }
     }
@@ -678,6 +733,7 @@ pub struct VerifyHeadScreen {
 pub struct ExactGemvKernels {
     stream: Stream,
     multirow: OnceCell<MetalKernel>,
+    multirow_qkv3: OnceCell<MetalKernel>,
     multirow_w16: OnceCell<MetalKernel>,
     wide: OnceCell<MetalKernel>,
     loopmix_gemv_t: OnceCell<MetalKernel>,
@@ -692,6 +748,16 @@ pub struct ExactGemvKernels {
     screen_select: OnceCell<MetalKernel>,
     screen_gather: OnceCell<MetalKernel>,
     screen_final: OnceCell<MetalKernel>,
+    multirow12: OnceCell<MetalKernel>,
+    wide12: OnceCell<MetalKernel>,
+    markov_argmax_p1: OnceCell<MetalKernel>,
+    markov_argmax_p2: OnceCell<MetalKernel>,
+    markov_sample_p1: OnceCell<MetalKernel>,
+    markov_sample_p2: OnceCell<MetalKernel>,
+    sample_gumbel_p1: OnceCell<MetalKernel>,
+    sample_topkp_stats: OnceCell<MetalKernel>,
+    sample_topkp_collect: OnceCell<MetalKernel>,
+    accept_len: OnceCell<MetalKernel>,
 }
 
 impl ExactGemvKernels {
@@ -699,6 +765,7 @@ impl ExactGemvKernels {
         Self {
             stream,
             multirow: OnceCell::new(),
+            multirow_qkv3: OnceCell::new(),
             multirow_w16: OnceCell::new(),
             wide: OnceCell::new(),
             loopmix_gemv_t: OnceCell::new(),
@@ -713,6 +780,16 @@ impl ExactGemvKernels {
             screen_select: OnceCell::new(),
             screen_gather: OnceCell::new(),
             screen_final: OnceCell::new(),
+            multirow12: OnceCell::new(),
+            wide12: OnceCell::new(),
+            markov_argmax_p1: OnceCell::new(),
+            markov_argmax_p2: OnceCell::new(),
+            markov_sample_p1: OnceCell::new(),
+            markov_sample_p2: OnceCell::new(),
+            sample_gumbel_p1: OnceCell::new(),
+            sample_topkp_stats: OnceCell::new(),
+            sample_topkp_collect: OnceCell::new(),
+            accept_len: OnceCell::new(),
         }
     }
 
@@ -754,6 +831,74 @@ impl ExactGemvKernels {
                     ("R", TemplateArg::Int(rows as i32)),
                     ("IN", TemplateArg::Int(k as i32)),
                     ("OUT", TemplateArg::Int(n_out as i32)),
+                    ("BM", TemplateArg::Int(bm as i32)),
+                    ("BN", TemplateArg::Int(bn as i32)),
+                    ("SM", TemplateArg::Int(sm as i32)),
+                    ("SN", TemplateArg::Int(sn as i32)),
+                    ("TM", TemplateArg::Int(tm as i32)),
+                    ("TN", TemplateArg::Int(tn as i32)),
+                ],
+            )?
+        };
+        Ok(outs.remove(0))
+    }
+
+    /// 3-way routed `multirow_gemv` for core sliding `in_proj`: `x` has shape `[3, R, K]`
+    /// (`[xq, xk, xv]`), and each output row block selects `xk` for `[c0, c1)`, `xv` for
+    /// `[c1, c2)`, and `xq` otherwise, returning `[R, N]` directly (3x less compute and
+    /// output bandwidth than `wide_gemv` on `[3*R, K]`, bit-equal to `multirow_gemv`).
+    pub fn multirow_gemv_qkv3(
+        &self,
+        w: &Array,
+        x3: &Array,
+        c0: usize,
+        c1: usize,
+        c2: usize,
+    ) -> Result<Array> {
+        let (n_out, k) = (w.shape()[0], w.shape()[1]);
+        let rows = x3.shape()[1];
+        let (bm, bn, sm, sn, tm, tn) = gemv_params(n_out, k);
+        debug_assert!(c0 % tm == 0 && c1 % tm == 0 && c2 % tm == 0);
+        let per_tgp = bm * sm * tm;
+        let threads = 32 * bn * bm;
+        let n_tgp = n_out.div_ceil(per_tgp);
+        let xin = if x3.dtype() == w.dtype() {
+            x3.clone()
+        } else {
+            x3.cast(w.dtype())?
+        };
+        let kernel = self.multirow_qkv3.get_or_init(|| {
+            let src = MULTIROW_GEMV_SOURCE
+                .replace(
+                    "    const device T* matp = mat + size_t(out_row) * matrix_ld;\n",
+                    "    const device T* matp = mat + size_t(out_row) * matrix_ld;\n    const int sel = (out_row >= C0 && out_row < C1) ? 1 : ((out_row >= C1 && out_row < C2) ? 2 : 0);\n    const device T* vecp = vec + size_t(sel) * R * in_vec_size;\n",
+                )
+                .replace("vec[r * in_vec_size + bn + tn]", "vecp[r * in_vec_size + bn + tn]");
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_multirow_gemv_qkv3",
+                &["mat", "vec"],
+                &["out"],
+                &src,
+                "",
+            )
+            .expect("multirow_gemv_qkv3 kernel creation failed")
+        });
+        let out_shape = [rows, n_out];
+        let mut outs = unsafe {
+            kernel.call(
+                &[w.clone(), xin],
+                &[(&out_shape[..], w.dtype())],
+                [n_tgp * threads, 1, 1],
+                [threads, 1, 1],
+                &[
+                    ("T", TemplateArg::DType(w.dtype())),
+                    ("R", TemplateArg::Int(rows as i32)),
+                    ("IN", TemplateArg::Int(k as i32)),
+                    ("OUT", TemplateArg::Int(n_out as i32)),
+                    ("C0", TemplateArg::Int(c0 as i32)),
+                    ("C1", TemplateArg::Int(c1 as i32)),
+                    ("C2", TemplateArg::Int(c2 as i32)),
                     ("BM", TemplateArg::Int(bm as i32)),
                     ("BN", TemplateArg::Int(bn as i32)),
                     ("SM", TemplateArg::Int(sm as i32)),
@@ -1115,6 +1260,901 @@ impl ExactGemvKernels {
         Ok(outs.remove(0))
     }
 
+    /// Fused draft Markov epilogue: computes
+    /// `z[i] = softcap(float(base[i]) + float(delta[i]) + float(fbias[i])) + vb[i]`
+    /// in a single DRAM read pass with zero logit materialization, returning a
+    /// `[2]` U32 array `[argmax_id, f32_bits(top1_prob)]`.
+    pub fn markov_argmax_prob(
+        &self,
+        base: &Array,
+        delta: &Array,
+        fbias: &Array,
+        vb: Option<&Array>,
+        softcap: f32,
+    ) -> Result<Array> {
+        const TG: usize = 256;
+        const CH: usize = 2048;
+        let n = base.numel();
+        let nc = n.div_ceil(CH);
+        let has_vb = vb.is_some();
+        let cap_arr = Array::from_f32(&self.stream, &[1], &[softcap])?;
+        let vb_in = vb.cloned().unwrap_or_else(|| cap_arr.clone());
+
+        let p1 = self.markov_argmax_p1.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint start = tg * CH;
+    const float cap = cap_arr[0];
+    const bool use_cap = cap > 0.0f;
+
+    float zs[8];
+    float bv = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    for (uint t = 0; t < 8; ++t) {
+      const uint idx = start + tid + t * TG;
+      if (idx < N) {
+        float v = static_cast<float>(base[idx]) + static_cast<float>(delta[idx]) + static_cast<float>(fbias[idx]);
+        if (use_cap) {
+          v = cap * metal::precise::tanh(v / cap);
+        }
+        if (HAS_VB) {
+          v += static_cast<float>(vb[idx]);
+        }
+        zs[t] = v;
+        if (v > bv || (v == bv && idx < bi)) {
+          bv = v;
+          bi = idx;
+        }
+      } else {
+        zs[t] = -INFINITY;
+      }
+    }
+
+    threadgroup float tg_v[8];
+    threadgroup uint tg_i[8];
+    threadgroup float tg_m[1];
+    threadgroup float tg_s[8];
+
+    float sm = simd_max(bv);
+    uint si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+    if (lane == 0) {
+      tg_v[sg] = sm;
+      tg_i[sg] = si;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float v = (lane < 8) ? tg_v[lane] : -INFINITY;
+      uint i = (lane < 8) ? tg_i[lane] : 0xFFFFFFFFu;
+      float gm = simd_max(v);
+      uint gi = simd_min((v == gm) ? i : 0xFFFFFFFFu);
+      if (lane == 0) {
+        tg_m[0] = gm;
+        chunks[tg * 3u + 0u] = as_type<uint>(gm);
+        chunks[tg * 3u + 1u] = gi;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float gm = tg_m[0];
+    float ls = 0.0f;
+    if (metal::isfinite(gm)) {
+      for (uint t = 0; t < 8; ++t) {
+        const uint idx = start + tid + t * TG;
+        if (idx < N && metal::isfinite(zs[t])) {
+          ls += metal::fast::exp(zs[t] - gm);
+        }
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) {
+      tg_s[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_s[lane] : 0.0f;
+      float gs = simd_sum(s);
+      if (lane == 0) {
+        chunks[tg * 3u + 2u] = as_type<uint>(gs);
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_markov_argmax_p1",
+                &["base", "delta", "fbias", "vb", "cap_arr"],
+                &["chunks"],
+                SRC,
+                "",
+            )
+            .expect("markov_argmax_p1 kernel creation failed")
+        });
+
+        let chunks_shape = [nc * 3];
+        let chunks = unsafe {
+            p1.call(
+                &[
+                    base.clone(),
+                    delta.clone(),
+                    fbias.clone(),
+                    vb_in,
+                    cap_arr,
+                ],
+                &[(&chunks_shape[..], MlxDType::U32)],
+                [nc * TG, 1, 1],
+                [TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("CH", TemplateArg::Int(CH as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                    ("HAS_VB", TemplateArg::Bool(has_vb)),
+                ],
+            )?
+        }
+        .remove(0);
+
+        let p2 = self.markov_argmax_p2.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+
+    float bv = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    for (uint c = tid; c < NC; c += TG) {
+      float v = as_type<float>(chunks[c * 3u + 0u]);
+      uint i = chunks[c * 3u + 1u];
+      if (v > bv || (v == bv && i < bi)) {
+        bv = v;
+        bi = i;
+      }
+    }
+
+    threadgroup float tg_v[8];
+    threadgroup uint tg_i[8];
+    threadgroup float tg_m[1];
+    threadgroup uint tg_bi[1];
+    threadgroup float tg_s[8];
+
+    float sm = simd_max(bv);
+    uint si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+    if (lane == 0) {
+      tg_v[sg] = sm;
+      tg_i[sg] = si;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float v = (lane < 8) ? tg_v[lane] : -INFINITY;
+      uint i = (lane < 8) ? tg_i[lane] : 0xFFFFFFFFu;
+      float gm = simd_max(v);
+      uint gi = simd_min((v == gm) ? i : 0xFFFFFFFFu);
+      if (lane == 0) {
+        tg_m[0] = gm;
+        tg_bi[0] = gi;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float gm = tg_m[0];
+    float ls = 0.0f;
+    if (metal::isfinite(gm)) {
+      for (uint c = tid; c < NC; c += TG) {
+        float cv = as_type<float>(chunks[c * 3u + 0u]);
+        float cs = as_type<float>(chunks[c * 3u + 2u]);
+        if (metal::isfinite(cv)) {
+          ls += cs * metal::fast::exp(cv - gm);
+        }
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) {
+      tg_s[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_s[lane] : 0.0f;
+      float gs = simd_sum(s);
+      if (lane == 0) {
+        out[0] = tg_bi[0];
+        out[1] = as_type<uint>(gs > 0.0f ? (1.0f / gs) : 0.0f);
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_markov_argmax_p2",
+                &["chunks"],
+                &["out"],
+                SRC,
+                "",
+            )
+            .expect("markov_argmax_p2 kernel creation failed")
+        });
+
+        let out_shape = [2usize];
+        let mut outs = unsafe {
+            p2.call(
+                std::slice::from_ref(&chunks),
+                &[(&out_shape[..], MlxDType::U32)],
+                [TG, 1, 1],
+                [TG, 1, 1],
+                &[
+                    ("NC", TemplateArg::Int(nc as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                ],
+            )?
+        };
+        Ok(outs.remove(0))
+    }
+
+    /// Gumbel-Max coupled draft Markov epilogue: draws the deterministic
+    /// Gumbel-perturbed argmax `argmax_i (z[i] * inv_temp + et_gumbel(seed, pos[0], i))`
+    /// in one DRAM pass over vocab and returns `[2]` U32 `[tok_id, f32_bits(prob_of_tok)]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn markov_argmax_prob_sampled(
+        &self,
+        base: &Array,
+        delta: &Array,
+        fbias: &Array,
+        vb: Option<&Array>,
+        softcap: f32,
+        pos_arr: &Array,
+        seed: u64,
+        inv_temp: f32,
+    ) -> Result<Array> {
+        const TG: usize = 256;
+        const CH: usize = 2048;
+        let n = base.numel();
+        let nc = n.div_ceil(CH);
+        let has_vb = vb.is_some();
+        let params_f = Array::from_f32(&self.stream, &[2], &[softcap, inv_temp])?;
+        let seed_u = Array::from_u32(
+            &self.stream,
+            &[2],
+            &[seed as u32, (seed >> 32) as u32],
+        )?;
+        let vb_in = vb.cloned().unwrap_or_else(|| params_f.clone());
+        let pos_u32 = if pos_arr.dtype() == MlxDType::U32 {
+            pos_arr.clone()
+        } else {
+            pos_arr.cast(MlxDType::U32)?
+        };
+
+        let p1 = self.markov_sample_p1.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint start = tg * CH;
+    const float cap = params_f[0];
+    const float inv_t = params_f[1];
+    const bool use_cap = cap > 0.0f;
+    const uint seed_lo = seed_u[0];
+    const uint seed_hi = seed_u[1];
+    const uint pos = pos_u[0];
+
+    float zs[8];
+    float bs = -INFINITY;
+    float bz = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    float max_z = -INFINITY;
+    for (uint t = 0; t < 8; ++t) {
+      const uint idx = start + tid + t * TG;
+      if (idx < N) {
+        float v = static_cast<float>(base[idx]) + static_cast<float>(delta[idx]) + static_cast<float>(fbias[idx]);
+        if (use_cap) {
+          v = cap * metal::precise::tanh(v / cap);
+        }
+        if (HAS_VB) {
+          v += static_cast<float>(vb[idx]);
+        }
+        zs[t] = v;
+        if (metal::isfinite(v)) {
+          max_z = metal::max(max_z, v);
+          const float sc = v * inv_t + et_gumbel(seed_lo, seed_hi, pos, idx);
+          if (sc > bs || (sc == bs && idx < bi)) {
+            bs = sc;
+            bz = v;
+            bi = idx;
+          }
+        }
+      } else {
+        zs[t] = -INFINITY;
+      }
+    }
+
+    threadgroup float tg_bs[8];
+    threadgroup float tg_bz[8];
+    threadgroup uint tg_bi[8];
+    threadgroup float tg_mz[8];
+    threadgroup float tg_gmz[1];
+    threadgroup float tg_sum[8];
+
+    float sms = simd_max(bs);
+    uint smi = simd_min((bs == sms) ? bi : 0xFFFFFFFFu);
+    float smz = simd_max((bi == smi && bs == sms) ? bz : -INFINITY);
+    float sm_maxz = simd_max(max_z);
+    if (lane == 0) {
+      tg_bs[sg] = sms;
+      tg_bz[sg] = smz;
+      tg_bi[sg] = smi;
+      tg_mz[sg] = sm_maxz;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_bs[lane] : -INFINITY;
+      uint i = (lane < 8) ? tg_bi[lane] : 0xFFFFFFFFu;
+      float z = (lane < 8) ? tg_bz[lane] : -INFINITY;
+      float mz = (lane < 8) ? tg_mz[lane] : -INFINITY;
+      float gs = simd_max(s);
+      uint gi = simd_min((s == gs) ? i : 0xFFFFFFFFu);
+      float gz = simd_max((i == gi && s == gs) ? z : -INFINITY);
+      float gmz = simd_max(mz);
+      if (lane == 0) {
+        tg_gmz[0] = gmz;
+        chunks[tg * 5u + 0u] = as_type<uint>(gs);
+        chunks[tg * 5u + 1u] = gi;
+        chunks[tg * 5u + 2u] = as_type<uint>(gz);
+        chunks[tg * 5u + 3u] = as_type<uint>(gmz);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float gmz = tg_gmz[0];
+    float ls = 0.0f;
+    if (metal::isfinite(gmz)) {
+      for (uint t = 0; t < 8; ++t) {
+        const uint idx = start + tid + t * TG;
+        if (idx < N && metal::isfinite(zs[t])) {
+          ls += metal::fast::exp((zs[t] - gmz) * inv_t);
+        }
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) {
+      tg_sum[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_sum[lane] : 0.0f;
+      float tot = simd_sum(s);
+      if (lane == 0) {
+        chunks[tg * 5u + 4u] = as_type<uint>(tot);
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_markov_sample_p1",
+                &["base", "delta", "fbias", "vb", "params_f", "seed_u", "pos_u"],
+                &["chunks"],
+                SRC,
+                GUMBEL_HEADER,
+            )
+            .expect("markov_sample_p1 kernel creation failed")
+        });
+
+        let chunks_shape = [nc * 5];
+        let chunks = unsafe {
+            p1.call(
+                &[
+                    base.clone(),
+                    delta.clone(),
+                    fbias.clone(),
+                    vb_in,
+                    params_f.clone(),
+                    seed_u,
+                    pos_u32,
+                ],
+                &[(&chunks_shape[..], MlxDType::U32)],
+                [nc * TG, 1, 1],
+                [TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("CH", TemplateArg::Int(CH as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                    ("HAS_VB", TemplateArg::Bool(has_vb)),
+                ],
+            )?
+        }
+        .remove(0);
+
+        let p2 = self.markov_sample_p2.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const float inv_t = params_f[1];
+
+    float bs = -INFINITY;
+    float bz = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    float max_z = -INFINITY;
+    for (uint c = tid; c < NC; c += TG) {
+      float s = as_type<float>(chunks[c * 5u + 0u]);
+      uint i = chunks[c * 5u + 1u];
+      float z = as_type<float>(chunks[c * 5u + 2u]);
+      float mz = as_type<float>(chunks[c * 5u + 3u]);
+      if (metal::isfinite(mz)) {
+        max_z = metal::max(max_z, mz);
+      }
+      if (s > bs || (s == bs && i < bi)) {
+        bs = s;
+        bz = z;
+        bi = i;
+      }
+    }
+
+    threadgroup float tg_bs[8];
+    threadgroup float tg_bz[8];
+    threadgroup uint tg_bi[8];
+    threadgroup float tg_mz[8];
+    threadgroup float tg_gmz[1];
+    threadgroup float tg_gbz[1];
+    threadgroup uint tg_gbi[1];
+    threadgroup float tg_sum[8];
+
+    float sms = simd_max(bs);
+    uint smi = simd_min((bs == sms) ? bi : 0xFFFFFFFFu);
+    float smz = simd_max((bi == smi && bs == sms) ? bz : -INFINITY);
+    float sm_maxz = simd_max(max_z);
+    if (lane == 0) {
+      tg_bs[sg] = sms;
+      tg_bz[sg] = smz;
+      tg_bi[sg] = smi;
+      tg_mz[sg] = sm_maxz;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_bs[lane] : -INFINITY;
+      uint i = (lane < 8) ? tg_bi[lane] : 0xFFFFFFFFu;
+      float z = (lane < 8) ? tg_bz[lane] : -INFINITY;
+      float mz = (lane < 8) ? tg_mz[lane] : -INFINITY;
+      float gs = simd_max(s);
+      uint gi = simd_min((s == gs) ? i : 0xFFFFFFFFu);
+      float gz = simd_max((i == gi && s == gs) ? z : -INFINITY);
+      float gmz = simd_max(mz);
+      if (lane == 0) {
+        tg_gmz[0] = gmz;
+        tg_gbz[0] = gz;
+        tg_gbi[0] = gi;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float gmz = tg_gmz[0];
+    float ls = 0.0f;
+    if (metal::isfinite(gmz)) {
+      for (uint c = tid; c < NC; c += TG) {
+        float mz = as_type<float>(chunks[c * 5u + 3u]);
+        float cs = as_type<float>(chunks[c * 5u + 4u]);
+        if (metal::isfinite(mz)) {
+          ls += cs * metal::fast::exp((mz - gmz) * inv_t);
+        }
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) {
+      tg_sum[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_sum[lane] : 0.0f;
+      float tot = simd_sum(s);
+      if (lane == 0) {
+        float p = (tot > 0.0f && metal::isfinite(tg_gbz[0]) && metal::isfinite(gmz))
+            ? (metal::fast::exp((tg_gbz[0] - gmz) * inv_t) / tot)
+            : 0.0f;
+        out[0] = tg_gbi[0];
+        out[1] = as_type<uint>(p);
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_markov_sample_p2",
+                &["chunks", "params_f"],
+                &["out"],
+                SRC,
+                "",
+            )
+            .expect("markov_sample_p2 kernel creation failed")
+        });
+
+        let out_shape = [2usize];
+        let mut outs = unsafe {
+            p2.call(
+                &[chunks, params_f],
+                &[(&out_shape[..], MlxDType::U32)],
+                [TG, 1, 1],
+                [TG, 1, 1],
+                &[
+                    ("NC", TemplateArg::Int(nc as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                ],
+            )?
+        };
+        Ok(outs.remove(0))
+    }
+
+    /// Exact pure-temperature GPU Gumbel-Max sampling for `[R, V]` F32 logits:
+    /// row `r` draws `argmax_v (logits[r, v] * inv_temp + et_gumbel(seed, base_pos + r, v))`,
+    /// returning `[R]` I32 lazily on GPU (chains cleanly behind verify with zero host sync).
+    pub fn sample_gumbel_gpu(
+        &self,
+        logits: &Array,
+        seed: u64,
+        base_pos: u32,
+        inv_temp: f32,
+    ) -> Result<Array> {
+        let rows = logits.shape()[0];
+        let n = logits.shape()[1];
+        let nc = n.div_ceil(ARGMAX_CH);
+        let l32 = if logits.dtype() == MlxDType::F32 {
+            logits.contiguous()?
+        } else {
+            logits.cast(MlxDType::F32)?.contiguous()?
+        };
+        let meta_u = Array::from_u32(
+            &self.stream,
+            &[3],
+            &[seed as u32, (seed >> 32) as u32, base_pos],
+        )?;
+        let inv_t_arr = Array::from_f32(&self.stream, &[1], &[inv_temp])?;
+
+        let p1 = self.sample_gumbel_p1.get_or_init(|| {
+            let src = argmax_p1_source(
+                "({ const float _z = x[r * N + i]; metal::isfinite(_z) ? (_z * inv_t[0] + et_gumbel(meta_u[0], meta_u[1], meta_u[2] + r, i)) : -INFINITY; })",
+            );
+            let hdr = format!("{ARGMAX_BETTER}\n{GUMBEL_HEADER}");
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_sample_gumbel_p1",
+                &["x", "meta_u", "inv_t"],
+                &["pv", "pi"],
+                &src,
+                &hdr,
+            )
+            .expect("sample_gumbel_p1 kernel creation failed")
+        });
+        let p_shape = [rows, nc];
+        let mut p1_outs = unsafe {
+            p1.call(
+                &[l32, meta_u, inv_t_arr],
+                &[
+                    (&p_shape[..], MlxDType::F32),
+                    (&p_shape[..], MlxDType::U32),
+                ],
+                [nc * ARGMAX_TG, rows, 1],
+                [ARGMAX_TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("NC", TemplateArg::Int(nc as i32)),
+                    ("CH", TemplateArg::Int(ARGMAX_CH as i32)),
+                    ("TG", TemplateArg::Int(ARGMAX_TG as i32)),
+                ],
+            )?
+        };
+        let pi = p1_outs.pop().unwrap();
+        let pv = p1_outs.pop().unwrap();
+
+        let p2 = self.argmax_p2.get_or_init(|| {
+            let src = argmax_p2_source();
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_argmax_p2",
+                &["pv", "pi"],
+                &["out"],
+                &src,
+                ARGMAX_BETTER,
+            )
+            .expect("argmax_p2 kernel creation failed")
+        });
+        let out_shape = [rows];
+        let out = unsafe {
+            p2.call(
+                &[pv, pi],
+                &[(&out_shape[..], MlxDType::U32)],
+                [ARGMAX_TG, rows, 1],
+                [ARGMAX_TG, 1, 1],
+                &[
+                    ("NC", TemplateArg::Int(nc as i32)),
+                    ("TG", TemplateArg::Int(ARGMAX_TG as i32)),
+                ],
+            )?
+        }
+        .remove(0);
+        out.cast(MlxDType::I32)
+    }
+
+    /// Exact multi-row Gumbel-Max sampling with arbitrary `temperature`, `top_k`, and `top_p`.
+    /// Uses GPU sparse nucleus compaction (2 tiny kernels, zero 201k sort) to pull only
+    /// tokens within `14 * temperature` of each row's max, then applies exact `top_k`/`top_p`
+    /// filtering and deterministic `gumbel_noise_f32(seed, base_pos + r, token)`.
+    /// Falls back seamlessly to exact full-row filtering if any row exceeds 512 candidates.
+    pub fn sample_gumbel_rows(
+        &self,
+        logits: &Array,
+        seed: u64,
+        base_pos: u32,
+        temperature: f32,
+        top_k: Option<usize>,
+        top_p: f32,
+    ) -> Result<Vec<i32>> {
+        let rows = logits.shape()[0];
+        let n = logits.shape()[1];
+        let inv_temp = 1.0 / temperature;
+        if top_k.is_none() && top_p >= 1.0 {
+            return self
+                .sample_gumbel_gpu(logits, seed, base_pos, inv_temp)?
+                .to_i32_vec();
+        }
+        const CAP: usize = 512;
+        const TG: usize = 256;
+        let l32 = if logits.dtype() == MlxDType::F32 {
+            logits.contiguous()?
+        } else {
+            logits.cast(MlxDType::F32)?.contiguous()?
+        };
+        let inv_t_arr = Array::from_f32(&self.stream, &[2], &[inv_temp, 14.0 * temperature])?;
+
+        // Pass 1: per-row exact max & softmax denominator on GPU.
+        let k_stats = self.sample_topkp_stats.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint r = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const float inv_t = params_f[0];
+    const device float* rowp = x + size_t(r) * N;
+
+    float lm = -INFINITY;
+    for (uint i = tid; i < N; i += TG) {
+      float v = rowp[i];
+      if (metal::isfinite(v)) lm = metal::max(lm, v);
+    }
+    threadgroup float tg_m[8];
+    threadgroup float tg_gm[1];
+    threadgroup float tg_s[8];
+    float sm = simd_max(lm);
+    if (lane == 0) tg_m[sg] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float m = simd_max((lane < 8) ? tg_m[lane] : -INFINITY);
+      if (lane == 0) tg_gm[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gm = tg_gm[0];
+    float ls = 0.0f;
+    if (metal::isfinite(gm)) {
+      for (uint i = tid; i < N; i += TG) {
+        float v = rowp[i];
+        if (metal::isfinite(v)) ls += metal::fast::exp((v - gm) * inv_t);
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) tg_s[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float tot = simd_sum((lane < 8) ? tg_s[lane] : 0.0f);
+      if (lane == 0) {
+        stats[r * 2u + 0u] = gm;
+        stats[r * 2u + 1u] = tot;
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_sample_topkp_stats",
+                &["x", "params_f"],
+                &["stats"],
+                SRC,
+                "",
+            )
+            .expect("sample_topkp_stats kernel creation failed")
+        });
+        let stats_shape = [rows * 2];
+        let stats = unsafe {
+            k_stats.call(
+                &[l32.clone(), inv_t_arr.clone()],
+                &[(&stats_shape[..], MlxDType::F32)],
+                [TG, rows, 1],
+                [TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                ],
+            )?
+        }
+        .remove(0);
+
+        // Pass 2: compact candidates with `z >= row_max - 14 * T` into `[R, CAP]`.
+        let k_col = self.sample_topkp_collect.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint i = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    if (i >= N) return;
+    const float gm = stats[r * 2u + 0u];
+    const float v = x[size_t(r) * N + i];
+    if (metal::isfinite(gm) && metal::isfinite(v) && v >= gm - params_f[1]) {
+      uint slot = atomic_fetch_add_explicit(&counts[r], 1u, memory_order_relaxed);
+      if (slot < CAP) {
+        atomic_store_explicit(&c_ids[r * CAP + slot], i, memory_order_relaxed);
+        atomic_store_explicit(&c_vals[r * CAP + slot], as_type<uint>(v), memory_order_relaxed);
+      }
+    }
+"#;
+            MetalKernel::new_with_options(
+                &self.stream,
+                "et_inkling2_sample_topkp_collect",
+                &["x", "stats", "params_f"],
+                &["counts", "c_ids", "c_vals"],
+                SRC,
+                "",
+                true,
+                true,
+            )
+            .expect("sample_topkp_collect kernel creation failed")
+        });
+        let counts_shape = [rows];
+        let c_shape = [rows, CAP];
+        let mut col_outs = unsafe {
+            k_col.call_with_init(
+                &[l32.clone(), stats.clone(), inv_t_arr],
+                &[
+                    (&counts_shape[..], MlxDType::U32),
+                    (&c_shape[..], MlxDType::U32),
+                    (&c_shape[..], MlxDType::U32),
+                ],
+                [n.div_ceil(TG) * TG, rows, 1],
+                [TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("CAP", TemplateArg::Int(CAP as i32)),
+                ],
+                Some(0.0),
+            )?
+        };
+        let c_vals_arr = col_outs.pop().unwrap();
+        let c_ids_arr = col_outs.pop().unwrap();
+        let counts_arr = col_outs.pop().unwrap();
+
+        let stats_host = stats.to_f32_vec()?;
+        let counts_host = counts_arr.to_u32_vec()?;
+        let ids_host = c_ids_arr.to_u32_vec()?;
+        let vals_host = c_vals_arr.to_u32_vec()?;
+
+        let mut out = Vec::with_capacity(rows);
+        let mut full_host: Option<Vec<f32>> = None;
+        for r in 0..rows {
+            let gm = stats_host[r * 2];
+            let tot = stats_host[r * 2 + 1];
+            let cnt = counts_host[r] as usize;
+            let pos = base_pos + r as u32;
+            let mut used_sparse = cnt > 0 && cnt <= CAP;
+            let mut cands: Vec<(u32, f32)> = if used_sparse {
+                (0..cnt)
+                    .map(|j| (ids_host[r * CAP + j], f32::from_bits(vals_host[r * CAP + j])))
+                    .collect()
+            } else {
+                // Exact full-row fallback for ultra-flat distributions (>512 tokens within 14*T).
+                if full_host.is_none() {
+                    full_host = Some(l32.to_f32_vec()?);
+                }
+                let row_slice = &full_host.as_ref().unwrap()[r * n..(r + 1) * n];
+                row_slice
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &v)| v.is_finite())
+                    .map(|(idx, &v)| (idx as u32, v))
+                    .collect()
+            };
+            if cands.is_empty() {
+                out.push(0);
+                continue;
+            }
+            // Sort descending by logit, tie-break ascending by token ID (matches CpuTokenSampler).
+            cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            if let Some(k) = top_k {
+                if cands.len() > k {
+                    cands.truncate(k);
+                }
+            }
+            // Apply exact top_p nucleus cutoff against total probability mass `tot`.
+            // If the sparse window did not yet cover `top_p`, fall back to the full row for exactness.
+            if top_p < 1.0 && tot > 0.0 {
+                let mut cum = 0.0f32;
+                let mut keep = 1usize;
+                for (i, &(_, z)) in cands.iter().enumerate() {
+                    cum += ((z - gm) * inv_temp).exp() / tot;
+                    keep = i + 1;
+                    if cum >= top_p {
+                        break;
+                    }
+                }
+                if used_sparse && cum < top_p && top_k.is_none_or(|k| cands.len() < k) {
+                    used_sparse = false;
+                    let _ = used_sparse;
+                    if full_host.is_none() {
+                        full_host = Some(l32.to_f32_vec()?);
+                    }
+                    let row_slice = &full_host.as_ref().unwrap()[r * n..(r + 1) * n];
+                    cands = row_slice
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &v)| v.is_finite())
+                        .map(|(idx, &v)| (idx as u32, v))
+                        .collect();
+                    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    if let Some(k) = top_k {
+                        if cands.len() > k {
+                            cands.truncate(k);
+                        }
+                    }
+                    cum = 0.0;
+                    keep = 1;
+                    for (i, &(_, z)) in cands.iter().enumerate() {
+                        cum += ((z - gm) * inv_temp).exp() / tot;
+                        keep = i + 1;
+                        if cum >= top_p {
+                            break;
+                        }
+                    }
+                }
+                cands.truncate(keep);
+            }
+            let mut best_sc = f32::NEG_INFINITY;
+            let mut best_tok = cands[0].0;
+            for &(tok, z) in &cands {
+                let sc = z * inv_temp + gumbel_noise_f32(seed, pos, tok);
+                if sc > best_sc || (sc == best_sc && tok < best_tok) {
+                    best_sc = sc;
+                    best_tok = tok;
+                }
+            }
+            out.push(best_tok as i32);
+        }
+        Ok(out)
+    }
+
+    /// Tiny GPU-side acceptance prefix length: counts longest prefix `a in 0..=K`
+    /// where `target[i] == props[i]`, returning `[1]` I32 so the next draft cycle
+    /// can chain directly behind verify without a host round-trip.
+    pub fn accept_len(&self, target: &Array, props: &Array, k: usize) -> Result<Array> {
+        let kernel = self.accept_len.get_or_init(|| {
+            const SRC: &str = r#"
+    uint a = 0;
+    while (a < K && target[a] == props[a]) {
+      a += 1u;
+    }
+    out[0] = int(a);
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_accept_len",
+                &["target", "props"],
+                &["out"],
+                SRC,
+                "",
+            )
+            .expect("accept_len kernel creation failed")
+        });
+        let out_shape = [1usize];
+        let mut outs = unsafe {
+            kernel.call(
+                &[target.clone(), props.clone()],
+                &[(&out_shape[..], MlxDType::I32)],
+                [1, 1, 1],
+                [1, 1, 1],
+                &[("K", TemplateArg::Int(k as i32))],
+            )?
+        };
+        Ok(outs.remove(0))
+    }
+
     /// Certified q8 g64 LM-head screen argmax for BF16 `w` `[V, H]` and `x` `[R, H]`.
     /// Returns `[R]` I32 token IDs, or `-1` everywhere if the certificate fails.
     pub fn screen_argmax(&self, w: &Array, x: &Array, screen: &VerifyHeadScreen) -> Result<Array> {
@@ -1125,7 +2165,8 @@ impl ExactGemvKernels {
         } else {
             x.cast(w.dtype())?
         };
-        let per_tg = SCREEN_TM * SCREEN_BM;
+        let tm = if rows > 4 { 1 } else { SCREEN_TM };
+        let per_tg = tm * SCREEN_BM;
         let ntg = n_out.div_ceil(per_tg);
 
         let k_q8 = self.screen_q8.get_or_init(|| {
@@ -1158,11 +2199,12 @@ impl ExactGemvKernels {
                 [ntg * 32 * SCREEN_BM, 1, 1],
                 [32 * SCREEN_BM, 1, 1],
                 &[
+                    ("T", TemplateArg::DType(w.dtype())),
                     ("R", TemplateArg::Int(rows as i32)),
                     ("H", TemplateArg::Int(k as i32)),
                     ("V", TemplateArg::Int(n_out as i32)),
                     ("VU", TemplateArg::Int(screen.unpadded as i32)),
-                    ("TM", TemplateArg::Int(SCREEN_TM as i32)),
+                    ("TM", TemplateArg::Int(tm as i32)),
                     ("BM", TemplateArg::Int(SCREEN_BM as i32)),
                     ("NTG", TemplateArg::Int(ntg as i32)),
                 ],
@@ -1300,6 +2342,239 @@ impl ExactGemvKernels {
                     ("CAP", TemplateArg::Int(SCREEN_CAP as i32)),
                     ("TG", TemplateArg::Int(256)),
                     ("R", TemplateArg::Int(rows as i32)),
+                ],
+            )?
+        };
+        Ok(outs.remove(0))
+    }
+}
+
+/// Coalesced SoA Block-128 12-bit BF16 decode (`crate::dense12` v2 format).
+/// Each lane reads 1 aligned `uint32_t` from `sm_plane` (128 B/simdgroup = 1 cache line)
+/// and 1 aligned `uint16_t` from `exp_plane` (64 B/simdgroup). `blk_base` is uniform
+/// across all 32 lanes in a 128-element block (<0.7% escaped blocks).
+const DENSE12_HEADER: &str = r#"
+template <typename T>
+inline void dense12_load4(
+    const device uint8_t* sm_plane,
+    const device uint8_t* exp_plane,
+    const device uint8_t* blk_base,
+    const device int32_t* esc_idx,
+    const device T* esc_blocks,
+    int row, int bn, int cols, int nb,
+    thread T inter[4]) {
+  const int blk = bn >> 7;
+  const uint8_t bb = blk_base[size_t(row) * nb + blk];
+  if (bb != 0xFFu) {
+    const uint b0 = uint(bb);
+    const uint sm = *((const device uint32_t*)(sm_plane + size_t(row) * cols + bn));
+    const uint ex = uint(*((const device uint16_t*)(exp_plane + size_t(row) * (cols >> 1) + (bn >> 1))));
+    const uint m0 = sm & 0xFFu;
+    const uint m1 = (sm >> 8) & 0xFFu;
+    const uint m2 = (sm >> 16) & 0xFFu;
+    const uint m3 = sm >> 24;
+    inter[0] = as_type<T>(ushort(((m0 & 0x80u) << 8) | (m0 & 0x7Fu) | ((b0 + (ex & 15u)) << 7)));
+    inter[1] = as_type<T>(ushort(((m1 & 0x80u) << 8) | (m1 & 0x7Fu) | ((b0 + ((ex >> 4) & 15u)) << 7)));
+    inter[2] = as_type<T>(ushort(((m2 & 0x80u) << 8) | (m2 & 0x7Fu) | ((b0 + ((ex >> 8) & 15u)) << 7)));
+    inter[3] = as_type<T>(ushort(((m3 & 0x80u) << 8) | (m3 & 0x7Fu) | ((b0 + (ex >> 12)) << 7)));
+  } else {
+    const int ei = esc_idx[size_t(row) * nb + blk];
+    const vec<T, 4> v = *((const device vec<T, 4>*)(esc_blocks + size_t(ei) * 128 + (bn & 127)));
+    inter[0] = v.x;
+    inter[1] = v.y;
+    inter[2] = v.z;
+    inter[3] = v.w;
+  }
+}
+"#;
+
+/// Loads `inter[0..4]` for row `out_row + tm`, columns `bn..bn + 4`, from the v2 SoA Block-128 layout.
+const DENSE12_MULTIROW_LOAD: &str = r#"        dense12_load4<T>(sm_plane, exp_plane, blk_base, esc_idx, esc_blocks, out_row + tm, bn, IN, NB, inter);
+"#;
+
+/// Loads four weights of row `rows12[r]` at vec4 index `index` as `vec<float, 4>`.
+fn dense12_wide_load(index: &str) -> String {
+    format!("dense12_v4_t<T>(sm_plane, exp_plane, blk_base, esc_idx, esc_blocks, rows12[r], {index}, K, NB)")
+}
+
+const DENSE12_WIDE_HELPER: &str = r#"
+template <typename T>
+inline vec<float, 4> dense12_v4_t(
+    const device uint8_t* sm_plane,
+    const device uint8_t* exp_plane,
+    const device uint8_t* blk_base,
+    const device int32_t* esc_idx,
+    const device T* esc_blocks,
+    int row, int g, int cols, int nb) {
+  const int bn = g << 2;
+  const int blk = g >> 5;
+  const uint8_t bb = blk_base[size_t(row) * nb + blk];
+  if (bb != 0xFFu) {
+    const uint b0 = uint(bb);
+    const uint sm = *((const device uint32_t*)(sm_plane + size_t(row) * cols + bn));
+    const uint ex = uint(*((const device uint16_t*)(exp_plane + size_t(row) * (cols >> 1) + (bn >> 1))));
+    const uint m0 = sm & 0xFFu;
+    const uint m1 = (sm >> 8) & 0xFFu;
+    const uint m2 = (sm >> 16) & 0xFFu;
+    const uint m3 = sm >> 24;
+    const uint u0 = ((m0 & 0x80u) << 8) | (m0 & 0x7Fu) | ((b0 + (ex & 15u)) << 7);
+    const uint u1 = ((m1 & 0x80u) << 8) | (m1 & 0x7Fu) | ((b0 + ((ex >> 4) & 15u)) << 7);
+    const uint u2 = ((m2 & 0x80u) << 8) | (m2 & 0x7Fu) | ((b0 + ((ex >> 8) & 15u)) << 7);
+    const uint u3 = ((m3 & 0x80u) << 8) | (m3 & 0x7Fu) | ((b0 + (ex >> 12)) << 7);
+    return vec<float, 4>(as_type<float>(u0 << 16), as_type<float>(u1 << 16),
+                         as_type<float>(u2 << 16), as_type<float>(u3 << 16));
+  } else {
+    const int ei = esc_idx[size_t(row) * nb + blk];
+    return vec<float, 4>(*((const device vec<T, 4>*)(esc_blocks + size_t(ei) * 128 + (bn & 127))));
+  }
+}
+"#;
+
+fn replace_once(src: &str, old: &str, new: &str) -> String {
+    assert_eq!(src.matches(old).count(), 1, "dense12 kernel source anchor drifted: {old}");
+    src.replace(old, new)
+}
+
+fn multirow12_source() -> String {
+    let s = replace_once(
+        MULTIROW_GEMV_SOURCE,
+        "    const device T* matp = mat + size_t(out_row) * matrix_ld;\n",
+        "    static_assert(TN == 4, \"dense12 loads 4-weight groups\");\n",
+    );
+    let s = replace_once(
+        &s,
+        "        for (int tn = 0; tn < TN; tn++) {\n          inter[tn] = matp[mat_offset + bn + tn];\n        }\n",
+        DENSE12_MULTIROW_LOAD,
+    );
+    replace_once(
+        &s,
+        "        for (int tn = 0; tn < TN; tn++) {\n          inter[tn] = bn + tn < in_vec_size ? matp[tm * matrix_ld + bn + tn] : T(0);\n        }\n",
+        &format!(
+            "        if (bn < in_vec_size) {{\n{DENSE12_MULTIROW_LOAD}        }} else {{\n          for (int tn = 0; tn < TN; tn++) inter[tn] = T(0);\n        }}\n"
+        ),
+    )
+}
+
+fn wide12_source() -> String {
+    let s = replace_once(
+        WIDE_GEMV_SOURCE,
+        "    const device vec<T, 4>* w4[RPS];\n",
+        "    int rows12[RPS];\n",
+    );
+    let s = replace_once(
+        &s,
+        "      w4[r] = (const device vec<T, 4>*)(mat + size_t(row) * K);\n",
+        "      rows12[r] = row;\n",
+    );
+    let s = replace_once(
+        &s,
+        "wf[r][i] = vec<float, 4>(w4[r][base + i * KL + k_lane]);",
+        &format!("wf[r][i] = {};", dense12_wide_load("base + i * KL + k_lane")),
+    );
+    replace_once(
+        &s,
+        "wf[r] = vec<float, 4>(w4[r][idx]);",
+        &format!("wf[r] = {};", dense12_wide_load("idx")),
+    )
+}
+
+impl ExactGemvKernels {
+    fn dense12_inputs(w: &Dense12Weight) -> [Array; 5] {
+        [
+            w.sm_plane.clone(),
+            w.exp_plane.clone(),
+            w.blk_base.clone(),
+            w.esc_idx.clone(),
+            w.esc_blocks.clone(),
+        ]
+    }
+
+    /// [`multirow_gemv`](Self::multirow_gemv) reading a 12-bit packed BF16 weight (v2 SoA Block-128).
+    /// The decode is exact, so the result is bit-equal to `multirow_gemv` on the original weight.
+    pub fn multirow_gemv12(&self, w: &Dense12Weight, x: &Array) -> Result<Array> {
+        let (n_out, k, nb) = (w.header.rows, w.header.cols, w.header.n_blocks);
+        let rows = x.shape()[0];
+        let (bm, bn, sm, sn, tm, tn) = gemv_params(n_out, k);
+        let per_tgp = bm * sm * tm;
+        let threads = 32 * bn * bm;
+        let n_tgp = n_out.div_ceil(per_tgp);
+        let xin = if x.dtype() == MlxDType::BF16 {
+            x.clone()
+        } else {
+            x.cast(MlxDType::BF16)?
+        };
+        let kernel = self.multirow12.get_or_init(|| {
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_multirow_gemv12_v2f",
+                &["sm_plane", "exp_plane", "blk_base", "esc_idx", "esc_blocks", "vec"],
+                &["out"],
+                &multirow12_source(),
+                DENSE12_HEADER,
+            )
+            .expect("multirow_gemv12 kernel creation failed")
+        });
+        let [sm_p, exp_p, bb_p, ei_p, eb_p] = Self::dense12_inputs(w);
+        let out_shape = [rows, n_out];
+        let mut outs = unsafe {
+            kernel.call(
+                &[sm_p, exp_p, bb_p, ei_p, eb_p, xin],
+                &[(&out_shape[..], MlxDType::BF16)],
+                [n_tgp * threads, 1, 1],
+                [threads, 1, 1],
+                &[
+                    ("T", TemplateArg::DType(MlxDType::BF16)),
+                    ("R", TemplateArg::Int(rows as i32)),
+                    ("IN", TemplateArg::Int(k as i32)),
+                    ("NB", TemplateArg::Int(nb as i32)),
+                    ("OUT", TemplateArg::Int(n_out as i32)),
+                    ("BM", TemplateArg::Int(bm as i32)),
+                    ("BN", TemplateArg::Int(bn as i32)),
+                    ("SM", TemplateArg::Int(sm as i32)),
+                    ("SN", TemplateArg::Int(sn as i32)),
+                    ("TM", TemplateArg::Int(tm as i32)),
+                    ("TN", TemplateArg::Int(tn as i32)),
+                ],
+            )?
+        };
+        Ok(outs.remove(0))
+    }
+
+    /// [`wide_gemv`](Self::wide_gemv) reading a 12-bit packed BF16 weight (v2 SoA Block-128); bit-equal to it.
+    pub fn wide_gemv12(&self, w: &Dense12Weight, x: &Array) -> Result<Array> {
+        let (n, k, nb) = (w.header.rows, w.header.cols, w.header.n_blocks);
+        let v = x.shape()[0];
+        let sgs = WIDE_GEMV_SGS;
+        let rps = WIDE_GEMV_RPS;
+        let per_tg = sgs * rps;
+        let n_tg = n.div_ceil(per_tg);
+        let kernel = self.wide12.get_or_init(|| {
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_wide_gemv12_v2f",
+                &["sm_plane", "exp_plane", "blk_base", "esc_idx", "esc_blocks", "xv"],
+                &["out"],
+                &wide12_source(),
+                &format!("{DENSE12_HEADER}{DENSE12_WIDE_HELPER}"),
+            )
+            .expect("wide_gemv12 kernel creation failed")
+        });
+        let [sm_p, exp_p, bb_p, ei_p, eb_p] = Self::dense12_inputs(w);
+        let out_shape = [v, n];
+        let mut outs = unsafe {
+            kernel.call(
+                &[sm_p, exp_p, bb_p, ei_p, eb_p, x.clone()],
+                &[(&out_shape[..], MlxDType::BF16)],
+                [n_tg * 32 * sgs, 1, 1],
+                [32 * sgs, 1, 1],
+                &[
+                    ("T", TemplateArg::DType(MlxDType::BF16)),
+                    ("V", TemplateArg::Int(v as i32)),
+                    ("K", TemplateArg::Int(k as i32)),
+                    ("NB", TemplateArg::Int(nb as i32)),
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("SGS", TemplateArg::Int(sgs as i32)),
+                    ("RPS", TemplateArg::Int(rps as i32)),
                 ],
             )?
         };
