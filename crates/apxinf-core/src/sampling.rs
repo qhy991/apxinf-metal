@@ -253,6 +253,11 @@ pub trait TokenSampler {
     fn spec(&self) -> TokenSamplingSpec;
     fn begin(&mut self, init: TokenSamplingInit<'_>) -> Result<()>;
     fn sample(&mut self, logits: NextTokenLogits<'_>) -> Result<TokenSample>;
+    /// Optional RNG key recorded during `begin()`, used by speculative/device
+    /// sampling sequences that draw per-position deterministic noise.
+    fn rng_key(&self) -> Option<RngKey> {
+        None
+    }
 }
 
 /// Reusable standard-normal generator bound to one stable output tensor.

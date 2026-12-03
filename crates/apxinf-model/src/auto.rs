@@ -209,7 +209,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not text".into())),
             Self::Decision(model) => Ok(model.capabilities()),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
-            Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+            Self::Speech(_) => Err(Error::Other("loaded model is speech, not text".into())),
         }
     }
 
