@@ -1172,6 +1172,12 @@ fn submit(
         .map(|v| v.as_u64().unwrap() as u32)
         .collect();
     let maximum = command["max_tokens"].as_u64().unwrap() as usize;
+    // Hoisted deliberately: `vocab_size()` used to materialise the whole
+    // vocabulary per call, so leaving it inside the `any` closure below made
+    // this validation cost ~2.9 ms per prompt token (302 ms of client wall at
+    // 101 tokens, measured 2026-12-04). Keep the scalar out of the loop even
+    // though the tokenizer now caches it.
+    let vocab_size = tokenizer.vocab_size();
     let invalid = command["model_revision"] != model_revision
         || command["capability_revision"] != capability_revision
         || command["eos_token_ids"] != json!(eos)
@@ -1180,7 +1186,7 @@ fn submit(
             .len()
             .checked_add(maximum)
             .is_none_or(|n| n > args.max_context)
-        || tokens.iter().any(|t| *t as usize >= tokenizer.vocab_size())
+        || tokens.iter().any(|t| *t as usize >= vocab_size)
         || state.draining;
     state.active = Some(Attempt {
         command,

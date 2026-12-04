@@ -250,6 +250,17 @@ pub struct Tokenizer {
     inner: HfTokenizer,
     config: TokenizerConfig,
     chat_template: Option<String>,
+    /// Cached `inner.get_vocab_size(true)`.
+    ///
+    /// The Hugging Face implementation materialises the whole vocabulary on
+    /// every call (`TokenizerImpl::get_vocab` clones a ~128k-entry
+    /// `HashMap<String, u32>` and its interned strings). A caller that compares
+    /// a token id against it *inside a per-token loop* therefore re-clones the
+    /// vocabulary once per prompt token; the LFM3 serving worker did exactly
+    /// that and paid **~2.9 ms per prompt token** (302 ms of client wall at 101
+    /// tokens, measured 2026-12-04). Cache the scalar at construction, and keep
+    /// it exact in `add_tokens`, so `vocab_size()` cannot become a clone again.
+    vocab_size: usize,
 }
 
 /// Emits stable byte-level segments and checks contextual decoder prefixes.
@@ -329,11 +340,30 @@ impl Tokenizer {
                 .and_then(|candidate| std::fs::read_to_string(candidate).ok())
         });
 
+        let vocab_size = inner.get_vocab_size(true);
         Ok(Self {
             inner,
             config,
             chat_template,
+            vocab_size,
         })
+    }
+
+    /// Test-only constructor: caches the vocabulary size exactly like the two
+    /// production constructors, so a test literal cannot bypass the cache.
+    #[cfg(test)]
+    pub(crate) fn from_hf(
+        inner: HfTokenizer,
+        config: TokenizerConfig,
+        chat_template: Option<String>,
+    ) -> Self {
+        let vocab_size = inner.get_vocab_size(true);
+        Self {
+            inner,
+            config,
+            chat_template,
+            vocab_size,
+        }
     }
 
     /// Build the byte-level BPE tokenizer that Transformers 5 `Qwen2Tokenizer`
@@ -418,10 +448,12 @@ impl Tokenizer {
             .chat_template
             .clone()
             .or_else(|| std::fs::read_to_string(template).ok());
+        let vocab_size = inner.get_vocab_size(true);
         Ok(Self {
             inner,
             config,
             chat_template,
+            vocab_size,
         })
     }
 
@@ -450,7 +482,11 @@ impl Tokenizer {
             .cloned()
             .map(|token| AddedToken::from(token, false))
             .collect::<Vec<_>>();
-        self.inner.add_tokens(&tokens)
+        let inserted = self.inner.add_tokens(&tokens);
+        // The cache must stay exact; a stale size would silently mis-validate
+        // every later request.
+        self.vocab_size += inserted;
+        inserted
     }
 
     /// Resolve one token to its vocabulary ID.
@@ -492,8 +528,12 @@ impl Tokenizer {
     }
 
     /// Get the vocabulary size.
+    ///
+    /// O(1): the value is cached at construction precisely because the upstream
+    /// `get_vocab_size` clones the entire vocabulary (see [`Tokenizer::vocab_size`]'s
+    /// field documentation).
     pub fn vocab_size(&self) -> usize {
-        self.inner.get_vocab_size(true)
+        self.vocab_size
     }
 
     /// Get the EOS token ID.
@@ -892,13 +932,42 @@ mod tests {
         }
     }
 
+    /// The serving worker compares every prompt token against `vocab_size()`.
+    /// It used to call that method *inside* the per-token closure, and the
+    /// upstream implementation materialises the whole vocabulary on every call
+    /// (302 ms of client wall for a 101-token prompt, measured 2026-12-04).
+    /// Guard the invariant the cache exists for: the scalar is stable across
+    /// calls and stays exact after `add_tokens`.
+    #[test]
+    fn vocab_size_is_cached_and_tracks_added_tokens() {
+        let mut tokenizer = Tokenizer::from_hf(
+            HfTokenizer::new(WordLevel::default()),
+            TokenizerConfig::default(),
+            None,
+        );
+        let before = tokenizer.vocab_size();
+        assert_eq!(
+            before,
+            tokenizer.vocab_size(),
+            "the cached scalar must be stable across calls"
+        );
+        let inserted =
+            tokenizer.add_tokens(&["<|cache_a|>".to_string(), "<|cache_b|>".to_string()]);
+        assert!(inserted > 0, "adding new tokens must report the insertions");
+        assert_eq!(
+            tokenizer.vocab_size(),
+            before + inserted,
+            "add_tokens must keep the cache exact"
+        );
+    }
+
     #[test]
     fn hf_helpers_are_only_registered_for_explicit_template_options() {
-        let mut tokenizer = Tokenizer {
-            inner: HfTokenizer::new(WordLevel::default()),
-            config: TokenizerConfig::default(),
-            chat_template: Some("{{ 'a<&' | tojson }}".into()),
-        };
+        let mut tokenizer = Tokenizer::from_hf(
+            HfTokenizer::new(WordLevel::default()),
+            TokenizerConfig::default(),
+            Some("{{ 'a<&' | tojson }}".into()),
+        );
         // Compare the legacy path to the unmodified upstream environment,
         // including builds that enable MiniJinja's optional builtin tojson.
         let source = tokenizer.chat_template.as_ref().unwrap();
@@ -926,11 +995,11 @@ mod tests {
 
     #[test]
     fn explicit_template_uses_hf_block_whitespace_without_changing_legacy() {
-        let tokenizer = Tokenizer {
-            inner: HfTokenizer::new(WordLevel::default()),
-            config: TokenizerConfig::default(),
-            chat_template: Some("before\n   {% if true %}\nafter\n   {% endif %}\nend".into()),
-        };
+        let tokenizer = Tokenizer::from_hf(
+            HfTokenizer::new(WordLevel::default()),
+            TokenizerConfig::default(),
+            Some("before\n   {% if true %}\nafter\n   {% endif %}\nend".into()),
+        );
         assert_eq!(
             tokenizer
                 .apply_chat_template_with_options(&[], &serde_json::Map::new())
@@ -945,11 +1014,11 @@ mod tests {
 
     #[test]
     fn explicit_template_options_preserve_exact_prompt_bytes() {
-        let tokenizer = Tokenizer {
-            inner: HfTokenizer::new(WordLevel::default()),
-            config: TokenizerConfig::default(),
-            chat_template: Some("{{ messages[0].content }}\n\n{% if enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}".into()),
-        };
+        let tokenizer = Tokenizer::from_hf(
+            HfTokenizer::new(WordLevel::default()),
+            TokenizerConfig::default(),
+            Some("{{ messages[0].content }}\n\n{% if enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}".into()),
+        );
         let messages = [ChatMessage::user("hello")];
         let mut options = serde_json::Map::new();
         options.insert("enable_thinking".into(), false.into());
@@ -979,11 +1048,11 @@ mod tests {
             .unk_token("[UNK]".to_owned())
             .build()
             .unwrap();
-        Tokenizer {
-            inner: HfTokenizer::new(model),
-            config: TokenizerConfig::default(),
-            chat_template: Some("{{ bos_token }}|{{ eos_token }}".to_owned()),
-        }
+        Tokenizer::from_hf(
+            HfTokenizer::new(model),
+            TokenizerConfig::default(),
+            Some("{{ bos_token }}|{{ eos_token }}".to_owned()),
+        )
     }
 
     fn legacy_fallback_prompt(tokenizer: &Tokenizer) -> String {
@@ -1214,11 +1283,11 @@ mod tests {
             .unk_token("[UNK]".to_string())
             .build()
             .unwrap();
-        let mut tokenizer = Tokenizer {
-            inner: HfTokenizer::new(model),
-            config: TokenizerConfig::default(),
-            chat_template: None,
-        };
+        let mut tokenizer = Tokenizer::from_hf(
+            HfTokenizer::new(model),
+            TokenizerConfig::default(),
+            None,
+        );
 
         assert_eq!(
             tokenizer.add_tokens(&["<|propri|>".to_string(), "<|action|>".to_string()]),
@@ -1232,11 +1301,11 @@ mod tests {
 
     #[test]
     fn explicit_decode_keeps_tool_protocol_special_tokens() {
-        let mut tokenizer = Tokenizer {
-            inner: HfTokenizer::new(WordLevel::default()),
-            config: TokenizerConfig::default(),
-            chat_template: None,
-        };
+        let mut tokenizer = Tokenizer::from_hf(
+            HfTokenizer::new(WordLevel::default()),
+            TokenizerConfig::default(),
+            None,
+        );
         tokenizer
             .inner
             .add_special_tokens(&[AddedToken::from("<function>", true)]);
