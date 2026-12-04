@@ -4,7 +4,9 @@
 
 - 相关队列：QUEUE.md v2 第 8 项（Lead 决策 2026-11-19 22:01「4-bit 可以，最高价值杠杆」；Lead 修订 2026-11-19 22:05「M4 现场量化，不从 M1 拷」）。
 - 权威代码基座：`agent/lfm3-dig`，tip（本 commit 之前）`9f12e4d9`（QUEUE #6 预登记），base `feat/lfm3-metal`。
-- **交付状态（round-81 定稿）**：QUEUE #8 已随 PR #132 **合并**入 `feat/lfm3-metal`（merge commit `e353eda5`）；两产品门判定：**G4-speed PASS（3.26–3.31×，≤ llama Q4）+ G1′ PARTIAL（n=20，both −5.00pp / either 0.00pp，A/A DISAGREE caveat 保留）** ⇒ 按 §5 = **PARTIAL**：4-bit 保持 opt-in（`APXINF_LFM3_4BIT=1`），**BF16 默认**。Lead 09:31 已接受该 opt-in 形态为 campaign 收口状态，无待裁决项。
+- **交付状态（round-81 定稿）**：QUEUE #8 已随 PR #132 **合并**入 `feat/lfm3-metal`（merge commit `e353eda5`）；两产品门判定：**G4-speed PASS（3.26–3.31×，≤ llama Q4）+ G1′ PARTIAL（n=20，both −5.00pp / either 0.00pp，A/A DISAGREE caveat 保留）** ⇒ 按 §5 = **PARTIAL**：4-bit 保持 opt-in（`APXINF_LFM3_4BIT=1`），**BF16 默认**。Lead 09:31 已接受该 opt-in 形态为 campaign 收口状态，无待裁决项。**（本条已被下方 2026-12-04 Owner 决策取代：4-bit 现为推荐配置。）**
+
+- **Owner 决策 2026-12-04（最终；覆盖本文所有「留 Lead 裁决」表述）**：接受 both 口径 **−5.00pp**（either 0.00pp）的质量代价，**原生 4-bit 是本 target 的推荐配置（速度优先）**。推荐配置 = `APXINF_LFM3_4BIT=1`；**开关语义不变，不做静默默认翻转**（BF16 仍是未显式打开时的路径，也是质量优先回退）。适用边界：n=20、两臂 solved spread 10.00/5.00pp 的 A/A DISAGREE caveat 仍在，所以这是「速度优先」的默认选择，**不是质量等价声明**；质量敏感场景请显式留在 BF16。
 
 ---
 
@@ -73,8 +75,10 @@
 
 交付规则：**两门（G1′ 质量 + G4-speed 速度）都过 ⇒ 开 PR**（4-bit 默认可用 `APXINF_LFM3_4BIT=1` 打开，BF16 保持默认直到用户确认切换）；**任一不过 ⇒ 记录五档 + 数字，仍开 PR 作为"已测量实现"**。G1-diag 仅诊断，不再单独判 INVALID。
 
+**2026-12-04 Owner 裁决（覆盖本节「留用户确认切换」）**：接受 PARTIAL 等级的质量代价（both −5.00pp / either 0.00pp，n=20，A/A spread >5pp），**4-bit 成为本 target 的推荐配置**；开关仍为 opt-in，不做静默默认翻转，BF16 保留为质量优先回退。
+
 - **WIN**：G4-speed 过（≥2.5× vs BF16 且 ≤ llama Q4）+ G1′ 过（solved rate 掉 ≤3 点）+ A/A 净 + G3 空臂检查净 ⇒ 建议 4-bit 为原生默认（BF16 仍默认直至用户确认），4-bit opt-in 就绪。
-- **PARTIAL**：G4-speed 过但 G1′ 掉 3–10 点 ⇒ 默认 BF16，4-bit opt-in。
+- **PARTIAL**：G4-speed 过但 G1′ 掉 3–10 点 ⇒ 默认 BF16，4-bit opt-in。**2026-12-04 Owner 裁决后：4-bit 为推荐配置（速度优先），BF16 为质量回退。**
 - **NEGATIVE**：速度 <1.5× ⇒ 机制未知，记录（字节账若仍对平则 roofline 归因问题）。
 - **FALSIFIED**：机制预测（0.973 GB ÷ 实测带宽）与实测速度差 >15% 且 A/A 干净 ⇒ 机制被否，记录算术。
 - **INCONCLUSIVE**：A/A 净 + 速度落在 1.5–2.5× 且机制算术算不平，写"机制未知"。
@@ -198,7 +202,7 @@
 
 **A/A caveat（如实记录，round-65 §103）**：两臂 3 段 spread 分别 10.00pp（4-bit）/ 5.00pp（BF16），**均 >5%（RUNNER §4）** ⇒ 按本项预登记口径 analyzer 报 **DISAGREE**、以逐任务表为 tiebreaker、**不自动 INVALID**（INVALID 仅限 G3 空臂 / G5 速度窗 A/A >5% / G4-shape 漂移）。较 n=6 窗（两臂各 16.67pp）spread 已减半但仍不「干净」；**结论强度：PARTIAL 候选，非精确 −5.00pp 点估计**；n=20、≤3 retry、480-token 上限下同臂 3 段仍差 1–2 题，要更稳需 ≥40 题或更多重复段，属 Lead 裁决。
 
-**结论：G1′ PARTIAL（n=20，候选）—— 不再支持 STOP**：both 口径 −5.00pp 落在 3–10pp 区间（PARTIAL），either 口径 0.00pp（PASS 级无差异）；扩测使 delta 从未扩 suite 时的 INCONCLUSIVE / 原 STOP −16.67pp 收敛到 −5.00pp / 0.00pp。按 §5 **PARTIAL ⇒ 默认 BF16，4-bit 保持 opt-in（`APXINF_LFM3_4BIT=1`），不设原生默认**，留 Lead 裁决是否接受 −5pp（both）质量代价换 3.26–3.31× 速度。G4-speed PASS（上上节）与 G1-diag 诊断项状态均不受影响。
+**结论：G1′ PARTIAL（n=20，候选）—— 不再支持 STOP**：both 口径 −5.00pp 落在 3–10pp 区间（PARTIAL），either 口径 0.00pp（PASS 级无差异）；扩测使 delta 从未扩 suite 时的 INCONCLUSIVE / 原 STOP −16.67pp 收敛到 −5.00pp / 0.00pp。按 §5 **PARTIAL ⇒ 默认 BF16，4-bit 保持 opt-in（`APXINF_LFM3_4BIT=1`），不设静默默认**；**Owner 2026-12-04 已裁决接受该 −5pp（both）代价，4-bit 自此为推荐配置（开关保持 opt-in，BF16 为质量回退）**。G4-speed PASS（上上节）与 G1-diag 诊断项状态均不受影响。
 
 **机制 receipt（engine basis，round-65 §104，非本门判定字段）**：6 段 ledger `decode_ms_per_token` median —— 4-bit 10.935/10.949/11.010 ms/tok、BF16 36.366/36.438/36.211 ms/tok ⇒ 质量窗内速度优势复现 ~3.3×，与 G4-speed 一致。
 

@@ -125,13 +125,37 @@ its execution identity binds the registry name, variant and prompt protocol, and
 the model snapshot must be a directory of regular files (the identity manifest
 hashes every artifact).
 
+### Recommended configuration: 4-bit (speed-first)
+
+Point `--model` at the official 4-bit snapshot
+(`LiquidAI/LFM3-1.7B-MLX-4bit`, group 64, packed U32 + BF16 scales) and forward
+the switch to the worker:
+
+```bash
+apxinf-serve ... --model <LFM3-1.7B-MLX-4bit snapshot> \
+  --worker-env APXINF_LFM3_4BIT=1
+```
+
+The worker banner then reports `native_4bit=true` and the load-time census
+reports `quantized_triples=154/154`; both are the empty-arm proof for a
+measurement window. A missing or incomplete triple is not an error — the
+projection falls back to BF16 per tensor — so an accidental 4-bit launch on a
+BF16 snapshot is safe, only slower. Unset the variable (or set `=0`) to stay on
+BF16 for quality-sensitive use; the −5.00pp solved-rate delta and its
+`A/A DISAGREE` caveat are recorded in `doc/lfm3-native-4bit.md`.
+
 ## Known limits and follow-ups
 
 - Context is capped at 8192 positions (see above); long-context work would need
   a bounded or paged full-attention KV before raising it.
 - No compiled or captured decode scope yet; `preparation_status` says so.
-- The port uses the ordinary lazy MLX dispatch path for every operation; the
-  Python lane's ANE-composed prefill and 4-bit packed decode are not ported.
+- The port uses the ordinary lazy MLX dispatch path for every operation by
+  default; the Python lane's ANE-composed prefill is not ported. The 4-bit
+  packed decode **is** ported behind `APXINF_LFM3_4BIT=1` (MLX affine group-64
+  `quantized_matmul`, tied quantized embedding) and is the **recommended
+  configuration** for this target — 3.26–3.31× over BF16, at a measured
+  −5.00pp solved-rate cost (either 0.00pp, n=20, A/A spread >5pp). BF16 stays
+  the quality-first fallback; the switch is never flipped silently.
 - Rotary tables follow the platform C library, which matches the reference
   lane's float32 numpy path to within 1 ULP rather than bit-for-bit. A
   bit-exact table would require reproducing numpy's float32 SIMD trig.
