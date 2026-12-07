@@ -37,22 +37,49 @@ const DEFAULT_PATH: &str = "/var/tmp/apxinf-io-bench.bin";
 const CHUNK: u64 = 4 << 20;
 const SPARSE: u64 = 16 << 10;
 const PATTERN: u64 = 251;
-/// A read phase trips when its rate beats BOTH this ceiling and the margin over
+/// A read phase trips when its rate beats BOTH a ceiling and the margin over
 /// the run's own warm-destination reference, whichever is larger.
 ///
-/// Measured on this machine, no honest read reaches the ceiling: a cold
-/// destination runs at 3.13 GB/s (the `control` phase reproduces it), a warm
-/// one at 6.2 to 6.63, and the engine's own steady state under load tops out at
-/// 6.01. A page-cached read measures 9.37 to 13.6. The ceiling is the geometric
-/// midpoint of those two groups, so noise cannot trip it and a cached read can.
+/// The ceiling is the device's own rate, not a constant, because a constant
+/// tuned to one device is blind on a slower one. The M2's internal SSD reads at
+/// 3.13 GB/s cold, so an 8.0 GB/s constant sat just above its honest band and
+/// caught its 9.37-13.6 GB/s cached reads. The same constant on the mini's T7
+/// (988 MB/s over USB) sat eight times above the link: a phase that read cached
+/// bytes at 3.90 GB/s, four times the device, did not trip. Now the ceiling is
+/// this run's own cold-device probes times `DEVICE_READ_BAND`.
 ///
-/// The margin alone is not enough, which is why the ceiling exists. A
+/// The margin alone is not enough, which is why a ceiling exists at all. A
 /// single-slot reference measures per-load latency, and under load it drifted
 /// from 1.66 to 6.63 GB/s across eight runs while `serial`, the phase it
 /// bounds, measured 4.17 to 6.01 in the same twelve. The reference's spread is
 /// wider than the margin, so a ratio on its own fires on noise.
 const CONTAMINATION_MARGIN: f64 = 1.25;
+/// The widest ratio an honest read reaches over the device's own cold read.
+/// Destination cache state is what moves a read inside this band: on the M2 a
+/// cold destination measures 3.13 GB/s and a warm one 6.2 to 6.63, so the
+/// longest legitimate ratio there is 2.12. 2.5 clears that with room for a
+/// device whose warm advantage is larger, and still sits below the 9.37 GB/s
+/// page-cached band on the machine the old absolute ceiling was tuned to
+/// (2.5 x 3.13 = 7.83, against that ceiling's 8.0).
+const DEVICE_READ_BAND: f64 = 2.5;
+/// The highest honest-read rate this harness will accept, whatever the device
+/// probes say. It caps the device-relative ceiling in both directions. A cached
+/// probe would otherwise raise the ceiling behind the phase it was meant to
+/// judge, which is the one hole a purely relative tripwire cannot close: on the
+/// M2 a cached 4 MiB sweep point reads 11 GB/s, and `min(8.0, 2.5 x 11)` still
+/// trips it while `2.5 x 11` alone would not. It is also the ceiling for a mode
+/// that measured no device probe at all. Being a constant it is wrong for a
+/// device whose honest reads exceed it, so raising it is the first thing to
+/// check if an honest phase ever trips at the top of this number.
 const HONEST_READ_CEILING: f64 = 8.0;
+/// The size of one cold sequential device probe, read once from a fresh region.
+/// Two probes bracket a run, because a probe is a one-sided estimate: congestion
+/// only depresses it, so the estimate is the max over probes and not any one of
+/// them. A single probe taken first is not enough. On the M2, measured
+/// 2026-12-07 immediately after `--prepare` wrote 1.5x RAM, the leading probe
+/// read at 0.74 GB/s while the same run's later sweep read 2.52 GB/s cold, so a
+/// tripwire scaled off the leading probe alone flagged four legitimate phases.
+const PROBE_BYTES: u64 = 64 << 20;
 /// Single-slot 4 MiB loads measure the warm-destination reference; the count
 /// matches the 4 MiB control's reads so the two references compare directly.
 const WARM_LOADS: u64 = 64;
@@ -95,6 +122,9 @@ const OFF_CONTROL: u64 = 8 * GIB;
 const OFF_PAGES: u64 = 9 * GIB;
 const OFF_DEPTH: u64 = 10 * GIB;
 const OFF_WARM: u64 = 11 * GIB;
+/// The closing device probe's region, above the warm reference's 256 MiB and
+/// still inside the budget.
+const OFF_PROBE: u64 = 11 * GIB + 512 * (1 << 20);
 /// The span the layout above occupies; a run's start must leave this much file.
 const REGION_BUDGET: u64 = 12 * GIB;
 
@@ -297,6 +327,13 @@ struct Honesty {
     failures: Vec<&'static str>,
     /// The run's warm-destination read rate, set by `warm_run` before any phase.
     warm_ref: f64,
+    /// Every cold sequential device probe this run took, in GB/s: the canary's
+    /// first pass and the closing probe. `device_ref` is their max, because
+    /// congestion only depresses a probe, so the fastest one is the best
+    /// estimate of what the device can serve. Empty when no probe ran, which
+    /// `limit_basis` reports as the absolute ceiling rather than reading as a
+    /// device that serves zero.
+    device_probes: Vec<f64>,
     rates: Vec<(String, f64, Regime)>,
 }
 
@@ -317,18 +354,45 @@ impl Honesty {
     fn set_warm_ref(&mut self, g: f64) {
         self.warm_ref = g;
     }
-    /// The contamination tripwire: a read above this is faster than any honest
-    /// destination can be, so it measured cached bytes.
-    fn limit(&self) -> f64 {
-        HONEST_READ_CEILING.max(self.warm_ref * CONTAMINATION_MARGIN)
+    fn note_device_probe(&mut self, g: f64) {
+        self.device_probes.push(g);
     }
-    /// Which of the two terms set the tripwire, so the printed line says what
-    /// the number means.
-    fn limit_basis(&self) -> &'static str {
-        if HONEST_READ_CEILING >= self.warm_ref * CONTAMINATION_MARGIN {
-            "the measured honest-read ceiling"
+    /// The device's demonstrated cold read rate, or zero when no probe ran.
+    fn device_ref(&self) -> f64 {
+        self.device_probes.iter().copied().fold(0.0, f64::max)
+    }
+    /// The contamination tripwire: a read above this is faster than an honest
+    /// destination on this device can serve, so it measured cached bytes. The
+    /// ceiling is the device's own probe rate times the honest band, capped at
+    /// `HONEST_READ_CEILING` so a cached probe cannot raise the ceiling behind
+    /// the phase it judges, and the cap is the whole ceiling in a run that took
+    /// no probe. A device at 988 MB/s gets a tripwire near 2.5 GB/s instead of
+    /// one at 8.0 that it can never reach.
+    fn ceiling(&self) -> f64 {
+        let device = self.device_ref();
+        if device > 0.0 {
+            HONEST_READ_CEILING.min(device * DEVICE_READ_BAND)
         } else {
-            "1.25x the run's warm-destination reference"
+            HONEST_READ_CEILING
+        }
+    }
+    fn limit(&self) -> f64 {
+        self.ceiling().max(self.warm_ref * CONTAMINATION_MARGIN)
+    }
+    /// Which term set the tripwire, so the printed line says what the number
+    /// means and whether a device measured it at all.
+    fn limit_basis(&self) -> String {
+        if self.device_ref() <= 0.0 {
+            format!(
+                "{HONEST_READ_CEILING:.1} GB/s, no device probe ran in this mode to scale it"
+            )
+        } else if self.warm_ref * CONTAMINATION_MARGIN > self.ceiling() {
+            format!("{CONTAMINATION_MARGIN}x the run's warm-destination reference")
+        } else {
+            format!(
+                "{DEVICE_READ_BAND}x the device's own {:.2} GB/s cold probe, capped at {HONEST_READ_CEILING:.1}",
+                self.device_ref()
+            )
         }
     }
     fn fail(&mut self, where_: &'static str) {
@@ -403,14 +467,23 @@ fn io_only(io: &mut Engine, region: &mut Regions, chunks: u64) -> (Duration, boo
 /// A 64 MiB region read twice. The second pass must be much faster, proving the
 /// page cache is active here and that reading a byte once is the only way to
 /// keep it out of a number.
-fn canary_phase(io: &mut Engine, region: &mut Regions) -> bool {
+///
+/// The first pass is also the run's leading cold-device probe, so it feeds the
+/// ceiling every other phase is judged against. The premise test is what makes
+/// that safe: a first pass served from cache cannot be twice as slow as the
+/// second, so a cached probe fails the canary instead of raising the ceiling.
+/// It is only half the estimate though, since it is taken at the run's most
+/// congested moment; `device_probe` takes the other half at the end.
+fn canary_phase(io: &mut Engine, region: &mut Regions, h: &mut Honesty) -> bool {
     let canary = region.alloc(CANARY_BYTES);
     let first = time_region_io(io, canary, CANARY_BYTES);
     let second = time_region_io(io, canary, CANARY_BYTES);
     let factor = first.as_secs_f64() / second.as_secs_f64();
     let ok = factor >= 2.0;
+    let device = gbps(CANARY_BYTES, first);
+    h.note_device_probe(device);
     println!(
-        "canary   re-read 64 MiB: {:.1} ms then {:.1} ms ({factor:.1}x) => {}",
+        "canary   re-read 64 MiB: {:.1} ms then {:.1} ms ({factor:.1}x) => {}; first pass {device:.2} GB/s is the leading cold-device probe",
         ms(first),
         ms(second),
         if ok {
@@ -728,6 +801,15 @@ struct Overlap {
     pipelined_gbps: f64,
     ratio: f64,
     ideal: f64,
+    /// Every byte-level check in the phase passed. This is the content failure
+    /// the verdict names as `overlap content`.
+    content_ok: bool,
+    /// The two-sided identity `pipelined ~= max(io_only, sum(compute))` landed
+    /// inside its band. It is a separate failure from content because it is a
+    /// different defect with a different remedy, and reporting it as `overlap
+    /// content` hid that: a run whose bytes were all correct was told its
+    /// content failed when what missed was the identity.
+    identity_ok: bool,
     verify_ok: bool,
 }
 
@@ -937,6 +1019,8 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions, warm_ref: f64) -> Overl
         pipelined_gbps,
         ratio,
         ideal,
+        content_ok: serial_ok && pipelined_ok && io_ok,
+        identity_ok: overlap_ok,
         verify_ok: serial_ok && pipelined_ok && io_ok && overlap_ok,
     }
 }
@@ -945,12 +1029,29 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions, warm_ref: f64) -> Overl
 fn overlap_run(path: &str, base: u64, h: &mut Honesty) -> Overlap {
     let mut io = Engine::open(&PathBuf::from(path), geometry(CHUNK, RING, 1)).unwrap();
     let mut region = Regions::new(base);
-    if !canary_phase(&mut io, &mut region) {
+    if !canary_phase(&mut io, &mut region, h) {
         h.fail("the page-cache canary premise");
     }
     let o = overlap_phases(&mut io, &mut region, h.warm_ref);
     note_overlap_rates(h, &o);
     o
+}
+
+/// The closing cold-device probe: a fresh 64 MiB region read once, after every
+/// phase, when the run is quiet. A probe can only understate the device, so the
+/// ceiling is the max of the probes and a congested leading probe cannot by
+/// itself tighten the tripwire under the phases that follow it.
+fn device_probe(path: &str, base: u64, h: &mut Honesty) {
+    let mut io = Engine::open(&PathBuf::from(path), geometry(CHUNK, 1, 1)).unwrap();
+    let mut region = Regions::new(base);
+    let fresh = region.alloc(PROBE_BYTES);
+    let g = gbps(PROBE_BYTES, time_region_io(&mut io, fresh, PROBE_BYTES));
+    h.note_device_probe(g);
+    println!(
+        "probe    cold {:.2} GB/s over {} after every phase is the closing device probe",
+        g,
+        fmt_bytes(PROBE_BYTES)
+    );
 }
 
 /// Feed the tripwire every read-bearing rate the overlap phase produces. The
@@ -962,8 +1063,11 @@ fn overlap_run(path: &str, base: u64, h: &mut Honesty) -> Overlap {
 fn note_overlap_rates(h: &mut Honesty, o: &Overlap) {
     h.note_rate("io_only", o.io_max, Regime::Warm);
     h.note_rate("serial", o.serial_gbps, Regime::Warm);
-    if !o.verify_ok {
+    if !o.content_ok {
         h.fail("overlap content");
+    }
+    if !o.identity_ok {
+        h.fail("the overlap identity band");
     }
 }
 
@@ -971,7 +1075,10 @@ fn note_overlap_rates(h: &mut Honesty, o: &Overlap) {
 /// bytes. One list feeds both the footprint and the region-reuse probability,
 /// so the two cannot disagree about the geometry.
 fn phase_layout(mode: &str) -> Vec<(&'static str, u64, u64)> {
-    let mut v = vec![("warm ref", OFF_WARM, WARM_LOADS * CHUNK)];
+    let mut v = vec![
+        ("warm ref", OFF_WARM, WARM_LOADS * CHUNK),
+        ("probe", OFF_PROBE, PROBE_BYTES),
+    ];
     let mut add = |on: bool, name: &'static str, off: u64, len: u64| {
         if on {
             v.push((name, off, len));
@@ -1053,12 +1160,26 @@ fn time_region_io(io: &mut Engine, base: u64, bytes: u64) -> Duration {
     t0.elapsed()
 }
 
+/// The cold-device probe estimate for a printed line. A run that took no probe
+/// has no measurement, and printing `0.00 GB/s` would read as a device that
+/// serves zero, so it says so instead.
+fn device_ref_label(h: &Honesty) -> String {
+    let probes = &h.device_probes;
+    if probes.is_empty() {
+        "not measured (no probe ran)".to_string()
+    } else {
+        let shown: Vec<String> = probes.iter().map(|g| format!("{g:.2}")).collect();
+        format!("{:.2} GB/s (probes {})", h.device_ref(), shown.join("/"))
+    }
+}
+
 fn print_honesty(h: &Honesty, ov: Option<&Overlap>, start: u64, bytes: u64, mode: &str) {
     let (footprint, span, reuse, worst) = run_footprint(mode, bytes);
-    // A phase above the tripwire is faster than a warm destination can be, so it
-    // measured cached bytes. The tripwire is the run's own warm-destination
-    // reference times the margin. Every fed rate is kept, so a contaminated
-    // phase names itself and its number instead of dropping out.
+    // A phase above the tripwire is faster than this device's own cold read can
+    // honestly be scaled to, so it measured cached bytes. The tripwire is the
+    // device's cold-read reference times the honest band, floored by the run's
+    // warm-destination reference times the margin. Every fed rate is kept, so a
+    // contaminated phase names itself and its number instead of dropping out.
     let limit = h.limit();
     let trips: Vec<&(String, f64, Regime)> = h
         .rates
@@ -1068,9 +1189,10 @@ fn print_honesty(h: &Honesty, ov: Option<&Overlap>, start: u64, bytes: u64, mode
     let contaminated = !trips.is_empty();
     for (phase, g, regime) in &trips {
         eprintln!(
-            "phase {phase} [{}] read {g:.2} GB/s > {limit:.2} GB/s tripwire ({}, run reference {:.2} GB/s): CACHE-CONTAMINATION SUSPECTED",
+            "phase {phase} [{}] read {g:.2} GB/s > {limit:.2} GB/s tripwire ({}, device reference {}, warm reference {:.2} GB/s): CACHE-CONTAMINATION SUSPECTED",
             regime.label(),
             h.limit_basis(),
+            device_ref_label(h),
             h.warm_ref,
         );
     }
@@ -1096,7 +1218,8 @@ fn print_honesty(h: &Honesty, ov: Option<&Overlap>, start: u64, bytes: u64, mode
     // tripwire, with the operator chosen from the result, not printed as `<=`.
     let peak_op = if h.peak <= limit { "<=" } else { ">" };
     println!(
-        "honesty  warm-destination reference {:.2} GB/s | contamination tripwire {:.2} GB/s ({})",
+        "honesty  cold-device reference {} | warm-destination reference {:.2} GB/s | contamination tripwire {:.2} GB/s ({})",
+        device_ref_label(h),
         h.warm_ref,
         limit,
         h.limit_basis(),
@@ -1206,6 +1329,7 @@ fn main() {
         peak: 0.0,
         invalid: false,
         warm_ref: 0.0,
+        device_probes: Vec::new(),
         rates: Vec::new(),
     };
     let mut ov: Option<Overlap> = None;
@@ -1223,7 +1347,7 @@ fn main() {
             // run does; the other phases own their own engines and file slices.
             let mut io = Engine::open(&PathBuf::from(&path), geometry(CHUNK, RING, 1)).unwrap();
             let mut region = Regions::new(start + OFF_OVERLAP);
-            if !canary_phase(&mut io, &mut region) {
+            if !canary_phase(&mut io, &mut region, &mut h) {
                 h.fail("the page-cache canary premise");
             }
             sweep_run(&path, start + OFF_SWEEP, &mut h);
@@ -1237,6 +1361,7 @@ fn main() {
         other => panic!("unknown --mode {other}"),
     }
 
+    device_probe(&path, start + OFF_PROBE, &mut h);
     print_honesty(&h, ov.as_ref(), start, bytes, &mode);
     if h.invalid || h.peak > h.limit() {
         std::process::exit(1);

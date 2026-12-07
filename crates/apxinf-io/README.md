@@ -90,9 +90,10 @@ wants the largest block the plan allows.
 `examples/io_bench.rs` measures overlap and read rates honestly: a working set
 larger than RAM, a fresh random region per run with disjoint regions per phase,
 a page-cache canary, a region-reuse probability, per-phase content verification,
-and a contamination tripwire relative to a reference the run measures itself (a
-fixed ceiling would sit below the warm-destination regime the ring creates).
-Every phase prints its rate with its destination regime beside it.
+and a contamination tripwire scaled to the device's own cold read as the canary
+measures it (a fixed ceiling was wrong both ways: below the warm-destination
+regime the ring creates, and far above a slow external link). Every phase prints
+its rate with its destination regime beside it.
 
 ```console
 cargo run -p apxinf-io --release --features native --example io_bench -- \
