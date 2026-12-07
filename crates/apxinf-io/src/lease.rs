@@ -124,6 +124,16 @@ impl Drop for Lease {
     }
 }
 
+impl core::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Lease")
+            .field("slot", &self.slot)
+            .field("generation", &self.generation)
+            .field("consumed", &self.consumed)
+            .finish()
+    }
+}
+
 /// An opaque on-device dependency: an event plus a value. A domain type, not a
 /// transport type. The consumer says "wait here" and "release here" and never
 /// names the event or the value.

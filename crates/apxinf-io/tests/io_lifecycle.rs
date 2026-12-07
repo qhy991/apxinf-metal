@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use apxinf_io::{bench, Engine, Extent, Geometry, Priority, SlotView};
+use apxinf_io::{bench, Engine, Extent, Geometry, IoError, Lease, Priority, SlotView};
 
 const PATTERN: u64 = 251;
 
@@ -82,4 +82,136 @@ fn seam_reads_one_verified_block() {
         unsafe { first_byte(view) },
         pattern_byte(block)
     );
+}
+
+#[test]
+fn short_file_extent_is_rejected_before_io() {
+    let path = write_pattern_file("apxinf-io-short.bin", 64 * 1024);
+    let mut io = Engine::open(&path, geometry(64 * 1024, 2, 8)).unwrap();
+    // file_len is 64 KiB; the last 4 KiB block would run off the end.
+    let err = io.submit(&[Extent::new(63 * 1024, 0, 4 * 1024)]).unwrap_err();
+    assert!(matches!(err, IoError::InvalidExtent(_)), "got {err:?}");
+    // The ring is untouched: a valid submit still reads the right bytes.
+    let lease = io.submit(&[Extent::new(0, 0, 16 * 1024)]).unwrap();
+    let view = io.slot_view(&lease);
+    lease.wait().unwrap();
+    verify(view, 0, 16 * 1024);
+}
+
+#[test]
+fn destination_span_beyond_the_slot_is_rejected() {
+    let path = write_pattern_file("apxinf-io-dst.bin", 64 * 1024);
+    let mut io = Engine::open(&path, geometry(16 * 1024, 2, 8)).unwrap();
+    let err = io.submit(&[Extent::new(0, 16 * 1024, 1024)]).unwrap_err();
+    assert!(matches!(err, IoError::InvalidExtent(_)), "got {err:?}");
+}
+
+#[test]
+fn overlapping_destinations_are_rejected() {
+    let path = write_pattern_file("apxinf-io-overlap.bin", 64 * 1024);
+    let mut io = Engine::open(&path, geometry(64 * 1024, 2, 8)).unwrap();
+    let err = io
+        .submit(&[Extent::new(0, 0, 8 * 1024), Extent::new(8 * 1024, 4 * 1024, 8 * 1024)])
+        .unwrap_err();
+    assert!(matches!(err, IoError::InvalidExtent(_)), "got {err:?}");
+}
+
+#[test]
+fn repeated_identical_submits_both_land() {
+    let path = write_pattern_file("apxinf-io-repeat.bin", 64 * 1024);
+    let mut io = Engine::open(&path, geometry(16 * 1024, 2, 8)).unwrap();
+    let a = io.submit(&[Extent::new(4 * 1024, 0, 16 * 1024)]).unwrap();
+    let b = io.submit(&[Extent::new(4 * 1024, 0, 16 * 1024)]).unwrap();
+    let va = io.slot_view(&a);
+    let vb = io.slot_view(&b);
+    a.wait().unwrap();
+    b.wait().unwrap();
+    verify(va, 4 * 1024, 16 * 1024);
+    verify(vb, 4 * 1024, 16 * 1024);
+}
+
+#[test]
+fn cancel_reclaims_the_slot_for_the_next_generation() {
+    let path = write_pattern_file("apxinf-io-cancel.bin", 1 << 20);
+    let mut io = Engine::open(&path, geometry(64 * 1024, 1, 8)).unwrap();
+    let lease = io.submit(&[Extent::new(0, 0, 16 * 1024)]).unwrap();
+    io.cancel(lease).unwrap();
+    // The one slot must come back and serve a correct load.
+    let next: Lease = io.submit(&[Extent::new(16 * 1024, 0, 16 * 1024)]).unwrap();
+    let view = io.slot_view(&next);
+    next.wait().unwrap();
+    verify(view, 16 * 1024, 16 * 1024);
+}
+
+#[test]
+fn dropping_an_unconsumed_lease_does_not_wedge_the_next_generation() {
+    let path = write_pattern_file("apxinf-io-drop.bin", 1 << 20);
+    let mut io = Engine::open(&path, geometry(64 * 1024, 1, 8)).unwrap();
+    {
+        let _dropped = io.submit(&[Extent::new(0, 0, 16 * 1024)]).unwrap();
+        // Dropped without wait or recycle; Drop cancels and reclaims the slot.
+    }
+    let next: Lease = io.submit(&[Extent::new(32 * 1024, 0, 16 * 1024)]).unwrap();
+    let view = io.slot_view(&next);
+    next.wait().unwrap();
+    verify(view, 32 * 1024, 16 * 1024);
+}
+
+/// The Metal driver serves only the first sixteen IO command queues a process
+/// creates; a queue opened per engine would leave every engine past the
+/// sixteenth unable to complete a load. More engines than that in one process
+/// must each still read correct bytes.
+#[test]
+fn many_engines_in_one_process_stay_live() {
+    let path = write_pattern_file("apxinf-io-many.bin", 1 << 20);
+    for i in 0..20u64 {
+        let mut io = Engine::open(&path, geometry(64 * 1024, 2, 8)).unwrap();
+        let base = i * 16 * 1024;
+        let lease = io.submit(&[Extent::new(base % (1 << 20), 0, 16 * 1024)]).unwrap();
+        let view = io.slot_view(&lease);
+        lease.wait().unwrap();
+        verify(view, base % (1 << 20), 16 * 1024);
+    }
+}
+
+#[test]
+fn two_engines_on_the_same_path_are_independent() {
+    let path = write_pattern_file("apxinf-io-two.bin", 1 << 20);
+    let mut a = Engine::open(&path, geometry(64 * 1024, 2, 8)).unwrap();
+    let mut b = Engine::open(&path, geometry(64 * 1024, 2, 8)).unwrap();
+    let la = a.submit(&[Extent::new(0, 0, 16 * 1024)]).unwrap();
+    let lb = b.submit(&[Extent::new(64 * 1024, 0, 16 * 1024)]).unwrap();
+    let va = a.slot_view(&la);
+    let vb = b.slot_view(&lb);
+    la.wait().unwrap();
+    lb.wait().unwrap();
+    verify(va, 0, 16 * 1024);
+    verify(vb, 64 * 1024, 16 * 1024);
+}
+
+#[test]
+fn ring_depth_sweep_verifies_every_chunk() {
+    let chunk = 16 * 1024u64;
+    let total = (1u64 << 20) / chunk;
+    let path = write_pattern_file("apxinf-io-depth.bin", 1 << 20);
+    for depth in 1..=8u32 {
+        let mut io = Engine::open(&path, geometry(chunk * 4, depth, 8)).unwrap();
+        let mut off = 0u64;
+        while off < total * chunk {
+            let mut batch: Vec<(Lease, SlotView, u64)> = Vec::new();
+            for _ in 0..depth {
+                if off >= total * chunk {
+                    break;
+                }
+                let lease = io.submit(&[Extent::new(off, 0, chunk)]).unwrap();
+                let view = io.slot_view(&lease);
+                batch.push((lease, view, off));
+                off += chunk;
+            }
+            for (lease, view, base) in batch {
+                lease.wait().unwrap();
+                verify(view, base, chunk);
+            }
+        }
+    }
 }

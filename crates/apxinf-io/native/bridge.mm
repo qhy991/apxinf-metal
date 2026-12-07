@@ -1,8 +1,8 @@
-// Metal-native two-stage block I/O engine, Objective-C++ with ARC. One
-// MTLCreateSystemDefaultDevice, one MTLIOCommandQueue and MTLIOFileHandle per
-// engine, a ring of shared-storage slot buffers, and two MTLSharedEvents per
-// slot. Errors become -1 and a thread-local message; C++ exceptions are caught
-// at the ABI boundary.
+// Metal-native two-stage block I/O engine, Objective-C++ with ARC. One device
+// and one MTLIOCommandQueue are shared process-wide, one MTLIOFileHandle is
+// opened per engine, and each engine owns a ring of shared-storage slot buffers
+// with two MTLSharedEvents per slot. Errors become -1 and a thread-local
+// message; C++ exceptions are caught at the ABI boundary.
 #include "bridge.h"
 
 #import <Foundation/Foundation.h>
@@ -127,6 +127,39 @@ struct ApxEngine {
 std::shared_ptr<Core> core_of(void *e) {
     ApxEngine *eng = static_cast<ApxEngine *>(e);
     return eng ? eng->core : nullptr;
+}
+
+// The device and the IO command queue are process-wide and permanent. The Metal
+// driver serves only the first sixteen MTLIOCommandQueues a process creates;
+// every later queue accepts a committed command buffer whose completion handler
+// never fires, so a queue opened per engine would wedge the seventeenth engine.
+// Sharing one queue (the probes' own pattern) keeps every engine functional, and
+// the cap is on queue creation, not on command buffers, since file-handle churn
+// alone never wedges.
+struct SharedContext {
+    id<MTLDevice> device = nil;
+    id<MTLIOCommandQueue> queue = nil;
+    NSError *queue_err = nil;
+};
+
+SharedContext *shared_context() {
+    static SharedContext *ctx = []() -> SharedContext * {
+        SharedContext *c = new SharedContext();
+        c->device = MTLCreateSystemDefaultDevice();
+        if (c->device == nil) return c;
+        MTLIOCommandQueueDescriptor *desc = [MTLIOCommandQueueDescriptor new];
+        desc.type = MTLIOCommandQueueTypeConcurrent;
+        // The ring's per-engine backpressure bounds live command buffers by
+        // slot_count; this pool is only generous enough that many engines never
+        // block on each other when obtaining one.
+        desc.maxCommandBufferCount = 64;
+        desc.maxCommandsInFlight = 0;
+        NSError *qerr = nil;
+        c->queue = [c->device newIOCommandQueueWithDescriptor:desc error:&qerr];
+        c->queue_err = qerr;
+        return c;
+    }();
+    return ctx;
 }
 
 // Encodes one batch into a freshly obtained IO command buffer. The caller holds
@@ -297,6 +330,9 @@ int32_t apx_io_engine_open(const char *path, uint64_t slot_bytes, uint32_t slot_
         if (slot_bytes == 0 || slot_count == 0 || max_loads == 0) {
             return fail_code(APX_IO_CONFIG, "slot_bytes, slot_count and max_loads must be non-zero");
         }
+        // The shared queue's priority is fixed at its creation; an engine's
+        // priority is validated but not applied.
+        if (priority < 0 || priority > 2) return fail_code(APX_IO_CONFIG, "priority must be 0, 1 or 2");
         struct stat st;
         if (stat(path, &st) != 0) {
             return fail_code(APX_IO_OPEN, std::string("stat failed: ") + std::strerror(errno));
@@ -305,31 +341,21 @@ int32_t apx_io_engine_open(const char *path, uint64_t slot_bytes, uint32_t slot_
             return fail_code(APX_IO_OPEN, "file is empty");
         }
 
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (dev == nil) return fail_code(APX_IO_UNAVAILABLE, "no Metal device");
+        SharedContext *sc = shared_context();
+        if (sc->device == nil) return fail_code(APX_IO_UNAVAILABLE, "no Metal device");
+        if (sc->queue == nil)
+            return fail_nserror(APX_IO_OPEN, "newIOCommandQueueWithDescriptor", sc->queue_err);
+        id<MTLDevice> dev = sc->device;
 
         NSError *err = nil;
         NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
         id<MTLIOFileHandle> fh = [dev newIOFileHandleWithURL:url error:&err];
         if (fh == nil) return fail_nserror(APX_IO_OPEN, "newIOFileHandleWithURL", err);
 
-        MTLIOCommandQueueDescriptor *desc = [MTLIOCommandQueueDescriptor new];
-        desc.type = MTLIOCommandQueueTypeConcurrent;
-        switch (priority) {
-            case 0: desc.priority = MTLIOPriorityHigh; break;
-            case 1: desc.priority = MTLIOPriorityNormal; break;
-            case 2: desc.priority = MTLIOPriorityLow; break;
-            default: return fail_code(APX_IO_CONFIG, "priority must be 0, 1 or 2");
-        }
-        desc.maxCommandBufferCount = slot_count;
-        desc.maxCommandsInFlight = 0;
-        id<MTLIOCommandQueue> queue = [dev newIOCommandQueueWithDescriptor:desc error:&err];
-        if (queue == nil) return fail_nserror(APX_IO_OPEN, "newIOCommandQueueWithDescriptor", err);
-
         std::shared_ptr<Core> core = std::make_shared<Core>();
         core->device = dev;
         core->file_handle = fh;
-        core->queue = queue;
+        core->queue = sc->queue;
         core->file_len = static_cast<uint64_t>(st.st_size);
         core->slot_bytes = slot_bytes;
         core->slot_count = slot_count;
@@ -366,11 +392,9 @@ void apx_io_engine_free(void *e) {
         }
         core->cv.notify_all();
         if (core->submitter.joinable()) core->submitter.join();
-        {
-            std::unique_lock<std::mutex> lock(core->mu);
-            core->cv.wait_for(lock, std::chrono::milliseconds(2000),
-                              [&] { return core->drainable(); });
-        }
+        std::unique_lock<std::mutex> lock(core->mu);
+        core->cv.wait_for(lock, std::chrono::milliseconds(2000),
+                          [&] { return core->drainable(); });
     }
     delete eng;
 }
@@ -476,6 +500,9 @@ int32_t apx_io_lease_wait(void *e, ApxIoLease l) {
         core->cv.wait(lock, [&] { return s.retired; });
         long st = s.status;
         std::string msg = s.status_msg;
+        // The CPU wait is a consuming fate: it releases the slot, so the next
+        // generation's IO (which waits consume[s] >= g) is not blocked.
+        bump_event(s.consume, l.generation);
         s.leased = false;
         lock.unlock();
         core->cv.notify_all();
