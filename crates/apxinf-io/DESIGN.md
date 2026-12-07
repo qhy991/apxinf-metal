@@ -553,14 +553,15 @@ enter a number, and so that contamination is detectable when it happens anyway.
    file holds at least 1.5x physical memory (24 GiB on the 16 GB machine). It prints the ratio and
    exits non-zero below it, because a small file is a cache benchmark wearing an IO benchmark's label.
    `--prepare` writes the pattern file once and reuses it.
-2. **Disjoint regions, read once.** Every phase and every repetition reads its own region, sized so
-   that no byte is read twice in a run. This is stronger than re-reading the whole file, because it
-   makes the phases comparable *and* cold. Cache-resident offsets are still available deliberately,
-   through the `lat` mode, which reports them as such.
+2. **Disjoint regions, read once.** Every phase, every device probe, and every repetition reads its own
+   region, sized so that no byte is read twice in a run. This is stronger than re-reading the whole
+   file, because it makes the phases comparable *and* cold. Cache-resident offsets are still available
+   deliberately, through the `lat` mode, which reports them as such.
 3. **Canary.** Before measuring, the harness reads a small region twice and asserts the second pass is
    at least 2x faster, proving the page cache is active here and that the disjointness discipline is
    necessary. If the canary fails, the harness says so instead of reporting numbers from a different
-   regime.
+   regime. Its first pass is also the run's leading cold-device probe (rule 4), and the same premise
+   test is what keeps a cached probe from raising the ceiling.
 4. **Ceiling tripwire, scaled to the device's own cold probes.** A fixed constant was the first design
    and it was wrong twice. At 3.85 GB/s it sat below the warm-destination regime the ring creates, so it
    flagged the engine's own steady state as contamination in every run. Raised to 8.0 GB/s it was tuned
@@ -674,7 +675,8 @@ listed here is still an open disagreement, not a silent change.
 | `io_only` is a rolling window at the same depth as the pipelined loop's io half, and the identity band is two-sided | a one-sided band cannot see a phase that beat the max of its own parts, which is the signature of a mismeasured control rather than of good overlap |
 | The harness draws a fresh random region start per run, prints the start, the footprint, and the two-consecutive-run collision probability, and names every read-bearing phase that trips the tripwire | the page cache cannot be dropped here, so the only honest defense is never reading the same byte twice in a run, and the only honest failure mode is a named phase |
 | The ceiling tripwire is `2.5x` the run's own cold-device read, floored by `1.25x` its warm-destination reference, instead of a fixed constant | a fixed ceiling was wrong both ways: at 3.85 GB/s it sat below the warm-destination regime and condemned the engine's own steady state, and at 8.0 GB/s it sat eight times above a 988 MB/s USB link, where a cached phase read 3.90 GB/s and did not trip |
-| The canary's first pass doubles as the cold-device reference instead of a separate probe | it is already a cold 64 MiB read on a fresh region, so a second probe would spend IO to measure the same bytes, and the canary's own premise test already fails the run when that pass was cached |
+| The canary's first pass doubles as the leading cold-device probe, and one more 64 MiB probe closes the run, instead of one probe or a separate reference phase | the canary's first pass is already a cold 64 MiB read on a fresh region, so reusing it costs nothing, and the canary's own premise test fails the run when that pass was cached. One probe was not enough: taken first, it lands in the run's most congested moment and measured 0.74 GB/s against 2.52 GB/s for the same run's later sweep |
+| The ceiling is capped at 8.0 GB/s even when the device probes are higher | a purely device-relative ceiling has one hole, a cached probe raising the ceiling behind the phase it judges, and the cap closes it: a cached 4 MiB point at 11 GB/s is still above `min(8.0, 2.5 x 11)`. The cost is that the ceiling stops following the device above ~3.2 GB/s cold, which is where this machine already sat |
 | Every phase prints its destination regime beside its rate | a rate is not comparable across regimes, and the serial phase's io half is warm by design |
 | The verdict names each phase that failed content or the canary, not only that something did | an `INVALID` verdict reading `a phase failed content or the canary` is unactionable: a run on the final code produced exactly that while the canary line said `page cache ACTIVE` and the overlap line said `verify=ok`, so the failing phase could not be identified |
 | A spread above 10% prints as a labelled caveat and does not by itself change the verdict (honesty rule 8) | the same wide spread is reachable with no caching at all under memory pressure, and the tripwire already catches a partially cached run, because cached reads cross the ceiling. The earlier `run discarded` wording contradicted the next sentence of the same rule, and the code printed it while the verdict still read `VALID` |
