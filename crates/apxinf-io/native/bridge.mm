@@ -147,6 +147,9 @@ struct SharedContext {
     id<MTLDevice> device = nil;
     id<MTLIOCommandQueue> queue = nil;
     NSError *queue_err = nil;
+    bool selftest_done = false;
+    bool selftest_ok = false;
+    std::string selftest_msg;
 };
 
 SharedContext *shared_context() {
@@ -167,6 +170,41 @@ SharedContext *shared_context() {
         return c;
     }();
     return ctx;
+}
+
+// One committed load through the just-opened queue. If a foreign component has
+// already spent the process's sixteen IO-queue creations, the queue accepts
+// this command buffer but its completion handler never fires; the only symptom
+// of that state is that nothing ever completes, so the probe turns it into a
+// loud, remembered failure instead of a hang.
+bool io_queue_selftest(id<MTLDevice> dev, id<MTLIOCommandQueue> queue, id<MTLIOFileHandle> fh,
+                       std::string &msg) {
+    constexpr uint64_t kBytes = 4096;
+    id<MTLBuffer> scratch = [dev newBufferWithLength:kBytes options:MTLResourceStorageModeShared];
+    if (scratch == nil) {
+        msg = "self-test: scratch buffer allocation failed";
+        return false;
+    }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+    if (cb == nil) {
+        msg = "self-test: io command buffer allocation failed";
+        return false;
+    }
+    [cb loadBuffer:scratch offset:0 size:kBytes sourceHandle:fh sourceHandleOffset:0];
+    [cb addCompletedHandler:^(id<MTLIOCommandBuffer>) { dispatch_semaphore_signal(done); }];
+    [cb commit];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0) {
+        msg = "io queue self-test timed out after 1s: the process's sixteen "
+              "MTLIOCommandQueue creations are likely spent by a foreign "
+              "component, so this engine's loads would never complete";
+        return false;
+    }
+    if ((long)[cb status] != MTLIOStatusComplete) {
+        msg = "io queue self-test: load did not complete";
+        return false;
+    }
+    return true;
 }
 
 // Encodes one batch into a freshly obtained IO command buffer. The caller holds
@@ -394,6 +432,14 @@ int32_t apx_io_engine_open(const char *path, uint64_t slot_bytes, uint32_t slot_
         NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
         id<MTLIOFileHandle> fh = [dev newIOFileHandleWithURL:url error:&err];
         if (fh == nil) return fail_nserror(APX_IO_OPEN, "newIOFileHandleWithURL", err);
+
+        if (!sc->selftest_done) {
+            sc->selftest_done = true;
+            sc->selftest_ok = io_queue_selftest(dev, sc->queue, fh, sc->selftest_msg);
+        }
+        if (!sc->selftest_ok) {
+            return fail_code(APX_IO_OPEN, "MTLIOCommandQueue unusable: " + sc->selftest_msg);
+        }
 
         std::shared_ptr<Core> core = std::make_shared<Core>();
         core->device = dev;
