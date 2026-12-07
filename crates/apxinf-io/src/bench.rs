@@ -40,7 +40,14 @@ impl Drop for Pipeline {
 pub struct Buffer(*mut c_void);
 
 impl Buffer {
-    pub fn raw(&self) -> *mut c_void {
+    /// The buffer as the crate's opaque Metal buffer, for passing to kernels
+    /// and the contents reader without exposing raw pointers on the public
+    /// surface.
+    pub fn metal_buffer(&self) -> MetalBuffer {
+        MetalBuffer(self.0)
+    }
+
+    pub(crate) fn raw(&self) -> *mut c_void {
         self.0
     }
 }
@@ -92,6 +99,7 @@ pub fn new_buffer(engine: &Engine, bytes: u64) -> Buffer {
 }
 
 /// A raw pointer to an engine-owned buffer's bytes (for example a slot view).
+#[allow(dead_code)] // the bench itself uses only kernels; this is for callers
 pub fn contents(buffer: MetalBuffer) -> *const u8 {
     unsafe { ffi::apx_io_buffer_contents(buffer.raw()) }
 }

@@ -29,7 +29,6 @@ pub struct ApxIoLease {
 pub struct ApxIoStep {
     pub slot: u32,
     pub generation: u64,
-    pub select_value: u64,
 }
 
 pub const OK: i32 = 0;
@@ -48,7 +47,6 @@ extern "C" {
         slot_bytes: u64,
         slot_count: u32,
         max_loads: u32,
-        priority: i32,
         out_file_len: *mut u64,
         out: *mut Handle,
     ) -> i32;
@@ -71,8 +69,8 @@ extern "C" {
     ) -> i32;
     pub fn apx_io_source_next_step(e: Handle, out: *mut ApxIoStep) -> i32;
     pub fn apx_io_source_index_buffer(e: Handle, slot: u32) -> *mut c_void;
-    pub fn apx_io_source_encode_signal(e: Handle, cb: *mut c_void, select_value: u64);
-    pub fn apx_io_source_abandon(e: Handle, select_value: u64);
+    pub fn apx_io_source_encode_signal(e: Handle, cb: *mut c_void, slot: u32, generation: u64);
+    pub fn apx_io_source_abandon(e: Handle, slot: u32, generation: u64);
     pub fn apx_io_gpu_queue_new(e: Handle) -> *mut c_void;
     pub fn apx_io_cmdbuf_new(q: *mut c_void) -> *mut c_void;
     pub fn apx_io_cmdbuf_commit(cb: *mut c_void);
@@ -120,7 +118,6 @@ mod stub {
         _slot_bytes: u64,
         _slot_count: u32,
         _max_loads: u32,
-        _priority: i32,
         _out_file_len: *mut u64,
         _out: *mut Handle,
     ) -> i32 {
@@ -174,8 +171,8 @@ mod stub {
     pub unsafe extern "C" fn apx_io_source_index_buffer(_e: Handle, _slot: u32) -> *mut c_void {
         core::ptr::null_mut()
     }
-    pub unsafe extern "C" fn apx_io_source_encode_signal(_e: Handle, _cb: *mut c_void, _select_value: u64) {}
-    pub unsafe extern "C" fn apx_io_source_abandon(_e: Handle, _select_value: u64) {}
+    pub unsafe extern "C" fn apx_io_source_encode_signal(_e: Handle, _cb: *mut c_void, _slot: u32, _generation: u64) {}
+    pub unsafe extern "C" fn apx_io_source_abandon(_e: Handle, _slot: u32, _generation: u64) {}
     pub unsafe extern "C" fn apx_io_gpu_queue_new(_e: Handle) -> *mut c_void {
         core::ptr::null_mut()
     }

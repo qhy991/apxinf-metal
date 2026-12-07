@@ -18,12 +18,11 @@ typedef struct {
     uint64_t generation;
 } ApxIoLease;
 
-/* A device-selected round: its slot, generation, and engine-assigned select
- * sequence number the selection command buffer must signal. */
+/* A device-selected round: its slot and generation. The selection command
+ * buffer signals the slot's select event with the generation as its value. */
 typedef struct {
     uint32_t slot;
     uint64_t generation;
-    uint64_t select_value;
 } ApxIoStep;
 
 /* Return codes shared with the Rust half. */
@@ -41,8 +40,7 @@ enum {
 const char *apx_io_error(void);
 
 int32_t apx_io_engine_open(const char *path, uint64_t slot_bytes, uint32_t slot_count,
-                           uint32_t max_loads, int32_t priority, uint64_t *out_file_len,
-                           void **out);
+                           uint32_t max_loads, uint64_t *out_file_len, void **out);
 void apx_io_engine_free(void *e);
 int32_t apx_io_submit(void *e, const ApxIoExtent *extents, uintptr_t n, ApxIoLease *out);
 int32_t apx_io_round_status(void *e, ApxIoLease l);
@@ -59,8 +57,8 @@ int32_t apx_io_bind_source(void *e, uint32_t capacity, uint64_t page_base,
                            uint64_t page_bytes, void **out);
 int32_t apx_io_source_next_step(void *e, ApxIoStep *out);
 void *apx_io_source_index_buffer(void *e, uint32_t slot);
-void apx_io_source_encode_signal(void *e, void *cb, uint64_t select_value);
-void apx_io_source_abandon(void *e, uint64_t select_value);
+void apx_io_source_encode_signal(void *e, void *cb, uint32_t slot, uint64_t generation);
+void apx_io_source_abandon(void *e, uint32_t slot, uint64_t generation);
 
 /* Harness and probe helpers. Returned objects are retained; free with
  * apx_io_release. Pointers handed back by apx_io_slot_buffer /
