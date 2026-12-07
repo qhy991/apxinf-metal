@@ -545,10 +545,15 @@ struct Overlap {
     verify_ok: bool,
 }
 
-/// The four overlap numbers: io-only (min of three), compute-only, serial split
-/// into its halves, and pipelined. Verification is excluded from every timed
-/// window; the pipelined phase seals each chunk inside its command buffer so it
-/// never races the next occupant's overwrite.
+/// The four overlap numbers, all at the same submission depth of RING so the
+/// identity `pipelined ~= max(io_only, sum(compute))` is a real overlap ratio
+/// and not a depth artifact. io-only is the min of three depth-RING runs;
+/// compute-only keeps RING dispatches in flight; serial alternates one load
+/// and one compute with nothing in flight; pipelined submits the next load
+/// while the previous chunk's compute runs. Every compute-bearing phase does
+/// the identical per-chunk work (burn + seal), so the only difference between
+/// serial and pipelined is overlap. Verification is excluded from every timed
+/// window; CPU verification runs outside every wall.
 fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
     let queue = bench::new_queue(io);
     let pipe = bench::compile_msl(io, BURN_MSL, "burn").expect("compile burn");
@@ -569,38 +574,57 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
     let io_max = io_runs.iter().cloned().fold(0.0f64, f64::max);
     let spread = (io_max - io_min) / io_min * 100.0;
 
-    // compute-only: the same dispatches with no IO.
-    let t0 = Instant::now();
-    for _ in 0..PHASE_CHUNKS {
-        let cb = queue.command_buffer();
-        burn(cb, &pipe, src, dst);
-        bench::commit(cb);
-        bench::wait(cb);
-    }
-    let compute_only = t0.elapsed();
+    // compute-only: the same burn+seal dispatches as the pipelined phase, with
+    // RING in flight and no IO, so its depth matches the pipelined phase.
+    let staging: Vec<bench::Buffer> = (0..RING).map(|_| bench::new_buffer(io, CHUNK)).collect();
+    let compute_only = {
+        let t0 = Instant::now();
+        let mut pending: Vec<apxinf_io::GpuCmdBuf> = Vec::new();
+        for k in 0..PHASE_CHUNKS {
+            if pending.len() as u32 >= RING {
+                let cb = pending.remove(0);
+                bench::wait(cb);
+            }
+            let si = (k % RING as u64) as usize;
+            let stg = staging[si].metal_buffer();
+            let cb = queue.command_buffer();
+            burn(cb, &pipe, src, dst);
+            seal(cb, &copy_pipe, src, stg);
+            bench::commit(cb);
+            pending.push(cb);
+        }
+        for cb in pending {
+            bench::wait(cb);
+        }
+        t0.elapsed()
+    };
 
-    // serial: submit, CPU-wait, verify; then the burn over the loaded slot and
-    // GPU-wait. Nothing overlaps.
+    // serial: one load and one burn+seal at a time, nothing in flight, so its
+    // io and compute halves simply add.
     let serial_base = region.alloc(PHASE_CHUNKS * CHUNK);
     let mut serial_io = Duration::ZERO;
     let mut serial_compute = Duration::ZERO;
     let mut serial_ok = true;
+    let mut verify_time = Duration::ZERO;
     for k in 0..PHASE_CHUNKS {
         let ti = Instant::now();
         let lease = io.submit(&[Extent::new(serial_base + k * CHUNK, 0, CHUNK)]).unwrap();
         let view = io.slot_view(&lease);
         lease.wait().unwrap();
         serial_io += ti.elapsed();
-        if !verify(view.buffer(), serial_base + k * CHUNK, CHUNK) {
-            serial_ok = false;
-            break;
-        }
         let cb = queue.command_buffer();
         let tc = Instant::now();
         burn(cb, &pipe, view.buffer(), dst);
+        seal(cb, &copy_pipe, view.buffer(), staging[0].metal_buffer());
         bench::commit(cb);
         bench::wait(cb);
         serial_compute += tc.elapsed();
+        let tv = Instant::now();
+        if !verify(staging[0].metal_buffer(), serial_base + k * CHUNK, CHUNK) {
+            serial_ok = false;
+            break;
+        }
+        verify_time += tv.elapsed();
     }
     let serial = serial_io + serial_compute;
 
@@ -611,7 +635,6 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
     // io-only excludes it: it is harness overhead, not IO and not compute.
     let pipelined_base = region.alloc(PHASE_CHUNKS * CHUNK);
     let mut pipelined_ok = true;
-    let staging: Vec<bench::Buffer> = (0..RING).map(|_| bench::new_buffer(io, CHUNK)).collect();
     let mut pending: Vec<(apxinf_io::GpuCmdBuf, MetalBuffer, u64)> = Vec::new();
     let pipelined = {
         let t0 = Instant::now();
@@ -650,7 +673,16 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
     };
     let ratio = serial.as_secs_f64() / pipelined.as_secs_f64();
     let pipelined_gbps = gbps(PHASE_CHUNKS * CHUNK, pipelined);
-    let ideal = f64::max(io_min, gbps(PHASE_CHUNKS * CHUNK, compute_only));
+
+    // The identity this harness exists to check: with no overlap the pipelined
+    // phase pays io+compute; with full overlap it pays the larger of the two.
+    // All times are at the same submission depth RING.
+    let io_time_s = (PHASE_CHUNKS * CHUNK) as f64 / io_min / 1e9;
+    let compute_time_s = compute_only.as_secs_f64();
+    let ideal_time_s = f64::max(io_time_s, compute_time_s);
+    let pipelined_time_s = pipelined.as_secs_f64();
+    let overlap_ok = pipelined_time_s <= ideal_time_s * 1.15;
+    let ideal = ideal_time_s;
 
     println!(
         "overlap  io-only {io_min:.2} GB/s (min of 3: {}) | compute {:.2} ms/chunk | serial {:.1} ms = io {:.1} + compute {:.1}",
@@ -661,9 +693,18 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
         ms(serial_compute),
     );
     println!(
-        "         pipelined {:.1} ms ({pipelined_gbps:.2} GB/s effective, {ratio:.2}x)  verify={}  both modes",
+        "         pipelined {:.1} ms ({pipelined_gbps:.2} GB/s effective, {ratio:.2}x)  verify={}  CPU verification excluded from every wall",
         ms(pipelined),
         if serial_ok && pipelined_ok && io_ok { "ok" } else { "FAIL" },
+    );
+    println!(
+        "         identity pipelined {:.1} ms vs max(io {:.1}, compute {:.1}) ms: {} (overlap {}, ratio {:.2}x)",
+        ms(pipelined),
+        io_time_s * 1e3,
+        compute_time_s * 1e3,
+        if overlap_ok { "PASS" } else { "FAIL" },
+        if overlap_ok { "real" } else { "absent" },
+        ratio,
     );
 
     Overlap {
@@ -672,7 +713,7 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
         pipelined_gbps,
         ratio,
         ideal,
-        verify_ok: serial_ok && pipelined_ok && io_ok,
+        verify_ok: serial_ok && pipelined_ok && io_ok && overlap_ok,
     }
 }
 
@@ -722,14 +763,14 @@ fn print_honesty(h: &Honesty, ov: Option<&Overlap>) {
                     o.spread
                 );
             }
-            let overlap_real = o.ratio > 1.05 && o.pipelined_gbps <= CEILING_TRIPWIRE;
+            let overlap_real = o.verify_ok && o.ratio > 1.05 && o.pipelined_gbps <= CEILING_TRIPWIRE;
             let invalid = h.invalid || !spread_ok;
             println!(
-                "honesty  io-only spread {:.1}% (< 10% ok={spread_ok}) | peak read {:.2} <= {CEILING_TRIPWIRE} tripwire | overlap {:.2}x (ideal {:.2}) | verdict {}",
+                "honesty  io-only spread {:.1}% (< 10% ok={spread_ok}) | peak read {:.2} <= {CEILING_TRIPWIRE} tripwire | overlap {:.2}x (ideal wall {:.1} ms) | verdict {}",
                 o.spread,
                 h.peak,
                 o.ratio,
-                o.ideal,
+                o.ideal * 1e3,
                 if !invalid && overlap_real {
                     "VALID: overlap is real"
                 } else if invalid {

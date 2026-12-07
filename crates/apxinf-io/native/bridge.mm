@@ -147,6 +147,9 @@ struct SharedContext {
     id<MTLDevice> device = nil;
     id<MTLIOCommandQueue> queue = nil;
     NSError *queue_err = nil;
+    // Self-test state, guarded by `mu` because many engines may open from
+    // parallel threads and only one may run the probe.
+    std::mutex mu;
     bool selftest_done = false;
     bool selftest_ok = false;
     std::string selftest_msg;
@@ -433,12 +436,15 @@ int32_t apx_io_engine_open(const char *path, uint64_t slot_bytes, uint32_t slot_
         id<MTLIOFileHandle> fh = [dev newIOFileHandleWithURL:url error:&err];
         if (fh == nil) return fail_nserror(APX_IO_OPEN, "newIOFileHandleWithURL", err);
 
-        if (!sc->selftest_done) {
-            sc->selftest_done = true;
-            sc->selftest_ok = io_queue_selftest(dev, sc->queue, fh, sc->selftest_msg);
-        }
-        if (!sc->selftest_ok) {
-            return fail_code(APX_IO_OPEN, "MTLIOCommandQueue unusable: " + sc->selftest_msg);
+        {
+            std::lock_guard<std::mutex> lock(sc->mu);
+            if (!sc->selftest_done) {
+                sc->selftest_done = true;
+                sc->selftest_ok = io_queue_selftest(dev, sc->queue, fh, sc->selftest_msg);
+            }
+            if (!sc->selftest_ok) {
+                return fail_code(APX_IO_OPEN, "MTLIOCommandQueue unusable: " + sc->selftest_msg);
+            }
         }
 
         std::shared_ptr<Core> core = std::make_shared<Core>();
