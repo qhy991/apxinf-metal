@@ -37,13 +37,22 @@ const DEFAULT_PATH: &str = "/var/tmp/apxinf-io-bench.bin";
 const CHUNK: u64 = 4 << 20;
 const SPARSE: u64 = 16 << 10;
 const PATTERN: u64 = 251;
-/// A read phase trips when its rate beats the run's own warm-destination
-/// reference by this factor. Measured here, a cold-destination 4 MiB read runs
-/// at 3.13 GB/s, a warm-destination one at 6.2 GB/s, and a page-cached read at
-/// 12 GB/s. A fixed ceiling that sits below the warm rate (the old 3.85) fires
-/// on the engine's own steady state; comparing to the warm reference separates
-/// "the destination was warm" from "the bytes were cached".
+/// A read phase trips when its rate beats BOTH this ceiling and the margin over
+/// the run's own warm-destination reference, whichever is larger.
+///
+/// Measured on this machine, no honest read reaches the ceiling: a cold
+/// destination runs at 3.13 GB/s (the `control` phase reproduces it), a warm
+/// one at 6.2 to 6.63, and the engine's own steady state under load tops out at
+/// 6.01. A page-cached read measures 9.37 to 13.6. The ceiling is the geometric
+/// midpoint of those two groups, so noise cannot trip it and a cached read can.
+///
+/// The margin alone is not enough, which is why the ceiling exists. A
+/// single-slot reference measures per-load latency, and under load it drifted
+/// from 1.66 to 6.63 GB/s across eight runs while `serial`, the phase it
+/// bounds, measured 4.17 to 6.01 in the same twelve. The reference's spread is
+/// wider than the margin, so a ratio on its own fires on noise.
 const CONTAMINATION_MARGIN: f64 = 1.25;
+const HONEST_READ_CEILING: f64 = 8.0;
 /// Single-slot 4 MiB loads measure the warm-destination reference; the count
 /// matches the 4 MiB control's reads so the two references compare directly.
 const WARM_LOADS: u64 = 64;
@@ -133,7 +142,7 @@ fn write_pattern(path: &str, bytes: u64) {
         }
         w.write_all(&buf[..n]).expect("write pattern");
         written += n as u64;
-        if written % (4 << 30) == 0 {
+        if written.is_multiple_of(4 << 30) {
             eprintln!("prepared {:.1} GiB", written as f64 / GIB as f64);
         }
     }
@@ -283,6 +292,9 @@ impl Regime {
 struct Honesty {
     peak: f64,
     invalid: bool,
+    /// Every phase that failed content, by name, so an INVALID verdict says
+    /// what failed instead of only that something did.
+    failures: Vec<&'static str>,
     /// The run's warm-destination read rate, set by `warm_run` before any phase.
     warm_ref: f64,
     rates: Vec<(String, f64, Regime)>,
@@ -305,13 +317,25 @@ impl Honesty {
     fn set_warm_ref(&mut self, g: f64) {
         self.warm_ref = g;
     }
-    /// The contamination tripwire: a read above this is faster than a warm
+    /// The contamination tripwire: a read above this is faster than any honest
     /// destination can be, so it measured cached bytes.
     fn limit(&self) -> f64 {
-        self.warm_ref * CONTAMINATION_MARGIN
+        HONEST_READ_CEILING.max(self.warm_ref * CONTAMINATION_MARGIN)
     }
-    fn fail(&mut self) {
+    /// Which of the two terms set the tripwire, so the printed line says what
+    /// the number means.
+    fn limit_basis(&self) -> &'static str {
+        if HONEST_READ_CEILING >= self.warm_ref * CONTAMINATION_MARGIN {
+            "the measured honest-read ceiling"
+        } else {
+            "1.25x the run's warm-destination reference"
+        }
+    }
+    fn fail(&mut self, where_: &'static str) {
         self.invalid = true;
+        if !self.failures.contains(&where_) {
+            self.failures.push(where_);
+        }
     }
 }
 
@@ -386,10 +410,14 @@ fn canary_phase(io: &mut Engine, region: &mut Regions) -> bool {
     let factor = first.as_secs_f64() / second.as_secs_f64();
     let ok = factor >= 2.0;
     println!(
-        "canary   re-read 64 MiB: {:.1} ms then {:.1} ms ({factor:.1}x) => page cache {}",
+        "canary   re-read 64 MiB: {:.1} ms then {:.1} ms ({factor:.1}x) => {}",
         ms(first),
         ms(second),
-        if ok { "ACTIVE, disjointness required" } else { "NOT active" }
+        if ok {
+            "page cache ACTIVE, disjointness required"
+        } else {
+            "page cache premise NOT demonstrated: these 64 MiB were already cached before the first pass, or are not retained at this size under this load, so this run is not a fresh-bytes measurement"
+        }
     );
     ok
 }
@@ -451,7 +479,7 @@ fn sweep_run(path: &str, base: u64, h: &mut Honesty) {
         parts.join(" | ")
     );
     if !ok {
-        h.fail();
+        h.fail("sweep content");
     }
 }
 
@@ -503,7 +531,7 @@ fn pages_run(path: &str, base: u64, h: &mut Honesty) {
         Regime::Cold,
     );
     println!(
-        "pages    {} random 16 KiB, sampled without replacement, fresh region per iteration: {} (median {median:.2})",
+        "pages    {} random 16 KiB, sampled without replacement, fresh region per iteration, one page in flight at a time (per-read latency, not a ceiling): {} (median {median:.2})",
         Regime::Cold.label(),
         rates
             .iter()
@@ -512,7 +540,7 @@ fn pages_run(path: &str, base: u64, h: &mut Honesty) {
             .join(" ")
     );
     if !ok {
-        h.fail();
+        h.fail("pages content");
     }
 }
 
@@ -554,7 +582,7 @@ fn depth_run(path: &str, base: u64, h: &mut Honesty) {
         let g = gbps(DEPTH_BYTES, io_time);
         h.note_rate("depth", g, Regime::Cold);
         if !ok {
-            h.fail();
+            h.fail("depth content");
         }
         rows.push((d, g));
     }
@@ -608,7 +636,7 @@ fn control_run(path: &str, base: u64, h: &mut Honesty) {
                 reps
             );
         } else {
-            h.fail();
+            h.fail("control read or its content");
         }
     }
 }
@@ -639,7 +667,7 @@ fn warm_run(path: &str, base: u64, h: &mut Honesty) {
     h.set_warm_ref(g);
     h.note_rate("warm ref", g, Regime::Warm);
     if !ok {
-        h.fail();
+        h.fail("warm-reference content");
     }
     println!(
         "warm-ref {}  single-slot 4 MiB loads, destination read in full after each: {g:.2} GB/s ({}) over {} ({} loads)",
@@ -918,7 +946,7 @@ fn overlap_run(path: &str, base: u64, h: &mut Honesty) -> Overlap {
     let mut io = Engine::open(&PathBuf::from(path), geometry(CHUNK, RING, 1)).unwrap();
     let mut region = Regions::new(base);
     if !canary_phase(&mut io, &mut region) {
-        h.fail();
+        h.fail("the page-cache canary premise");
     }
     let o = overlap_phases(&mut io, &mut region, h.warm_ref);
     note_overlap_rates(h, &o);
@@ -935,35 +963,79 @@ fn note_overlap_rates(h: &mut Honesty, o: &Overlap) {
     h.note_rate("io_only", o.io_max, Regime::Warm);
     h.note_rate("serial", o.serial_gbps, Regime::Warm);
     if !o.verify_ok {
-        h.fail();
+        h.fail("overlap content");
     }
 }
 
-/// Total bytes this run's regions read, canary included, and the MiB-granular
-/// span the run start is drawn from. The footprint is per mode, because two
-/// runs only collide over the bytes both read; the "all" entry also covers the
-/// single modes, whose regions sit inside the same budget. Their ratio is the
-/// collision probability of two consecutive runs: footprint F over budget B
-/// means starts within F - B of each other collide, so
-/// P = min(1, (2F - B)/span).
-fn run_footprint(mode: &str, bytes: u64) -> (u64, u64) {
-    let warm = WARM_LOADS * CHUNK;
-    let sweep = SWEEP_SIZES.len() as u64 * SWEEP_BYTES;
-    let overlap = CANARY_BYTES + 5 * PHASE_CHUNKS * CHUNK;
-    let control = CHUNK * 64 + SPARSE * 512;
-    let pages = PAGES_ITERS as u64 * PAGES_POOL_PAGES * SPARSE;
-    let depth = DEPTHS.len() as u64 * DEPTH_BYTES;
-    let footprint = match mode {
-        "all" => warm + sweep + overlap + control + pages + depth,
-        "overlap" => warm + overlap,
-        "sweep" => warm + sweep,
-        "control" => warm + control,
-        "pages" => warm + pages,
-        "depth" => warm + depth,
-        _ => 0,
+/// This run's phase layout: name, offset from the run start, and length, all in
+/// bytes. One list feeds both the footprint and the region-reuse probability,
+/// so the two cannot disagree about the geometry.
+fn phase_layout(mode: &str) -> Vec<(&'static str, u64, u64)> {
+    let mut v = vec![("warm ref", OFF_WARM, WARM_LOADS * CHUNK)];
+    let mut add = |on: bool, name: &'static str, off: u64, len: u64| {
+        if on {
+            v.push((name, off, len));
+        }
     };
+    add(
+        mode == "all" || mode == "sweep",
+        "sweep",
+        OFF_SWEEP,
+        SWEEP_SIZES.len() as u64 * SWEEP_BYTES,
+    );
+    add(
+        mode == "all" || mode == "overlap",
+        "overlap",
+        OFF_OVERLAP,
+        CANARY_BYTES + 5 * PHASE_CHUNKS * CHUNK,
+    );
+    add(
+        mode == "all" || mode == "control",
+        "control",
+        OFF_CONTROL,
+        CHUNK * 64 + SPARSE * 512,
+    );
+    add(
+        mode == "all" || mode == "pages",
+        "pages",
+        OFF_PAGES,
+        PAGES_ITERS as u64 * PAGES_POOL_PAGES * SPARSE,
+    );
+    add(
+        mode == "all" || mode == "depth",
+        "depth",
+        OFF_DEPTH,
+        DEPTHS.len() as u64 * DEPTH_BYTES,
+    );
+    v
+}
+
+/// Total bytes this run reads, the MiB-granular span its start is drawn from,
+/// the probability that the next run re-reads at least one of this run's
+/// regions, and that largest single probability with its region's name.
+///
+/// The start is uniform in the span and every region sits at a fixed offset
+/// from it, so region `i` overlaps the previous run's copy with probability
+/// `min(1, 2*len_i/span)` and the two runs share at least one region with
+/// probability `1 - prod(1 - p_i)`. Region reuse is not contamination: a
+/// re-read byte only enters a number while the page cache still holds it, and
+/// the canary is what tests that.
+fn run_footprint(mode: &str, bytes: u64) -> (u64, u64, f64, (&'static str, f64)) {
+    let layout = phase_layout(mode);
+    let footprint: u64 = layout.iter().map(|(_, _, len)| *len).sum();
     let span = bytes.saturating_sub(REGION_BUDGET) >> 20;
-    (footprint, span)
+    let mut worst = ("", 0.0f64);
+    let mut none = 1.0f64;
+    if span > 0 {
+        for (name, _, len) in &layout {
+            let p = (2.0 * *len as f64 / ((span << 20) as f64)).min(1.0);
+            if p > worst.1 {
+                worst = (name, p);
+            }
+            none *= 1.0 - p;
+        }
+    }
+    (footprint, span, 1.0 - none, worst)
 }
 
 fn time_region_io(io: &mut Engine, base: u64, bytes: u64) -> Duration {
@@ -982,14 +1054,7 @@ fn time_region_io(io: &mut Engine, base: u64, bytes: u64) -> Duration {
 }
 
 fn print_honesty(h: &Honesty, ov: Option<&Overlap>, start: u64, bytes: u64, mode: &str) {
-    let (footprint, span) = run_footprint(mode, bytes);
-    let collision = if span == 0 {
-        1.0
-    } else {
-        let f = footprint as f64 / (1u64 << 20) as f64;
-        let b = REGION_BUDGET as f64 / (1u64 << 20) as f64;
-        ((2.0 * f - b) / span as f64).clamp(0.0, 1.0)
-    };
+    let (footprint, span, reuse, worst) = run_footprint(mode, bytes);
     // A phase above the tripwire is faster than a warm destination can be, so it
     // measured cached bytes. The tripwire is the run's own warm-destination
     // reference times the margin. Every fed rate is kept, so a contaminated
@@ -1003,9 +1068,9 @@ fn print_honesty(h: &Honesty, ov: Option<&Overlap>, start: u64, bytes: u64, mode
     let contaminated = !trips.is_empty();
     for (phase, g, regime) in &trips {
         eprintln!(
-            "phase {phase} [{}] read {g:.2} GB/s > {limit:.2} GB/s tripwire ({}x warm-ref {:.2}): CACHE-CONTAMINATION SUSPECTED",
+            "phase {phase} [{}] read {g:.2} GB/s > {limit:.2} GB/s tripwire ({}, run reference {:.2} GB/s): CACHE-CONTAMINATION SUSPECTED",
             regime.label(),
-            CONTAMINATION_MARGIN,
+            h.limit_basis(),
             h.warm_ref,
         );
     }
@@ -1020,7 +1085,7 @@ fn print_honesty(h: &Honesty, ov: Option<&Overlap>, start: u64, bytes: u64, mode
                 ));
             }
             if invalid {
-                why.push("a phase failed content or the canary".to_string());
+                why.push(format!("failed: {}", h.failures.join(", ")));
             }
             format!("INVALID: {}", why.join("; "))
         } else {
@@ -1031,15 +1096,17 @@ fn print_honesty(h: &Honesty, ov: Option<&Overlap>, start: u64, bytes: u64, mode
     // tripwire, with the operator chosen from the result, not printed as `<=`.
     let peak_op = if h.peak <= limit { "<=" } else { ">" };
     println!(
-        "honesty  warm-destination reference {:.2} GB/s | contamination tripwire {:.2} GB/s ({}x reference)",
-        h.warm_ref, limit, CONTAMINATION_MARGIN
+        "honesty  warm-destination reference {:.2} GB/s | contamination tripwire {:.2} GB/s ({})",
+        h.warm_ref,
+        limit,
+        h.limit_basis(),
     );
     match ov {
         Some(o) => {
             let spread_ok = o.spread <= 10.0;
             if !spread_ok {
                 eprintln!(
-                    "io-only spread {:.1}% > 10%: the signature of partial caching; run discarded",
+                    "io-only spread {:.1}% > 10%: wide enough to suggest partial caching under memory pressure, which is why the minimum is the reported number; the verdict below turns on the tripwire and on content, not on this spread",
                     o.spread
                 );
             }
@@ -1077,13 +1144,15 @@ fn print_honesty(h: &Honesty, ov: Option<&Overlap>, start: u64, bytes: u64, mode
         }
     }
     println!(
-        "honesty  region start {} ({}) | read footprint {} of {} budget over {} span | two consecutive runs collide with probability {:.2}",
+        "honesty  region start {} ({}) | read footprint {} of {} budget over {} span | next run re-reads one of these regions with probability {:.2} (largest: {} {:.2})",
         fmt_bytes(start),
         fmt_bytes(start % GIB),
         fmt_bytes(footprint),
         fmt_bytes(REGION_BUDGET),
         fmt_bytes(span << 20),
-        collision,
+        reuse,
+        worst.0,
+        worst.1,
     );
 }
 
@@ -1133,6 +1202,7 @@ fn main() {
 
     let start = region_start(bytes);
     let mut h = Honesty {
+        failures: Vec::new(),
         peak: 0.0,
         invalid: false,
         warm_ref: 0.0,
@@ -1154,7 +1224,7 @@ fn main() {
             let mut io = Engine::open(&PathBuf::from(&path), geometry(CHUNK, RING, 1)).unwrap();
             let mut region = Regions::new(start + OFF_OVERLAP);
             if !canary_phase(&mut io, &mut region) {
-                h.fail();
+                h.fail("the page-cache canary premise");
             }
             sweep_run(&path, start + OFF_SWEEP, &mut h);
             let o = overlap_phases(&mut io, &mut region, h.warm_ref);
