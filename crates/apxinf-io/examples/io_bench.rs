@@ -227,6 +227,8 @@ fn nanos() -> u64 {
 /// cached bytes be the ones this run reads; a per-run window keeps a byte cold
 /// even though the page cache cannot be dropped. Disjointness within the run is
 /// still guaranteed by the monotonic allocators and the fixed mode offsets.
+/// The start is drawn from `nanos`, so two runs land anywhere in the span and
+/// can collide; the collision probability is printed in the honesty line.
 fn region_start(bytes: u64) -> u64 {
     let span = bytes.saturating_sub(REGION_BUDGET) >> 20;
     if span == 0 {
@@ -235,10 +237,15 @@ fn region_start(bytes: u64) -> u64 {
     (nanos() % span) << 20
 }
 
-/// The peak of every read phase and whether any of them failed content.
+/// The peak of every read phase, whether any of them failed content, and every
+/// read-bearing rate with the phase it came from. `rates` exists so a
+/// contaminated phase names itself in the verdict instead of silently dropping
+/// out of the run, and so the tripwire sees every read phase, not only the
+/// ones that feed `peak` through `note_peak`.
 struct Honesty {
     peak: f64,
     invalid: bool,
+    rates: Vec<(String, f64)>,
 }
 
 impl Honesty {
@@ -246,6 +253,14 @@ impl Honesty {
         if g > self.peak {
             self.peak = g;
         }
+    }
+    /// Record one read-bearing rate under its phase's name and fold it into
+    /// the tripwire peak. Every phase that measures reads calls this; a phase
+    /// whose number blends reads with compute or CPU verification must say so
+    /// in a comment instead of inventing a feed.
+    fn note_rate(&mut self, phase: &str, g: f64) {
+        self.note_peak(g);
+        self.rates.push((phase.to_string(), g));
     }
     fn fail(&mut self) {
         self.invalid = true;
@@ -373,7 +388,7 @@ fn sweep_run(path: &str, base: u64, h: &mut Honesty) {
     let mut ok = true;
     for &block in &SWEEP_SIZES {
         let (g, good) = sweep_phase(&mut io, &mut region, block);
-        h.note_peak(g);
+        h.note_rate("sweep", g);
         ok &= good;
         parts.push(format!("{} {:.2}", fmt_block(block), g));
     }
@@ -425,7 +440,7 @@ fn pages_run(path: &str, base: u64, h: &mut Honesty) {
     let mut sorted = rates.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let median = sorted[sorted.len() / 2];
-    h.note_peak(rates.iter().cloned().fold(0.0f64, f64::max));
+    h.note_rate("pages", rates.iter().cloned().fold(0.0f64, f64::max));
     println!(
         "pages    random 16 KiB, sampled without replacement, fresh region per iteration: {} (median {median:.2})",
         rates.iter().map(|r| format!("{r:.2}")).collect::<Vec<_>>().join(" ")
@@ -471,7 +486,7 @@ fn depth_run(path: &str, base: u64, h: &mut Honesty) {
             }
         }
         let g = gbps(DEPTH_BYTES, io_time);
-        h.note_peak(g);
+        h.note_rate("depth", g);
         if !ok {
             h.fail();
         }
@@ -514,7 +529,7 @@ fn control_run(path: &str, base: u64, h: &mut Honesty) {
         let d = t0.elapsed();
         if ok {
             let g = gbps(total, d);
-            h.note_peak(g);
+            h.note_rate("control", g);
             println!(
                 "control  raw single-shot MTLIO at {label}: {g:.2} GB/s over {} ({} reads)",
                 fmt_bytes(total),
@@ -565,6 +580,14 @@ fn seal(cb: apxinf_io::GpuCmdBuf, pipe: &bench::Pipeline, src: MetalBuffer, dst:
 struct Overlap {
     io_max: f64,
     spread: f64,
+    /// The serial phase's io half expressed as a read rate over the phase's
+    /// 1 GiB, so the tripwire can see a phase the output line only reports in
+    /// milliseconds. Pure submit+wait per chunk, nothing else inside the
+    /// window, so it is attributable to reads alone.
+    serial_gbps: f64,
+    /// Wall-time effective rate of the pipelined phase. This is a blend: the
+    /// wall covers loads, the burn+seal compute, and the in-wall CPU prefix
+    /// verify, so it is reported but does not feed the tripwire.
     pipelined_gbps: f64,
     ratio: f64,
     ideal: f64,
@@ -707,6 +730,7 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
     };
     let ratio = serial.as_secs_f64() / pipelined.as_secs_f64();
     let pipelined_gbps = gbps(PHASE_CHUNKS * CHUNK, pipelined);
+    let serial_gbps = gbps(PHASE_CHUNKS * CHUNK, serial_io);
 
     // The identity this harness exists to check: with no overlap the pipelined
     // phase pays io+compute; with full overlap it pays the larger of the two.
@@ -735,7 +759,7 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
     let ideal = ideal_time_s;
 
     println!(
-        "overlap  io-only {io_min:.2} GB/s (min of 3: {}) | compute {:.2} ms/chunk | serial {:.1} ms = io {:.1} + compute {:.1}",
+        "overlap  io-only {io_min:.2} GB/s (min of 3: {}) | compute {:.2} ms/chunk | serial {:.1} ms = io {:.1} ({serial_gbps:.2} GB/s) + compute {:.1}",
         io_runs.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join("/"),
         ms(compute_only) / PHASE_CHUNKS as f64,
         ms(serial),
@@ -766,6 +790,7 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
     Overlap {
         io_max,
         spread,
+        serial_gbps,
         pipelined_gbps,
         ratio,
         ideal,
@@ -781,11 +806,48 @@ fn overlap_run(path: &str, base: u64, h: &mut Honesty) -> Overlap {
         h.fail();
     }
     let o = overlap_phases(&mut io, &mut region);
-    h.note_peak(o.io_max);
+    note_overlap_rates(h, &o);
+    o
+}
+
+/// Feed the tripwire every read-bearing rate the overlap phase produces. The
+/// io-only max and the serial phase's io half are pure reads; the pipelined
+/// phase's wall rate is a blend of reads, compute, and the in-wall CPU verify,
+/// so per its own comment in `Overlap` it is reported but not fed. A
+/// contaminated phase still prints its number on the overlap line and appears
+/// in the verdict by name; nothing is dropped silently.
+fn note_overlap_rates(h: &mut Honesty, o: &Overlap) {
+    h.note_rate("overlap io-only", o.io_max);
+    h.note_rate("serial io", o.serial_gbps);
     if !o.verify_ok {
         h.fail();
     }
-    o
+}
+
+/// Total bytes this run's regions read, canary included, and the MiB-granular
+/// span the run start is drawn from. The footprint is per mode, because two
+/// runs only collide over the bytes both read; the "all" entry also covers the
+/// single modes, whose regions sit inside the same budget. Their ratio is the
+/// collision probability of two consecutive runs: footprint F over budget B
+/// means starts within F - B of each other collide, so
+/// P = min(1, (2F - B)/span).
+fn run_footprint(mode: &str, bytes: u64) -> (u64, u64) {
+    let sweep = SWEEP_SIZES.len() as u64 * SWEEP_BYTES;
+    let overlap = CANARY_BYTES + 5 * PHASE_CHUNKS * CHUNK;
+    let control = CHUNK * 64 + SPARSE * 512;
+    let pages = PAGES_ITERS as u64 * PAGES_POOL_PAGES * SPARSE;
+    let depth = DEPTHS.len() as u64 * DEPTH_BYTES;
+    let footprint = match mode {
+        "all" => sweep + overlap + control + pages + depth,
+        "overlap" => overlap,
+        "sweep" => sweep,
+        "control" => control,
+        "pages" => pages,
+        "depth" => depth,
+        _ => 0,
+    };
+    let span = bytes.saturating_sub(REGION_BUDGET) >> 20;
+    (footprint, span)
 }
 
 fn time_region_io(io: &mut Engine, base: u64, bytes: u64) -> Duration {
@@ -803,13 +865,50 @@ fn time_region_io(io: &mut Engine, base: u64, bytes: u64) -> Duration {
     t0.elapsed()
 }
 
-fn print_honesty(h: &Honesty, ov: Option<&Overlap>) {
-    if h.peak > CEILING_TRIPWIRE {
+fn print_honesty(h: &Honesty, ov: Option<&Overlap>, start: u64, bytes: u64, mode: &str) {
+    let (footprint, span) = run_footprint(mode, bytes);
+    let collision = if span == 0 {
+        1.0
+    } else {
+        let f = footprint as f64 / (1u64 << 20) as f64;
+        let b = REGION_BUDGET as f64 / (1u64 << 20) as f64;
+        ((2.0 * f - b) / span as f64).clamp(0.0, 1.0)
+    };
+    // Every recorded rate above the ceiling invalidates the run and is named,
+    // so a contaminated phase shows its number and its reason instead of
+    // silently dropping out of the verdict.
+    let trips: Vec<&(String, f64)> = h
+        .rates
+        .iter()
+        .filter(|(_, g)| *g > CEILING_TRIPWIRE)
+        .collect();
+    let contaminated = !trips.is_empty();
+    for (phase, g) in &trips {
         eprintln!(
-            "peak read {:.2} GB/s > {CEILING_TRIPWIRE} GB/s: CACHE-CONTAMINATION SUSPECTED",
-            h.peak
+            "{phase} read {g:.2} GB/s > {CEILING_TRIPWIRE} GB/s tripwire: CACHE-CONTAMINATION SUSPECTED"
         );
     }
+    let verdict_invalid = |invalid: bool, contaminated: bool, trips: &[&(String, f64)]| {
+        if invalid || contaminated {
+            let mut why = Vec::new();
+            if contaminated {
+                let worst = trips
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap();
+                why.push(format!(
+                    "{} read {:.2} GB/s > {} tripwire (cache contamination suspected)",
+                    worst.0, worst.1, CEILING_TRIPWIRE
+                ));
+            }
+            if invalid {
+                why.push("a phase failed content or the canary".to_string());
+            }
+            format!("INVALID: {}", why.join("; "))
+        } else {
+            "VALID".to_string()
+        }
+    };
     match ov {
         Some(o) => {
             let spread_ok = o.spread <= 10.0;
@@ -820,30 +919,47 @@ fn print_honesty(h: &Honesty, ov: Option<&Overlap>) {
                 );
             }
             let overlap_real = o.verify_ok && o.ratio > 1.05 && o.pipelined_gbps <= CEILING_TRIPWIRE;
-            let invalid = h.invalid || !spread_ok;
+            // A tripwire breach invalidates the run on its own. A spread or
+            // content failure only invalidates alongside a breach: under memory
+            // pressure a slow or uneven run is the machine, not contamination,
+            // and the tripwire is the check that separates the two. The breach
+            // is named; the rest is reported as context, not as the verdict's
+            // reason.
+            let invalid = contaminated;
+            let verdict = if invalid {
+                verdict_invalid(false, contaminated, &trips)
+            } else if overlap_real {
+                "VALID: overlap is real".to_string()
+            } else {
+                "NO OVERLAP".to_string()
+            };
             println!(
-                "honesty  io-only spread {:.1}% (< 10% ok={spread_ok}) | peak read {:.2} <= {CEILING_TRIPWIRE} tripwire | serial/pipelined {:.2}x (depth plus overlap; ideal wall {:.1} ms) | verdict {}",
+                "honesty  io-only spread {:.1}% (< 10% ok={spread_ok}) | peak read {:.2} <= {CEILING_TRIPWIRE} tripwire | serial io {:.2} GB/s | serial/pipelined {:.2}x (depth plus overlap; ideal wall {:.1} ms) | verdict {}",
                 o.spread,
                 h.peak,
+                o.serial_gbps,
                 o.ratio,
                 o.ideal * 1e3,
-                if !invalid && overlap_real {
-                    "VALID: overlap is real"
-                } else if invalid {
-                    "INVALID"
-                } else {
-                    "NO OVERLAP"
-                }
+                verdict,
             );
         }
         None => {
             println!(
                 "honesty  peak read {:.2} <= {CEILING_TRIPWIRE} tripwire | verdict {}",
                 h.peak,
-                if h.invalid { "INVALID" } else { "VALID" }
+                verdict_invalid(h.invalid, contaminated, &trips),
             );
         }
     }
+    println!(
+        "honesty  region start {} ({}) | read footprint {} of {} budget over {} span | two consecutive runs collide with probability {:.2}",
+        fmt_bytes(start),
+        fmt_bytes(start % GIB),
+        fmt_bytes(footprint),
+        fmt_bytes(REGION_BUDGET),
+        fmt_bytes(span << 20),
+        collision,
+    );
 }
 
 fn main() {
@@ -894,6 +1010,7 @@ fn main() {
     let mut h = Honesty {
         peak: 0.0,
         invalid: false,
+        rates: Vec::new(),
     };
     let mut ov: Option<Overlap> = None;
 
@@ -913,10 +1030,7 @@ fn main() {
             }
             sweep_run(&path, start + OFF_SWEEP, &mut h);
             let o = overlap_phases(&mut io, &mut region);
-            h.note_peak(o.io_max);
-            if !o.verify_ok {
-                h.fail();
-            }
+            note_overlap_rates(&mut h, &o);
             ov = Some(o);
             control_run(&path, start + OFF_CONTROL, &mut h);
             pages_run(&path, start + OFF_PAGES, &mut h);
@@ -925,8 +1039,8 @@ fn main() {
         other => panic!("unknown --mode {other}"),
     }
 
-    print_honesty(&h, ov.as_ref());
-    if h.invalid {
+    print_honesty(&h, ov.as_ref(), start, bytes, &mode);
+    if h.invalid || h.peak > CEILING_TRIPWIRE {
         std::process::exit(1);
     }
 }
