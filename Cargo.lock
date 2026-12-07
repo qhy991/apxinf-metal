@@ -156,6 +156,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apxinf-io"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
 name = "apxinf-loader"
 version = "0.1.0"
 dependencies = [
