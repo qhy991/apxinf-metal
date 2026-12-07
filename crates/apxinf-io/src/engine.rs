@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::error::{IoError, RoundStatus};
 use crate::ffi::{self, ApxIoExtent, ApxIoLease, Handle};
-use crate::lease::Lease;
+use crate::lease::{Lease, LeaseId};
 use crate::request::{validate_extents, DeviceSourceConfig, Extent};
 use crate::source::DeviceSource;
 use crate::MetalBuffer;
@@ -22,24 +22,6 @@ pub struct Geometry {
     pub slot_count: u32,
     /// `loadBuffer` calls per IO command buffer.
     pub max_loads_per_batch: u32,
-    pub priority: Priority,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Priority {
-    High,
-    Normal,
-    Low,
-}
-
-impl Priority {
-    fn code(self) -> i32 {
-        match self {
-            Priority::High => 0,
-            Priority::Normal => 1,
-            Priority::Low => 2,
-        }
-    }
 }
 
 /// The shared native engine and its fixed metadata. Held by `Engine`, every
@@ -108,7 +90,6 @@ impl Engine {
                 geometry.slot_bytes,
                 geometry.slot_count,
                 geometry.max_loads_per_batch,
-                geometry.priority.code(),
                 &mut file_len,
                 &mut handle,
             )
@@ -173,26 +154,28 @@ impl Engine {
         }
     }
 
-    /// Terminal state of one lease's IO. `Pending` means still in flight.
-    pub fn round_status(&self, lease: &Lease) -> Result<RoundStatus, IoError> {
+    /// Terminal state of one lease's IO. `Pending` means still in flight. Takes
+    /// a [`LeaseId`] so a consumer can consult it after the lease's consuming
+    /// fate, which is the only point at which the bytes are authoritative.
+    pub fn round_status(&self, lease: &LeaseId) -> Result<RoundStatus, IoError> {
         let rc = unsafe {
-            ffi::apx_io_round_status(self.core.handle(), self.core.lease_of(lease.slot(), lease.generation()))
+            ffi::apx_io_round_status(self.core.handle(), self.core.lease_of(lease.slot, lease.generation))
         };
         RoundStatus::from_code(rc).ok_or_else(|| ffi::error_from(rc))
     }
 
-    /// The error a lease's IO produced, if any. Safe to call after the round.
-    pub fn lease_error(&self, lease: &Lease) -> Option<IoError> {
+    /// The error a lease's IO produced, if any. Safe to call after the round,
+    /// through a [`LeaseId`] captured before the lease's consuming fate.
+    pub fn lease_error(&self, lease: &LeaseId) -> Option<IoError> {
         let mut msg: *const c_char = ptr::null();
         let rc = unsafe {
             ffi::apx_io_lease_error(
                 self.core.handle(),
-                self.core.lease_of(lease.slot(), lease.generation()),
+                self.core.lease_of(lease.slot, lease.generation),
                 &mut msg,
             )
         };
         match rc {
-            ffi::OK if msg.is_null() => None,
             ffi::OK => None,
             ffi::DEVICE => Some(IoError::Device(ffi::cstr(msg))),
             ffi::CANCELLED => Some(IoError::Cancelled),

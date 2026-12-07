@@ -24,7 +24,7 @@ mod source;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub mod bench;
 
-pub use engine::{Engine, Geometry, Priority, SlotView};
+pub use engine::{Engine, Geometry, SlotView};
 pub use error::{IoError, RoundStatus};
 pub use lease::{Lease, LeaseId, SyncPoint};
 pub use request::{DeviceSourceConfig, Extent, PageTable};
@@ -32,29 +32,24 @@ pub use source::{DeviceSource, SelectStep};
 
 /// Opaque `id<MTLBuffer>`, shared storage. The MLX seam is a documented
 /// follow-up; v1 consumers bind this pointer in their own Metal encoders.
+/// The pointer is read only through the `native`-gated bench module, so the
+/// field and its accessor are `allow(dead_code)` on the stub build.
 #[derive(Copy, Clone)]
-pub struct MetalBuffer(pub(crate) *mut core::ffi::c_void);
+pub struct MetalBuffer(#[allow(dead_code)] pub(crate) *mut core::ffi::c_void);
+
+/// Opaque `id<MTLCommandBuffer>` owned by the consumer's own Metal code.
+#[derive(Copy, Clone)]
+pub struct GpuCmdBuf(#[allow(dead_code)] pub(crate) *mut core::ffi::c_void);
 
 impl MetalBuffer {
-    /// Wrap a raw `id<MTLBuffer>` from the consumer's own Metal bridge.
-    pub fn from_raw(ptr: *mut core::ffi::c_void) -> MetalBuffer {
-        MetalBuffer(ptr)
-    }
     #[allow(dead_code)] // read by the native harness only
     pub(crate) fn raw(&self) -> *mut core::ffi::c_void {
         self.0
     }
 }
 
-/// Opaque `id<MTLCommandBuffer>` owned by the consumer's own Metal code.
-#[derive(Copy, Clone)]
-pub struct GpuCmdBuf(pub(crate) *mut core::ffi::c_void);
-
 impl GpuCmdBuf {
-    /// Wrap a raw `id<MTLCommandBuffer>` from the consumer's own Metal bridge.
-    pub fn from_raw(ptr: *mut core::ffi::c_void) -> GpuCmdBuf {
-        GpuCmdBuf(ptr)
-    }
+    #[allow(dead_code)] // read by the native harness only
     pub(crate) fn raw(&self) -> *mut core::ffi::c_void {
         self.0
     }

@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use apxinf_io::{bench, Engine, Extent, Geometry, MetalBuffer, Priority, SlotView};
+use apxinf_io::{bench, Engine, Extent, Geometry, MetalBuffer, SlotView};
 
 const DEFAULT_PATH: &str = "/var/tmp/apxinf-io-bench.bin";
 /// 4 MiB is where MTLIO reaches the device ceiling; 16 KiB is the sparse-page
@@ -212,7 +212,6 @@ fn geometry(chunk: u64, ring: u32, max_loads: u32) -> Geometry {
         slot_bytes: chunk,
         slot_count: ring,
         max_loads_per_batch: max_loads,
-        priority: Priority::Normal,
     }
 }
 
@@ -482,7 +481,7 @@ fn control_run(path: &str, base: u64, h: &mut Honesty) {
                 ok = false;
                 break;
             }
-            if !verify(MetalBuffer::from_raw(buf.raw()), off, PREFIX.min(chunk)) {
+            if !verify(buf.metal_buffer(), off, PREFIX.min(chunk)) {
                 ok = false;
             }
         }
@@ -556,8 +555,8 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
     let copy_pipe = bench::compile_msl(io, COPY_MSL, "copyk").expect("compile copy");
     let work = bench::new_buffer(io, CHUNK);
     let out = bench::new_buffer(io, 4096);
-    let src = MetalBuffer::from_raw(work.raw());
-    let dst = MetalBuffer::from_raw(out.raw());
+    let src = work.metal_buffer();
+    let dst = out.metal_buffer();
 
     let mut io_runs: Vec<f64> = Vec::new();
     let mut io_ok = true;
@@ -630,7 +629,7 @@ fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
             let si = (k % RING as u64) as usize;
             let lease = io.submit(&[Extent::new(pipelined_base + k * CHUNK, 0, CHUNK)]).unwrap();
             let view = io.slot_view(&lease);
-            let stg = MetalBuffer::from_raw(staging[si].raw());
+            let stg = staging[si].metal_buffer();
             let cb = queue.command_buffer();
             lease.awaits().encode_wait(cb);
             burn(cb, &pipe, view.buffer(), dst);

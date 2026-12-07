@@ -2,7 +2,6 @@
 //! an engine-owned index buffer, a dedicated submitter thread turns it into the
 //! same `encode_batch` the CPU path uses.
 
-use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::engine::{EngineCore, SlotView};
@@ -36,8 +35,7 @@ impl DeviceSource {
             core: self.core.clone(),
             slot: out.slot,
             generation: out.generation,
-            select_value: out.select_value,
-            signalled: Cell::new(false),
+            signalled: false,
         })
     }
 }
@@ -48,8 +46,7 @@ pub struct SelectStep {
     core: Arc<EngineCore>,
     slot: u32,
     generation: u64,
-    select_value: u64,
-    signalled: Cell<bool>,
+    signalled: bool,
 }
 
 impl SelectStep {
@@ -61,10 +58,10 @@ impl SelectStep {
 
     /// The consumer's selection command buffer signals this after writing count
     /// and ids; that signal wakes the submitter thread for this step.
-    pub fn encode_signal(&self, gpu: crate::GpuCmdBuf) {
-        self.signalled.set(true);
+    pub fn encode_signal(&mut self, gpu: crate::GpuCmdBuf) {
+        self.signalled = true;
         unsafe {
-            ffi::apx_io_source_encode_signal(self.core.handle(), gpu.raw(), self.select_value)
+            ffi::apx_io_source_encode_signal(self.core.handle(), gpu.raw(), self.slot, self.generation)
         };
     }
 
@@ -85,11 +82,32 @@ impl SelectStep {
     }
 
     /// Encode the release at the tail of the attention command buffer. Consumes.
+    ///
+    /// A step whose selection signal was never encoded cannot be recycled: the
+    /// submitter has not loaded anything, and consuming the lease here would
+    /// leave its queue entry unreleased, wedging every later step behind it.
+    /// Call [`SelectStep::check_recyclable`] first to keep the step on error.
     pub fn recycle_on(mut self, gpu: crate::GpuCmdBuf) -> Result<(), IoError> {
+        self.check_recyclable()?;
         self.lease
             .take()
             .expect("step already recycled")
             .recycle_on(gpu)
+    }
+
+    /// Whether the step may be recycled. The consuming [`SelectStep::recycle_on`]
+    /// runs this same check and returns its error, but consuming the step; call
+    /// this first when an error should leave the step to drop instead.
+    pub fn check_recyclable(&self) -> Result<(), IoError> {
+        if self.lease.is_none() {
+            return Err(IoError::Config("step already recycled".into()));
+        }
+        if !self.signalled {
+            return Err(IoError::Config(
+                "recycle_on on a step whose selection signal was never encoded".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn id(&self) -> crate::lease::LeaseId {
@@ -102,12 +120,16 @@ impl SelectStep {
 
 impl Drop for SelectStep {
     fn drop(&mut self) {
-        // A step whose selection never ran still holds a submitter-queue entry
-        // the thread waits on; release it so later steps are not stalled. The
-        // lease's own drop then resolves both of its events and reclaims the
-        // slot.
-        if !self.signalled.get() {
-            unsafe { ffi::apx_io_source_abandon(self.core.handle(), self.select_value) };
+        // A step that never reached its consuming fate always releases the
+        // submitter's queue entry, whether or not the signal was encoded: the
+        // selection command buffer may have been built and dropped without ever
+        // being committed, and nothing but a CPU bump can wake the submitter
+        // from that entry. The native cancel does it once, so no `signalled`
+        // branch belongs here.
+        if self.lease.is_some() {
+            unsafe {
+                ffi::apx_io_source_abandon(self.core.handle(), self.slot, self.generation)
+            };
         }
     }
 }

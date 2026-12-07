@@ -54,6 +54,10 @@ struct Slot {
     id<MTLBuffer> buffer = nil;
     id<MTLSharedEvent> fill = nil;
     id<MTLSharedEvent> consume = nil;
+    // The selection signal for the device source's step on this slot, keyed by
+    // the step's generation. Per-slot so a later step's signal can never release
+    // an earlier step's wait, which a single dense counter would allow.
+    id<MTLSharedEvent> select = nil;
     uint64_t generation = 0;
     bool leased = false;    // a Lease/SelectStep is outstanding for `generation`
     bool has_step = false;  // a device step for `generation` awaits the submitter
@@ -69,7 +73,6 @@ struct Slot {
 struct PendingStep {
     uint32_t slot;
     uint64_t generation;
-    uint64_t value;
 };
 
 struct Core {
@@ -93,8 +96,6 @@ struct Core {
     uint32_t index_capacity = 0;
     uint64_t page_base = 0;
     uint64_t page_bytes = 0;
-    id<MTLSharedEvent> select_event = nil;
-    uint64_t select_counter = 0;
     std::vector<id<MTLBuffer>> index_buffers;  // one per slot
     std::deque<PendingStep> pending;
     std::thread submitter;
@@ -138,6 +139,10 @@ std::shared_ptr<Core> core_of(void *e) {
 // Sharing one queue (the probes' own pattern) keeps every engine functional, and
 // the cap is on queue creation, not on command buffers, since file-handle churn
 // alone never wedges.
+// The queue's priority is fixed at this one creation: the queue is process-wide,
+// so a per-engine priority would silently rank unrelated engines against each
+// other, and MTLIO offers no per-submit priority, so the engine does not offer
+// one either.
 struct SharedContext {
     id<MTLDevice> device = nil;
     id<MTLIOCommandQueue> queue = nil;
@@ -194,6 +199,15 @@ int encode_into(std::shared_ptr<Core> core, id<MTLIOCommandBuffer> cb, uint32_t 
             sl.status = (long)[b status];
             sl.has_status = true;
             sl.retired = true;
+            if (sl.status != MTLIOStatusComplete) {
+                // A consumer may already have encoded encodeWaitForEvent(fill,
+                // generation); if the error came before the buffer's own
+                // signalEvent, that wait must resolve or the consumer's command
+                // buffer never completes. Signalling consume also unblocks the
+                // next generation's leading wait.
+                bump_event(sl.fill, generation);
+                bump_event(sl.consume, generation);
+            }
             if (sl.status == MTLIOStatusError) {
                 NSError *err = [b error];
                 sl.status_msg = err ? std::string(err.localizedDescription.UTF8String)
@@ -208,8 +222,20 @@ int encode_into(std::shared_ptr<Core> core, id<MTLIOCommandBuffer> cb, uint32_t 
     return APX_IO_OK;
 }
 
-bool wait_for_select(const std::shared_ptr<Core> &core, uint64_t v) {
-    id<MTLSharedEvent> ev = core->select_event;
+// No IO will fill the slot. Signal both events so an already-encoded device
+// wait resolves, and record the failure so the consumer's round_status reports
+// it instead of reading whatever the slot already held. Caller holds `core->mu`.
+void fail_step(Core &core, Slot &s, uint64_t generation, const std::string &msg) {
+    bump_event(s.fill, generation);
+    bump_event(s.consume, generation);
+    s.retired = true;
+    s.has_status = true;
+    s.status = MTLIOStatusError;
+    s.status_msg = msg;
+    core.set_sticky(msg);
+}
+
+bool wait_for_select(const std::shared_ptr<Core> &core, id<MTLSharedEvent> ev, uint64_t v) {
     if (ev == nil) return false;
     // `waitUntilSignaledValue:` is the blocking API that fences the GPU's writes
     // to the shared index buffer before the CPU read; polling `signaledValue`
@@ -225,45 +251,73 @@ bool wait_for_select(const std::shared_ptr<Core> &core, uint64_t v) {
 void submitter_loop(std::shared_ptr<Core> core) {
     while (true) {
         PendingStep item;
+        uint64_t capacity = 0, page_base = 0, page_bytes = 0, file_len = 0, max_loads = 0;
+        id<MTLBuffer> idx = nil;
+        id<MTLSharedEvent> ev = nil;
         {
             std::unique_lock<std::mutex> lock(core->mu);
             core->cv.wait(lock, [&] { return core->stop || !core->pending.empty(); });
             if (core->stop) return;
             item = core->pending.front();
+            capacity = core->index_capacity;
+            page_base = core->page_base;
+            page_bytes = core->page_bytes;
+            file_len = core->file_len;
+            max_loads = core->max_loads;
+            idx = core->index_buffers[item.slot];
+            ev = core->slots[item.slot].select;
         }
-        if (!wait_for_select(core, item.value)) return;
+        // The step's generation is the wait's value, and a previous round of
+        // this slot has a strictly smaller generation, so no earlier signal can
+        // release this wait and read the index buffer from a previous round.
+        if (!wait_for_select(core, ev, item.generation)) return;
 
-        id<MTLBuffer> idx = core->index_buffers[item.slot];
         const uint8_t *raw = static_cast<const uint8_t *>([idx contents]);
-        uint64_t count = *reinterpret_cast<const uint64_t *>(raw);
-        if (count > core->index_capacity) count = core->index_capacity;
+        const uint64_t count = *reinterpret_cast<const uint64_t *>(raw);
         const uint64_t *ids = reinterpret_cast<const uint64_t *>(raw + 8);
 
+        // A count above index_capacity would index past the allocation, and
+        // index_capacity <= max_loads is enforced at bind, so this one bound is
+        // both the memory bound and the driver's loads-per-buffer bound.
+        std::string why;
         std::vector<ApxIoExtent> extents;
-        extents.reserve(count);
-        for (uint64_t k = 0; k < count; k++) {
+        if (count > capacity || count > max_loads) {
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                     "device step selected %llu pages, capacity is %llu", count, capacity);
+            why = buf;
+        }
+        for (uint64_t k = 0; why.empty() && k < count; k++) {
             uint64_t p = ids[k];
-            ApxIoExtent ex;
-            ex.file_offset = core->page_base + p * core->page_bytes;
-            ex.dst_offset = k * core->page_bytes;
-            ex.len = core->page_bytes;
-            extents.push_back(ex);
+            uint64_t span = 0, off = 0;
+            if (__builtin_mul_overflow(p, page_bytes, &span) ||
+                __builtin_add_overflow(page_base, span, &off) ||
+                off > file_len || page_bytes > file_len - off) {
+                char buf[160];
+                snprintf(buf, sizeof(buf),
+                         "device step page id %llu resolves past end of file (offset %llu, "
+                         "file length %llu)", p, off, file_len);
+                why = buf;
+            } else {
+                ApxIoExtent ex;
+                ex.file_offset = off;
+                ex.dst_offset = k * page_bytes;
+                ex.len = page_bytes;
+                extents.push_back(ex);
+            }
         }
 
         id<MTLIOCommandBuffer> cb = [core->queue commandBuffer];
         std::unique_lock<std::mutex> lock(core->mu);
         Slot &s = core->slots[item.slot];
         if (s.generation == item.generation && !s.committed && !s.abandoned) {
-            if (encode_into(core, cb, item.slot, item.generation, extents.data(), extents.size()) !=
-                APX_IO_OK) {
-                // No IO will fill the slot; signal both events so an encoded
-                // device wait resolves and the consumer sees the error.
-                bump_event(s.fill, item.generation);
-                bump_event(s.consume, item.generation);
-                s.retired = true;
-                s.has_status = true;
-                s.status = MTLIOStatusError;
-                core->set_sticky(g_error);
+            if (!why.empty()) {
+                fail_step(*core, s, item.generation, why);
+            } else if (cb == nil) {
+                fail_step(*core, s, item.generation, "io command buffer allocation failed");
+            } else if (encode_into(core, cb, item.slot, item.generation, extents.data(),
+                                   extents.size()) != APX_IO_OK) {
+                fail_step(*core, s, item.generation, g_error);
             }
         }
         s.has_step = false;
@@ -313,8 +367,7 @@ bool validate_extents(const Core &core, const ApxIoExtent *extents, size_t n, st
 // -------------------------------------------------------------------- open
 
 int32_t apx_io_engine_open(const char *path, uint64_t slot_bytes, uint32_t slot_count,
-                           uint32_t max_loads, int32_t priority, uint64_t *out_file_len,
-                           void **out) {
+                           uint32_t max_loads, uint64_t *out_file_len, void **out) {
     @autoreleasepool {
         using namespace apxio;
         if (path == nullptr || out == nullptr || out_file_len == nullptr) {
@@ -323,9 +376,6 @@ int32_t apx_io_engine_open(const char *path, uint64_t slot_bytes, uint32_t slot_
         if (slot_bytes == 0 || slot_count == 0 || max_loads == 0) {
             return fail_code(APX_IO_CONFIG, "slot_bytes, slot_count and max_loads must be non-zero");
         }
-        // The shared queue's priority is fixed at its creation; an engine's
-        // priority is validated but not applied.
-        if (priority < 0 || priority > 2) return fail_code(APX_IO_CONFIG, "priority must be 0, 1 or 2");
         struct stat st;
         if (stat(path, &st) != 0) {
             return fail_code(APX_IO_OPEN, std::string("stat failed: ") + std::strerror(errno));
@@ -360,7 +410,8 @@ int32_t apx_io_engine_open(const char *path, uint64_t slot_bytes, uint32_t slot_
             if (s.buffer == nil) return fail_code(APX_IO_OPEN, "slot buffer allocation failed");
             s.fill = [dev newSharedEvent];
             s.consume = [dev newSharedEvent];
-            if (s.fill == nil || s.consume == nil) {
+            s.select = [dev newSharedEvent];
+            if (s.fill == nil || s.consume == nil || s.select == nil) {
                 return fail_code(APX_IO_OPEN, "shared event allocation failed");
             }
             s.cb = nil;
@@ -403,6 +454,12 @@ int32_t apx_io_submit(void *e, const ApxIoExtent *extents, uintptr_t n, ApxIoLea
         if (n > 0 && extents == nullptr) return fail_code(APX_IO_CONFIG, "null extents");
 
         std::string why;
+        // Obtain the command buffer first, with no lock held. If it were
+        // obtained after the lease, a nil return would leave `leased` set with
+        // no lease handed to the caller, and nothing would ever clear it.
+        id<MTLIOCommandBuffer> cb = [core->queue commandBuffer];
+        if (cb == nil) return fail_code(APX_IO_DEVICE, "io command buffer allocation failed");
+
         uint32_t slot = 0;
         uint64_t gen = 0;
         {
@@ -434,8 +491,6 @@ int32_t apx_io_submit(void *e, const ApxIoExtent *extents, uintptr_t n, ApxIoLea
             out->generation = gen;
         }
 
-        id<MTLIOCommandBuffer> cb = [core->queue commandBuffer];
-        if (cb == nil) return fail_code(APX_IO_DEVICE, "io command buffer allocation failed");
         std::lock_guard<std::mutex> lock(core->mu);
         return encode_into(core, cb, slot, gen, extents, n);
     }
@@ -524,6 +579,12 @@ int32_t apx_io_cancel(void *e, ApxIoLease l, int32_t *out_reclaimed) {
         // A cancelled step must not be encoded by the submitter, which may not
         // have run yet.
         s.abandoned = true;
+        // A queued entry whose selection command buffer was never committed
+        // would pin the submitter's FIFO forever, so cancellation itself has to
+        // release it: wake the wait, exactly as apx_io_source_abandon does.
+        if (s.has_step) {
+            bump_event(s.select, l.generation);
+        }
         // CPU-signal both events so any encoded device wait resolves and the
         // next generation's IO is not blocked.
         bump_event(s.fill, l.generation);
@@ -603,11 +664,14 @@ int32_t apx_io_bind_source(void *e, uint32_t capacity, uint64_t page_base, uint6
             return fail_code(APX_IO_CONFIG, "index_capacity and page_bytes must be non-zero");
         if (static_cast<uint64_t>(capacity) * page_bytes > core->slot_bytes)
             return fail_code(APX_IO_CONFIG, "index_capacity * page_bytes exceeds the slot");
+        if (capacity > core->max_loads)
+            return fail_code(APX_IO_CONFIG,
+                             "index_capacity exceeds max_loads_per_batch: the device source and "
+                             "the CPU path share one bound on loads per command buffer");
         {
             std::lock_guard<std::mutex> lock(core->mu);
             if (core->source_bound) return fail_code(APX_IO_CONFIG, "device source already bound");
         }
-        id<MTLSharedEvent> ev = [core->device newSharedEvent];
         std::vector<id<MTLBuffer>> index_buffers;
         index_buffers.reserve(core->slot_count);
         uint64_t index_bytes = static_cast<uint64_t>(capacity) * 8 + 8;
@@ -623,7 +687,6 @@ int32_t apx_io_bind_source(void *e, uint32_t capacity, uint64_t page_base, uint6
             core->index_capacity = capacity;
             core->page_base = page_base;
             core->page_bytes = page_bytes;
-            core->select_event = ev;
             core->index_buffers = index_buffers;
         }
         core->submitter = std::thread(submitter_loop, core);
@@ -662,12 +725,10 @@ int32_t apx_io_source_next_step(void *e, ApxIoStep *out) {
         s.retired = false;
         s.has_status = false;
         s.status = MTLIOStatusPending;
-        uint64_t value = ++core->select_counter;
-        core->pending.push_back(PendingStep{slot, s.generation, value});
+        core->pending.push_back(PendingStep{slot, s.generation});
         core->cv.notify_all();
         out->slot = slot;
         out->generation = s.generation;
-        out->select_value = value;
         return APX_IO_OK;
     }
 }
@@ -675,36 +736,41 @@ int32_t apx_io_source_next_step(void *e, ApxIoStep *out) {
 void *apx_io_source_index_buffer(void *e, uint32_t slot) {
     using namespace apxio;
     std::shared_ptr<Core> core = core_of(e);
-    if (!core || !core->source_bound || slot >= core->index_buffers.size()) return nullptr;
+    if (!core) return nullptr;
+    std::lock_guard<std::mutex> lock(core->mu);
+    if (!core->source_bound || slot >= core->index_buffers.size()) return nullptr;
     return (__bridge void *)core->index_buffers[slot];
 }
 
-void apx_io_source_encode_signal(void *e, void *cb, uint64_t select_value) {
+void apx_io_source_encode_signal(void *e, void *cb, uint32_t slot, uint64_t generation) {
     using namespace apxio;
     std::shared_ptr<Core> core = core_of(e);
-    if (!core || cb == nullptr || core->select_event == nil) return;
+    if (!core || cb == nullptr) return;
+    std::lock_guard<std::mutex> lock(core->mu);
+    if (!core->source_bound || slot >= core->slots.size() ||
+        core->slots[slot].generation != generation) {
+        return;
+    }
     id<MTLCommandBuffer> c = (__bridge id<MTLCommandBuffer>)cb;
-    [c encodeSignalEvent:core->select_event value:select_value];
+    [c encodeSignalEvent:core->slots[slot].select value:generation];
 }
 
-void apx_io_source_abandon(void *e, uint64_t select_value) {
+void apx_io_source_abandon(void *e, uint32_t slot, uint64_t generation) {
     using namespace apxio;
     std::shared_ptr<Core> core = core_of(e);
-    if (!core || core->select_event == nil) return;
+    if (!core) return;
     // A step whose selection never ran still holds a queue entry the submitter
     // waits on; marking it abandoned stops the submitter from encoding a batch
-    // from a stale index buffer, and bumping the event to its value releases
-    // that wait so later steps are not stalled behind it.
-    {
-        std::lock_guard<std::mutex> lock(core->mu);
-        for (const PendingStep &it : core->pending) {
-            if (it.value == select_value) {
-                core->slots[it.slot].abandoned = true;
-                break;
-            }
-        }
+    // from a stale index buffer, and bumping the slot's select event to its
+    // generation releases that wait so later steps are not stalled behind it.
+    std::lock_guard<std::mutex> lock(core->mu);
+    if (!core->source_bound || slot >= core->slots.size() ||
+        core->slots[slot].generation != generation) {
+        return;
     }
-    bump_event(core->select_event, select_value);
+    Slot &s = core->slots[slot];
+    s.abandoned = true;
+    bump_event(s.select, generation);
 }
 
 // ----------------------------------------------------------- bench helpers

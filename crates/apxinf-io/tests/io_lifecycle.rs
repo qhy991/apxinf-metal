@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use apxinf_io::{bench, Engine, Extent, Geometry, IoError, Lease, Priority, SlotView};
+use apxinf_io::{bench, Engine, Extent, Geometry, IoError, Lease, SlotView};
 
 const PATTERN: u64 = 251;
 
@@ -45,7 +45,6 @@ fn geometry(slot_bytes: u64, slot_count: u32, max_loads: u32) -> Geometry {
         slot_bytes,
         slot_count,
         max_loads_per_batch: max_loads,
-        priority: Priority::Normal,
     }
 }
 
