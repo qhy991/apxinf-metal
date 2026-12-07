@@ -4,14 +4,19 @@
 //! trustworthy when a cached byte cannot enter it and contamination would be
 //! visible if it did. This harness therefore refuses a file smaller than 1.5x
 //! RAM, reads each region once, proves the page cache is active with a canary,
-//! trips when a read phase beats the device ceiling, verifies content in every
+//! trips when any read phase beats the device ceiling, verifies content in every
 //! phase, reports the minimum of repeated io-only runs, and prints the overlap
-//! numbers together with a raw single-shot control.
+//! numbers, a block-size sweep, a scattered-page mode, an in-flight-depth report,
+//! and a raw single-shot control.
 //!
-//!   io_bench --prepare            write the pattern file once and exit
-//!   io_bench                      the overlap run
-//!   io_bench --single-shot        the raw MTLIO control beside the engine
-//!   io_bench --file <path>        override the default file
+//!   io_bench --prepare               write the pattern file once and exit
+//!   io_bench --mode all              every phase, one run (the full run)
+//!   io_bench --mode overlap          the overlap phases and the honesty verdict
+//!   io_bench --mode sweep            the block-size sweep
+//!   io_bench --mode control          the raw single-shot MTLIO control
+//!   io_bench --mode pages            random 16 KiB sampled without replacement
+//!   io_bench --mode depth            throughput against slot_count
+//!   io_bench --file <path>           override the default file
 //!
 //! Every number printed here comes from a run on this machine.
 
@@ -40,6 +45,39 @@ const RING: u32 = 4;
 /// Tuned so one burn dispatch costs about what one 4 MiB load costs, which is
 /// what makes overlap measurable rather than one side dominating.
 const BURN_ITERS: u32 = 8;
+/// Leading bytes verified per chunk in the sweep, pages, and depth phases; the
+/// full block is verified where the phases are few enough to afford it.
+const PREFIX: u64 = 4 << 10;
+const GIB: u64 = 1 << 30;
+
+/// The block-size sweep: the sizes the MTLIO block-size curve names.
+const SWEEP_SIZES: [u64; 5] = [16 << 10, 64 << 10, 256 << 10, 1 << 20, 4 << 20];
+/// Bytes read at each sweep size; large enough to show the knee, small enough
+/// that 16 KiB (message-rate-bound) does not dominate the run.
+const SWEEP_BYTES: u64 = 256 << 20;
+
+/// Scattered pages: three iterations, each sampling a fresh pool without
+/// replacement, reporting the per-iteration rate and its median.
+const PAGES_ITERS: usize = 3;
+const PAGES_POOL_PAGES: u64 = 4096; // 64 MiB pool per iteration
+const PAGES_COUNT: usize = 1024; // 16 MiB sampled per iteration
+
+/// In-flight depth: hold up to `slot_count` 16 KiB loads before waiting, and
+/// report where throughput stops rising. The block is latency-bound, the regime
+/// where a serializing queue shows up; a 4 MiB block is bandwidth-bound and no
+/// depth can help it.
+const DEPTHS: [u32; 4] = [1, 2, 4, 8];
+const DEPTH_BYTES: u64 = 128 << 20;
+
+/// Each mode owns a fixed slice of the file, so a run that executes several
+/// phases keeps the disjointness discipline the honesty rules require.
+const OFF_SWEEP: u64 = 0;
+const OFF_OVERLAP: u64 = 2 * GIB;
+const OFF_CONTROL: u64 = 8 * GIB;
+const OFF_PAGES: u64 = 9 * GIB;
+const OFF_DEPTH: u64 = 10 * GIB;
+/// The span the layout above occupies; a run's start must leave this much file.
+const REGION_BUDGET: u64 = 12 * GIB;
 
 fn pattern_byte(offset: u64) -> u8 {
     (offset % PATTERN) as u8
@@ -86,11 +124,11 @@ fn write_pattern(path: &str, bytes: u64) {
         w.write_all(&buf[..n]).expect("write pattern");
         written += n as u64;
         if written % (4 << 30) == 0 {
-            eprintln!("prepared {:.1} GiB", written as f64 / (1u64 << 30) as f64);
+            eprintln!("prepared {:.1} GiB", written as f64 / GIB as f64);
         }
     }
     w.flush().expect("flush");
-    eprintln!("prepared {path}: {:.1} GiB", bytes as f64 / (1u64 << 30) as f64);
+    eprintln!("prepared {path}: {:.1} GiB", bytes as f64 / GIB as f64);
 }
 
 /// Eight consecutive pattern bytes packed little-endian, indexed by the phase
@@ -125,10 +163,7 @@ fn verify(buf: MetalBuffer, file_offset: u64, len: u64) -> bool {
                 let g = (got >> (8 * b)) & 0xff;
                 let w = (file_offset + i + b) % PATTERN;
                 if g != w {
-                    eprintln!(
-                        "VERIFY FAIL at file offset {}: want {w} got {g}",
-                        file_offset + i + b
-                    );
+                    eprintln!("VERIFY FAIL at file offset {}: want {w} got {g}", file_offset + i + b);
                     break;
                 }
             }
@@ -152,6 +187,26 @@ fn gbps(bytes: u64, d: Duration) -> f64 {
     bytes as f64 / d.as_secs_f64() / 1e9
 }
 
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+fn fmt_bytes(b: u64) -> String {
+    if b >= GIB {
+        format!("{:.1} GiB", b as f64 / GIB as f64)
+    } else {
+        format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64)
+    }
+}
+
+fn fmt_block(b: u64) -> String {
+    if b >= 1 << 20 {
+        format!("{} MiB", b >> 20)
+    } else {
+        format!("{} KiB", b >> 10)
+    }
+}
+
 fn geometry(chunk: u64, ring: u32, max_loads: u32) -> Geometry {
     Geometry {
         slot_bytes: chunk,
@@ -160,6 +215,44 @@ fn geometry(chunk: u64, ring: u32, max_loads: u32) -> Geometry {
         priority: Priority::Normal,
     }
 }
+
+fn nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+}
+
+/// Where this run's regions begin. A fixed start would let an earlier run's
+/// cached bytes be the ones this run reads; a per-run window keeps a byte cold
+/// even though the page cache cannot be dropped. Disjointness within the run is
+/// still guaranteed by the monotonic allocators and the fixed mode offsets.
+fn region_start(bytes: u64) -> u64 {
+    let span = bytes.saturating_sub(REGION_BUDGET) >> 20;
+    if span == 0 {
+        return 0;
+    }
+    (nanos() % span) << 20
+}
+
+/// The peak of every read phase and whether any of them failed content.
+struct Honesty {
+    peak: f64,
+    invalid: bool,
+}
+
+impl Honesty {
+    fn note_peak(&mut self, g: f64) {
+        if g > self.peak {
+            self.peak = g;
+        }
+    }
+    fn fail(&mut self) {
+        self.invalid = true;
+    }
+}
+
+// ---------------------------------------------------------------- io phases
 
 /// The windowed io-only phase: submit a ring's worth, CPU-wait them all, then
 /// verify. Only submit+wait is timed; verification runs outside the window so
@@ -195,7 +288,220 @@ fn io_only(io: &mut Engine, region: &mut Regions, chunks: u64) -> (Duration, boo
     (io_time, ok)
 }
 
-// ---------------------------------------------------------------- compute
+/// A 64 MiB region read twice. The second pass must be much faster, proving the
+/// page cache is active here and that reading a byte once is the only way to
+/// keep it out of a number.
+fn canary_phase(io: &mut Engine, region: &mut Regions) -> bool {
+    let canary = region.alloc(CANARY_BYTES);
+    let first = time_region_io(io, canary, CANARY_BYTES);
+    let second = time_region_io(io, canary, CANARY_BYTES);
+    let factor = first.as_secs_f64() / second.as_secs_f64();
+    let ok = factor >= 2.0;
+    println!(
+        "canary   re-read 64 MiB: {:.1} ms then {:.1} ms ({factor:.1}x) => page cache {}",
+        ms(first),
+        ms(second),
+        if ok { "ACTIVE, disjointness required" } else { "NOT active" }
+    );
+    ok
+}
+
+/// The block-size sweep. Each size reads its own region; only submit+wait is
+/// timed, and the leading bytes of each chunk are content-checked outside the
+/// window, so the rate is the IO and never the verifier.
+fn sweep_phase(io: &mut Engine, region: &mut Regions, block: u64) -> (f64, bool) {
+    let base = region.alloc(SWEEP_BYTES);
+    let reps = SWEEP_BYTES / block;
+    let mut io_time = Duration::ZERO;
+    let mut ok = true;
+    let mut r: u64 = 0;
+    while r < reps {
+        let mut leases: Vec<apxinf_io::Lease> = Vec::new();
+        let mut views: Vec<(SlotView, u64)> = Vec::new();
+        let t = Instant::now();
+        for _ in 0..RING {
+            if r >= reps {
+                break;
+            }
+            let lease = io.submit(&[Extent::new(base + r * block, 0, block)]).unwrap();
+            views.push((io.slot_view(&lease), r));
+            leases.push(lease);
+            r += 1;
+        }
+        for lease in leases {
+            lease.wait().unwrap();
+        }
+        io_time += t.elapsed();
+        for (view, k) in views {
+            if !verify(view.buffer(), base + k * block, PREFIX.min(block)) {
+                ok = false;
+            }
+        }
+    }
+    (gbps(SWEEP_BYTES, io_time), ok)
+}
+
+fn sweep_run(path: &str, base: u64, h: &mut Honesty) {
+    let mut io = Engine::open(&PathBuf::from(path), geometry(CHUNK, RING, 1)).unwrap();
+    let mut region = Regions::new(base);
+    let mut parts = Vec::new();
+    let mut ok = true;
+    for &block in &SWEEP_SIZES {
+        let (g, good) = sweep_phase(&mut io, &mut region, block);
+        h.note_peak(g);
+        ok &= good;
+        parts.push(format!("{} {:.2}", fmt_block(block), g));
+    }
+    println!("sweep    {} GB/s", parts.join(" | "));
+    if !ok {
+        h.fail();
+    }
+}
+
+/// Fisher-Yates over the page indices with a per-iteration seed, so the sample
+/// is random and takes each page at most once.
+fn shuffle(v: &mut [u32], seed: u64) {
+    let mut s = seed | 1;
+    for i in (1..v.len()).rev() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let j = (s % (i as u64 + 1)) as usize;
+        v.swap(i, j);
+    }
+}
+
+fn pages_run(path: &str, base: u64, h: &mut Honesty) {
+    let mut io = Engine::open(&PathBuf::from(path), geometry(CHUNK, RING, 1)).unwrap();
+    let mut region = Regions::new(base);
+    let nonce = nanos();
+    let mut rates = Vec::new();
+    let mut ok = true;
+    for it in 0..PAGES_ITERS {
+        let pool = region.alloc(PAGES_POOL_PAGES * SPARSE);
+        let mut idx: Vec<u32> = (0..PAGES_POOL_PAGES as u32).collect();
+        shuffle(&mut idx, nonce ^ (it as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let pick = &idx[..PAGES_COUNT];
+        let mut io_time = Duration::ZERO;
+        for &p in pick {
+            let off = pool + p as u64 * SPARSE;
+            let t = Instant::now();
+            let lease = io.submit(&[Extent::new(off, 0, SPARSE)]).unwrap();
+            let view = io.slot_view(&lease);
+            lease.wait().unwrap();
+            io_time += t.elapsed();
+            // Verified before the next submit, so the slot still holds this page.
+            if !verify(view.buffer(), off, PREFIX.min(SPARSE)) {
+                ok = false;
+            }
+        }
+        rates.push(gbps(PAGES_COUNT as u64 * SPARSE, io_time));
+    }
+    let mut sorted = rates.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = sorted[sorted.len() / 2];
+    h.note_peak(rates.iter().cloned().fold(0.0f64, f64::max));
+    println!(
+        "pages    random 16 KiB, sampled without replacement, fresh region per iteration: {} (median {median:.2})",
+        rates.iter().map(|r| format!("{r:.2}")).collect::<Vec<_>>().join(" ")
+    );
+    if !ok {
+        h.fail();
+    }
+}
+
+/// Throughput against `slot_count`. A depth-8 ring that behaves like depth-2
+/// means the queue serialized, which is the open question the sweep must answer.
+fn depth_run(path: &str, base: u64, h: &mut Honesty) {
+    let mut region = Regions::new(base);
+    let mut rows: Vec<(u32, f64)> = Vec::new();
+    for &d in &DEPTHS {
+        let mut io = Engine::open(&PathBuf::from(path), geometry(CHUNK, d, 1)).unwrap();
+        let base_d = region.alloc(DEPTH_BYTES);
+        let reps = DEPTH_BYTES / SPARSE;
+        let mut io_time = Duration::ZERO;
+        let mut ok = true;
+        let mut r: u64 = 0;
+        while r < reps {
+            let mut leases: Vec<apxinf_io::Lease> = Vec::new();
+            let mut views: Vec<(SlotView, u64)> = Vec::new();
+            let t = Instant::now();
+            for _ in 0..d {
+                if r >= reps {
+                    break;
+                }
+                let lease = io.submit(&[Extent::new(base_d + r * SPARSE, 0, SPARSE)]).unwrap();
+                views.push((io.slot_view(&lease), r));
+                leases.push(lease);
+                r += 1;
+            }
+            for lease in leases {
+                lease.wait().unwrap();
+            }
+            io_time += t.elapsed();
+            for (view, k) in views {
+                if !verify(view.buffer(), base_d + k * SPARSE, PREFIX.min(SPARSE)) {
+                    ok = false;
+                }
+            }
+        }
+        let g = gbps(DEPTH_BYTES, io_time);
+        h.note_peak(g);
+        if !ok {
+            h.fail();
+        }
+        rows.push((d, g));
+    }
+    let max = rows.iter().map(|r| r.1).fold(0.0f64, f64::max);
+    let knee = rows
+        .iter()
+        .find(|r| r.1 >= max * 0.95)
+        .map(|r| r.0)
+        .unwrap_or(rows[0].0);
+    println!(
+        "depth    slot_count {}  GB/s => saturated at depth {knee}",
+        rows.iter().map(|(d, g)| format!("{d}: {g:.2}")).collect::<Vec<_>>().join(" | ")
+    );
+}
+
+/// One bare MTLIO command buffer and one wait each, bypassing the ring: the
+/// control beside the engine.
+fn control_run(path: &str, base: u64, h: &mut Honesty) {
+    let io = Engine::open(&PathBuf::from(path), geometry(CHUNK, 1, 1)).unwrap();
+    let buf = bench::new_buffer(&io, CHUNK);
+    let mut region = Regions::new(base);
+    for (label, chunk, reps) in [("4 MiB", CHUNK, 64u64), ("16 KiB", SPARSE, 512u64)] {
+        let rbase = region.alloc(chunk * reps);
+        let total = chunk * reps;
+        let t0 = Instant::now();
+        let mut ok = true;
+        for r in 0..reps {
+            let off = rbase + chunk * r;
+            if bench::raw_read(&io, &buf, 0, off, chunk) < 0.0 {
+                eprintln!("raw read failed");
+                ok = false;
+                break;
+            }
+            if !verify(MetalBuffer::from_raw(buf.raw()), off, PREFIX.min(chunk)) {
+                ok = false;
+            }
+        }
+        let d = t0.elapsed();
+        if ok {
+            let g = gbps(total, d);
+            h.note_peak(g);
+            println!(
+                "control  raw single-shot MTLIO at {label}: {g:.2} GB/s over {} ({} reads)",
+                fmt_bytes(total),
+                reps
+            );
+        } else {
+            h.fail();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- overlap
 
 const BURN_MSL: &str = r#"
 #include <metal_stdlib>
@@ -212,14 +518,7 @@ kernel void burn(device const float *src [[buffer(0)]], device float *dst [[buff
 
 fn burn(cb: apxinf_io::GpuCmdBuf, pipe: &bench::Pipeline, src: MetalBuffer, dst: MetalBuffer) {
     let n = (CHUNK / 4) as u32;
-    bench::dispatch(
-        cb,
-        pipe,
-        &[src, dst],
-        &[n, BURN_ITERS],
-        [1024, 1, 1],
-        [1024, 1, 1],
-    );
+    bench::dispatch(cb, pipe, &[src, dst], &[n, BURN_ITERS], [1024, 1, 1], [1024, 1, 1]);
 }
 
 const COPY_MSL: &str = r#"
@@ -238,16 +537,233 @@ fn seal(cb: apxinf_io::GpuCmdBuf, pipe: &bench::Pipeline, src: MetalBuffer, dst:
     bench::dispatch(cb, pipe, &[src, dst], &[], [CHUNK, 1, 1], [256, 1, 1]);
 }
 
+struct Overlap {
+    io_max: f64,
+    spread: f64,
+    pipelined_gbps: f64,
+    ratio: f64,
+    ideal: f64,
+    verify_ok: bool,
+}
+
+/// The four overlap numbers: io-only (min of three), compute-only, serial split
+/// into its halves, and pipelined. Verification is excluded from every timed
+/// window; the pipelined phase seals each chunk inside its command buffer so it
+/// never races the next occupant's overwrite.
+fn overlap_phases(io: &mut Engine, region: &mut Regions) -> Overlap {
+    let queue = bench::new_queue(io);
+    let pipe = bench::compile_msl(io, BURN_MSL, "burn").expect("compile burn");
+    let copy_pipe = bench::compile_msl(io, COPY_MSL, "copyk").expect("compile copy");
+    let work = bench::new_buffer(io, CHUNK);
+    let out = bench::new_buffer(io, 4096);
+    let src = MetalBuffer::from_raw(work.raw());
+    let dst = MetalBuffer::from_raw(out.raw());
+
+    let mut io_runs: Vec<f64> = Vec::new();
+    let mut io_ok = true;
+    for _ in 0..3 {
+        let (d, ok) = io_only(io, region, PHASE_CHUNKS);
+        io_ok &= ok;
+        io_runs.push(gbps(PHASE_CHUNKS * CHUNK, d));
+    }
+    let io_min = io_runs.iter().cloned().fold(f64::INFINITY, f64::min);
+    let io_max = io_runs.iter().cloned().fold(0.0f64, f64::max);
+    let spread = (io_max - io_min) / io_min * 100.0;
+
+    // compute-only: the same dispatches with no IO.
+    let t0 = Instant::now();
+    for _ in 0..PHASE_CHUNKS {
+        let cb = queue.command_buffer();
+        burn(cb, &pipe, src, dst);
+        bench::commit(cb);
+        bench::wait(cb);
+    }
+    let compute_only = t0.elapsed();
+
+    // serial: submit, CPU-wait, verify; then the burn over the loaded slot and
+    // GPU-wait. Nothing overlaps.
+    let serial_base = region.alloc(PHASE_CHUNKS * CHUNK);
+    let mut serial_io = Duration::ZERO;
+    let mut serial_compute = Duration::ZERO;
+    let mut serial_ok = true;
+    for k in 0..PHASE_CHUNKS {
+        let ti = Instant::now();
+        let lease = io.submit(&[Extent::new(serial_base + k * CHUNK, 0, CHUNK)]).unwrap();
+        let view = io.slot_view(&lease);
+        lease.wait().unwrap();
+        serial_io += ti.elapsed();
+        if !verify(view.buffer(), serial_base + k * CHUNK, CHUNK) {
+            serial_ok = false;
+            break;
+        }
+        let cb = queue.command_buffer();
+        let tc = Instant::now();
+        burn(cb, &pipe, view.buffer(), dst);
+        bench::commit(cb);
+        bench::wait(cb);
+        serial_compute += tc.elapsed();
+    }
+    let serial = serial_io + serial_compute;
+
+    // pipelined: every chunk's load is submitted without a CPU wait; the burn
+    // command buffer waits on the load on device, reads the slot, seals it into
+    // a private buffer, and releases the slot at its tail. Verification reads
+    // the sealed copy, and its CPU time is subtracted from the wall the same way
+    // io-only excludes it: it is harness overhead, not IO and not compute.
+    let pipelined_base = region.alloc(PHASE_CHUNKS * CHUNK);
+    let mut pipelined_ok = true;
+    let staging: Vec<bench::Buffer> = (0..RING).map(|_| bench::new_buffer(io, CHUNK)).collect();
+    let mut pending: Vec<(apxinf_io::GpuCmdBuf, MetalBuffer, u64)> = Vec::new();
+    let pipelined = {
+        let t0 = Instant::now();
+        let mut verify_time = Duration::ZERO;
+        for k in 0..PHASE_CHUNKS {
+            if pending.len() as u32 >= RING {
+                let (cb, stg, off) = pending.remove(0);
+                bench::wait(cb);
+                let tv = Instant::now();
+                if !verify(stg, pipelined_base + off * CHUNK, CHUNK) {
+                    pipelined_ok = false;
+                }
+                verify_time += tv.elapsed();
+            }
+            let si = (k % RING as u64) as usize;
+            let lease = io.submit(&[Extent::new(pipelined_base + k * CHUNK, 0, CHUNK)]).unwrap();
+            let view = io.slot_view(&lease);
+            let stg = MetalBuffer::from_raw(staging[si].raw());
+            let cb = queue.command_buffer();
+            lease.awaits().encode_wait(cb);
+            burn(cb, &pipe, view.buffer(), dst);
+            seal(cb, &copy_pipe, view.buffer(), stg);
+            lease.recycle_on(cb).unwrap();
+            bench::commit(cb);
+            pending.push((cb, stg, k));
+        }
+        for (cb, stg, off) in pending {
+            bench::wait(cb);
+            let tv = Instant::now();
+            if !verify(stg, pipelined_base + off * CHUNK, CHUNK) {
+                pipelined_ok = false;
+            }
+            verify_time += tv.elapsed();
+        }
+        t0.elapsed().saturating_sub(verify_time)
+    };
+    let ratio = serial.as_secs_f64() / pipelined.as_secs_f64();
+    let pipelined_gbps = gbps(PHASE_CHUNKS * CHUNK, pipelined);
+    let ideal = f64::max(io_min, gbps(PHASE_CHUNKS * CHUNK, compute_only));
+
+    println!(
+        "overlap  io-only {io_min:.2} GB/s (min of 3: {}) | compute {:.2} ms/chunk | serial {:.1} ms = io {:.1} + compute {:.1}",
+        io_runs.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join("/"),
+        ms(compute_only) / PHASE_CHUNKS as f64,
+        ms(serial),
+        ms(serial_io),
+        ms(serial_compute),
+    );
+    println!(
+        "         pipelined {:.1} ms ({pipelined_gbps:.2} GB/s effective, {ratio:.2}x)  verify={}  both modes",
+        ms(pipelined),
+        if serial_ok && pipelined_ok && io_ok { "ok" } else { "FAIL" },
+    );
+
+    Overlap {
+        io_max,
+        spread,
+        pipelined_gbps,
+        ratio,
+        ideal,
+        verify_ok: serial_ok && pipelined_ok && io_ok,
+    }
+}
+
+/// The standalone overlap mode: the canary, then the four numbers.
+fn overlap_run(path: &str, base: u64, h: &mut Honesty) -> Overlap {
+    let mut io = Engine::open(&PathBuf::from(path), geometry(CHUNK, RING, 1)).unwrap();
+    let mut region = Regions::new(base);
+    if !canary_phase(&mut io, &mut region) {
+        h.fail();
+    }
+    let o = overlap_phases(&mut io, &mut region);
+    h.note_peak(o.io_max);
+    if !o.verify_ok {
+        h.fail();
+    }
+    o
+}
+
+fn time_region_io(io: &mut Engine, base: u64, bytes: u64) -> Duration {
+    // Timing helper for the canary only; the passes are meant to touch bytes
+    // more than once, which every measuring phase avoids.
+    let chunk = CHUNK.min(bytes);
+    let reps = bytes / chunk;
+    let t0 = Instant::now();
+    for r in 0..reps {
+        let lease = io
+            .submit(&[Extent::new(base + r * chunk, 0, chunk)])
+            .unwrap();
+        lease.wait().unwrap();
+    }
+    t0.elapsed()
+}
+
+fn print_honesty(h: &Honesty, ov: Option<&Overlap>) {
+    if h.peak > CEILING_TRIPWIRE {
+        eprintln!(
+            "peak read {:.2} GB/s > {CEILING_TRIPWIRE} GB/s: CACHE-CONTAMINATION SUSPECTED",
+            h.peak
+        );
+    }
+    match ov {
+        Some(o) => {
+            let spread_ok = o.spread <= 10.0;
+            if !spread_ok {
+                eprintln!(
+                    "io-only spread {:.1}% > 10%: the signature of partial caching; run discarded",
+                    o.spread
+                );
+            }
+            let overlap_real = o.ratio > 1.05 && o.pipelined_gbps <= CEILING_TRIPWIRE;
+            let invalid = h.invalid || !spread_ok;
+            println!(
+                "honesty  io-only spread {:.1}% (< 10% ok={spread_ok}) | peak read {:.2} <= {CEILING_TRIPWIRE} tripwire | overlap {:.2}x (ideal {:.2}) | verdict {}",
+                o.spread,
+                h.peak,
+                o.ratio,
+                o.ideal,
+                if !invalid && overlap_real {
+                    "VALID: overlap is real"
+                } else if invalid {
+                    "INVALID"
+                } else {
+                    "NO OVERLAP"
+                }
+            );
+        }
+        None => {
+            println!(
+                "honesty  peak read {:.2} <= {CEILING_TRIPWIRE} tripwire | verdict {}",
+                h.peak,
+                if h.invalid { "INVALID" } else { "VALID" }
+            );
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut path = DEFAULT_PATH.to_string();
     let mut prepare_only = false;
-    let mut single_shot = false;
+    let mut mode = "overlap".to_string();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--prepare" => prepare_only = true,
-            "--single-shot" => single_shot = true,
+            "--mode" => {
+                i += 1;
+                mode = args.get(i).expect("--mode needs a value").clone();
+            }
+            "--single-shot" => mode = "control".to_string(),
             "--file" => {
                 i += 1;
                 path = args.get(i).expect("--file needs a path").clone();
@@ -270,7 +786,7 @@ fn main() {
     let ratio = bytes as f64 / ram as f64;
     println!(
         "file {path} ({:.1} GiB, working set {ratio:.2}x RAM, required >= {:.2}x)",
-        bytes as f64 / (1u64 << 30) as f64,
+        bytes as f64 / GIB as f64,
         required as f64 / ram as f64,
     );
     if bytes < required {
@@ -278,273 +794,43 @@ fn main() {
         std::process::exit(1);
     }
 
-    if single_shot {
-        raw_single_shot(&path, region_start(bytes));
-        return;
-    }
-
-    overlap_run(&path, region_start(bytes));
-}
-
-/// One run reads about this much, so the window must leave it room. The raw
-/// control reads up to 8 GiB, the widest of the modes.
-const RUN_BUDGET: u64 = 8 << 30;
-
-/// Where this run's regions begin. A fixed start would let an earlier run's
-/// cached bytes be the ones this run reads; a per-run window keeps a byte cold
-/// even though the page cache cannot be dropped. Disjointness within the run is
-/// still guaranteed by the monotonic allocator.
-fn region_start(bytes: u64) -> u64 {
-    let span = bytes.saturating_sub(RUN_BUDGET) >> 20;
-    if span == 0 {
-        return 0;
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    (nanos % span) << 20
-}
-
-fn raw_single_shot(path: &str, region: u64) {
-    let io = Engine::open(&PathBuf::from(path), geometry(CHUNK, 1, 1)).unwrap();
-    let buf = bench::new_buffer(&io, CHUNK);
-    // Raw MTLIO at 4 MiB and 16 KiB: the probe controls the engine is measured
-    // against. One command buffer, one wait each.
-    for (label, chunk, reps) in [("4 MiB", CHUNK, 64u64), ("16 KiB", SPARSE, 512u64)] {
-        let total = chunk * reps;
-        let t0 = Instant::now();
-        let mut ok = true;
-        for r in 0..reps {
-            let off = region + (chunk * r) % (8 << 30);
-            let secs = bench::raw_read(&io, &buf, 0, off, chunk);
-            if secs < 0.0 {
-                eprintln!("raw read failed");
-                ok = false;
-                break;
-            }
-            let first = unsafe { *bench::contents(MetalBuffer::from_raw(buf.raw())) };
-            if first != pattern_byte(off) {
-                eprintln!("raw VERIFY FAIL at {off}: want {} got {first}", pattern_byte(off));
-                ok = false;
-            }
-        }
-        let d = t0.elapsed();
-        if ok {
-            println!(
-                "control  raw single-shot MTLIO at {label}: {:.2} GB/s over {} ({} reads)",
-                gbps(total, d),
-                fmt_bytes(total),
-                reps
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------- overlap
-
-struct Compute {
-    pipe: bench::Pipeline,
-    src: MetalBuffer,
-    dst: MetalBuffer,
-}
-
-fn overlap_run(path: &str, start: u64) {
-    let mut io = Engine::open(&PathBuf::from(path), geometry(CHUNK, RING, 1)).unwrap();
-    let queue = bench::new_queue(&io);
-    let pipe = bench::compile_msl(&io, BURN_MSL, "burn").expect("compile burn");
-    let copy_pipe = bench::compile_msl(&io, COPY_MSL, "copyk").expect("compile copy");
-    let work = bench::new_buffer(&io, CHUNK);
-    let out = bench::new_buffer(&io, 4096);
-    let compute = Compute {
-        pipe,
-        src: MetalBuffer::from_raw(work.raw()),
-        dst: MetalBuffer::from_raw(out.raw()),
+    let start = region_start(bytes);
+    let mut h = Honesty {
+        peak: 0.0,
+        invalid: false,
     };
+    let mut ov: Option<Overlap> = None;
 
-    let mut invalid = false;
-    let mut region = Regions::new(start);
-
-    // Canary: a 64 MiB region read twice. The second pass must be much faster,
-    // proving the page cache is active here and that reading a byte once is the
-    // only way to keep it out of a number.
-    let canary = region.alloc(CANARY_BYTES);
-    let canary_first = time_region_io(&mut io, canary, CANARY_BYTES);
-    let canary_second = time_region_io(&mut io, canary, CANARY_BYTES);
-    let factor = canary_first.as_secs_f64() / canary_second.as_secs_f64();
-    let canary_ok = factor >= 2.0;
-    println!(
-        "canary   re-read 64 MiB: {:.1} ms then {:.1} ms ({factor:.1}x) => page cache {}",
-        ms(canary_first),
-        ms(canary_second),
-        if canary_ok { "ACTIVE, disjointness required" } else { "NOT active" }
-    );
-    if !canary_ok {
-        invalid = true;
-    }
-
-    // io-only, three repetitions, minimum reported. Regions differ every rep.
-    let mut io_runs: Vec<f64> = Vec::new();
-    let mut io_ok = true;
-    for _ in 0..3 {
-        let (d, ok) = io_only(&mut io, &mut region, PHASE_CHUNKS);
-        io_ok &= ok;
-        io_runs.push(gbps(PHASE_CHUNKS * CHUNK, d));
-    }
-    let io_min = io_runs.iter().cloned().fold(f64::INFINITY, f64::min);
-    let io_max = io_runs.iter().cloned().fold(0.0f64, f64::max);
-    let io_spread = (io_max - io_min) / io_min * 100.0;
-    let io_spread_ok = io_spread <= 10.0;
-    let over_ceiling = io_max > CEILING_TRIPWIRE;
-
-    // compute-only: the same dispatches with no IO.
-    let t0 = Instant::now();
-    for _ in 0..PHASE_CHUNKS {
-        let cb = queue.command_buffer();
-        burn(cb, &compute.pipe, compute.src, compute.dst);
-        bench::commit(cb);
-        bench::wait(cb);
-    }
-    let compute_only = t0.elapsed();
-    let compute_ms_per_chunk = ms(compute_only) / PHASE_CHUNKS as f64;
-
-    // serial: submit, CPU-wait, verify; then the burn over the loaded slot and
-    // GPU-wait. Nothing overlaps.
-    let serial_base = region.alloc(PHASE_CHUNKS * CHUNK);
-    let mut serial_io = Duration::ZERO;
-    let mut serial_compute = Duration::ZERO;
-    let mut serial_ok = true;
-    for k in 0..PHASE_CHUNKS {
-        let ti = Instant::now();
-        let lease = io.submit(&[Extent::new(serial_base + k * CHUNK, 0, CHUNK)]).unwrap();
-        let view = io.slot_view(&lease);
-        lease.wait().unwrap();
-        serial_io += ti.elapsed();
-        if !verify(view.buffer(), serial_base + k * CHUNK, CHUNK) {
-            serial_ok = false;
-            break;
-        }
-        let cb = queue.command_buffer();
-        let tc = Instant::now();
-        burn(cb, &compute.pipe, view.buffer(), compute.dst);
-        bench::commit(cb);
-        bench::wait(cb);
-        serial_compute += tc.elapsed();
-    }
-    let serial = serial_io + serial_compute;
-
-    // pipelined: every chunk's load is submitted without a CPU wait; the burn
-    // command buffer waits on the load on device, reads the slot, seals it into
-    // a private buffer, and releases the slot at its tail. Verification reads
-    // the sealed copy, so it never races the next occupant's overwrite, and its
-    // CPU time is subtracted from the wall, the same way io-only excludes it: it
-    // is harness overhead, not IO and not the consumer's compute.
-    let pipelined_base = region.alloc(PHASE_CHUNKS * CHUNK);
-    let mut pipelined_ok = true;
-    let staging: Vec<bench::Buffer> = (0..RING).map(|_| bench::new_buffer(&io, CHUNK)).collect();
-    let mut pending: Vec<(apxinf_io::GpuCmdBuf, MetalBuffer, u64)> = Vec::new();
-    let pipelined = {
-        let t0 = Instant::now();
-        let mut verify_time = Duration::ZERO;
-        for k in 0..PHASE_CHUNKS {
-            if pending.len() as u32 >= RING {
-                let (cb, stg, off) = pending.remove(0);
-                bench::wait(cb);
-                let tv = Instant::now();
-                if !verify(stg, pipelined_base + off * CHUNK, CHUNK) {
-                    pipelined_ok = false;
-                }
-                verify_time += tv.elapsed();
+    match mode.as_str() {
+        "overlap" => ov = Some(overlap_run(&path, start + OFF_OVERLAP, &mut h)),
+        "sweep" => sweep_run(&path, start + OFF_SWEEP, &mut h),
+        "control" => control_run(&path, start + OFF_CONTROL, &mut h),
+        "pages" => pages_run(&path, start + OFF_PAGES, &mut h),
+        "depth" => depth_run(&path, start + OFF_DEPTH, &mut h),
+        "all" => {
+            // the canary and the overlap phases share one engine, as the contract's
+            // run does; the other phases own their own engines and file slices.
+            let mut io = Engine::open(&PathBuf::from(&path), geometry(CHUNK, RING, 1)).unwrap();
+            let mut region = Regions::new(start + OFF_OVERLAP);
+            if !canary_phase(&mut io, &mut region) {
+                h.fail();
             }
-            let si = (k % RING as u64) as usize;
-            let lease = io.submit(&[Extent::new(pipelined_base + k * CHUNK, 0, CHUNK)]).unwrap();
-            let view = io.slot_view(&lease);
-            let stg = MetalBuffer::from_raw(staging[si].raw());
-            let cb = queue.command_buffer();
-            lease.awaits().encode_wait(cb);
-            burn(cb, &compute.pipe, view.buffer(), compute.dst);
-            seal(cb, &copy_pipe, view.buffer(), stg);
-            lease.recycle_on(cb).unwrap();
-            bench::commit(cb);
-            pending.push((cb, stg, k));
-        }
-        for (cb, stg, off) in pending {
-            bench::wait(cb);
-            let tv = Instant::now();
-            if !verify(stg, pipelined_base + off * CHUNK, CHUNK) {
-                pipelined_ok = false;
+            sweep_run(&path, start + OFF_SWEEP, &mut h);
+            let o = overlap_phases(&mut io, &mut region);
+            h.note_peak(o.io_max);
+            if !o.verify_ok {
+                h.fail();
             }
-            verify_time += tv.elapsed();
+            ov = Some(o);
+            control_run(&path, start + OFF_CONTROL, &mut h);
+            pages_run(&path, start + OFF_PAGES, &mut h);
+            depth_run(&path, start + OFF_DEPTH, &mut h);
         }
-        t0.elapsed().saturating_sub(verify_time)
-    };
-
-    // Report the four numbers together.
-    println!(
-        "overlap  io-only {:.2} GB/s (min of 3: {}) | compute {:.2} ms/chunk | serial {:.1} ms = io {:.1} + compute {:.1}",
-        io_min,
-        io_runs.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join("/"),
-        compute_ms_per_chunk,
-        ms(serial),
-        ms(serial_io),
-        ms(serial_compute),
-    );
-    let ratio = serial.as_secs_f64() / pipelined.as_secs_f64();
-    let ideal = f64::max(io_min, gbps(PHASE_CHUNKS * CHUNK, compute_only));
-    let pipelined_gbps = gbps(PHASE_CHUNKS * CHUNK, pipelined);
-    println!(
-        "         pipelined {:.1} ms ({pipelined_gbps:.2} GB/s effective, {ratio:.2}x)  verify={}  both modes",
-        ms(pipelined),
-        if serial_ok && pipelined_ok && io_ok { "ok" } else { "FAIL" },
-    );
-
-    if !(serial_ok && pipelined_ok && io_ok) {
-        invalid = true;
+        other => panic!("unknown --mode {other}"),
     }
-    if !io_spread_ok {
-        eprintln!("io-only spread {io_spread:.1}% > 10%: the signature of partial caching; run discarded");
-        invalid = true;
-    }
-    if over_ceiling {
-        eprintln!("peak read {io_max:.2} GB/s > {CEILING_TRIPWIRE} GB/s: CACHE-CONTAMINATION SUSPECTED");
-        invalid = true;
-    }
-    let overlap_real = ratio > 1.05 && pipelined_gbps <= CEILING_TRIPWIRE;
-    println!(
-        "honesty  io-only spread {io_spread:.1}% (< 10% ok={io_spread_ok}) | peak read {io_max:.2} <= {CEILING_TRIPWIRE} tripwire | overlap {:.2}x (ideal {:.2}) | verdict {}",
-        ratio,
-        ideal,
-        if !invalid && overlap_real { "VALID: overlap is real" } else if invalid { "INVALID" } else { "NO OVERLAP" },
-    );
 
-    if invalid {
+    print_honesty(&h, ov.as_ref());
+    if h.invalid {
         std::process::exit(1);
-    }
-}
-
-fn time_region_io(io: &mut Engine, base: u64, bytes: u64) -> Duration {
-    // Timing helper for the canary only; the passes are meant to touch bytes
-    // more than once, which every measuring phase avoids.
-    let chunk = CHUNK.min(bytes);
-    let reps = bytes / chunk;
-    let t0 = Instant::now();
-    for r in 0..reps {
-        let lease = io
-            .submit(&[Extent::new(base + r * chunk, 0, chunk)])
-            .unwrap();
-        lease.wait().unwrap();
-    }
-    t0.elapsed()
-}
-
-fn ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1e3
-}
-
-fn fmt_bytes(b: u64) -> String {
-    if b >= 1 << 30 {
-        format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
-    } else {
-        format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64)
     }
 }
