@@ -44,8 +44,6 @@ int fail_nserror(int code, const char *what, NSError *err) {
     return code;
 }
 
-uint64_t now_signaled(id<MTLSharedEvent> ev) { return [ev signaledValue]; }
-
 // A max-guarded CPU set: never rewind an event a GPU may already have passed.
 void bump_event(id<MTLSharedEvent> ev, uint64_t v) {
     if (ev == nil) return;
@@ -58,6 +56,8 @@ struct Slot {
     id<MTLSharedEvent> consume = nil;
     uint64_t generation = 0;
     bool leased = false;    // a Lease/SelectStep is outstanding for `generation`
+    bool has_step = false;  // a device step for `generation` awaits the submitter
+    bool abandoned = false; // the step was cancelled or dropped before the submitter ran
     bool committed = false; // an IO command buffer was committed for `generation`
     bool retired = false;   // that command buffer completed, status recorded
     bool has_status = false;
@@ -94,7 +94,6 @@ struct Core {
     uint64_t page_base = 0;
     uint64_t page_bytes = 0;
     id<MTLSharedEvent> select_event = nil;
-    MTLSharedEventListener *listener = nil;
     uint64_t select_counter = 0;
     std::vector<id<MTLBuffer>> index_buffers;  // one per slot
     std::deque<PendingStep> pending;
@@ -105,11 +104,14 @@ struct Core {
         sticky_msg = m;
     }
 
-    // A slot is allocatable once its lease is consumed and (if committed) its
-    // command buffer retired. The generation counter is bumped on allocation.
+    // A slot is allocatable once its lease is consumed, its pending device step
+    // (if any) has been handed to the submitter, and (if committed) its command
+    // buffer retired. The device step must hold the slot until the submitter
+    // encodes it, because the consumer may recycle its lease before that thread
+    // runs; `leased` alone cannot carry both meanings.
     bool allocatable(std::size_t i) const {
         const Slot &s = slots[i];
-        return !s.leased && (!s.committed || s.retired);
+        return !s.leased && !s.has_step && (!s.committed || s.retired);
     }
 
     bool drainable() const {
@@ -209,21 +211,11 @@ int encode_into(std::shared_ptr<Core> core, id<MTLIOCommandBuffer> cb, uint32_t 
 bool wait_for_select(const std::shared_ptr<Core> &core, uint64_t v) {
     id<MTLSharedEvent> ev = core->select_event;
     if (ev == nil) return false;
-    if (now_signaled(ev) >= v) return true;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    // Register before the value check so a signal cannot land between the
-    // check and the registration; a notify for an already-passed value simply
-    // never fires and the loop's own check exits.
-    [ev notifyListener:core->listener
-                 atValue:v
-                   block:^(id<MTLSharedEvent> event, uint64_t value) {
-                     (void)event;
-                     (void)value;
-                     dispatch_semaphore_signal(sem);
-                   }];
-    while (now_signaled(ev) < v) {
-        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 50ull * NSEC_PER_MSEC);
-        if (dispatch_semaphore_wait(sem, timeout) == 0) continue;
+    // `waitUntilSignaledValue:` is the blocking API that fences the GPU's writes
+    // to the shared index buffer before the CPU read; polling `signaledValue`
+    // alone lets the submitter read a stale count.
+    while ([ev signaledValue] < v) {
+        [ev waitUntilSignaledValue:v timeoutMS:50];
         std::lock_guard<std::mutex> lock(core->mu);
         if (core->stop) return false;
     }
@@ -261,7 +253,7 @@ void submitter_loop(std::shared_ptr<Core> core) {
         id<MTLIOCommandBuffer> cb = [core->queue commandBuffer];
         std::unique_lock<std::mutex> lock(core->mu);
         Slot &s = core->slots[item.slot];
-        if (s.generation == item.generation && s.leased && !s.committed) {
+        if (s.generation == item.generation && !s.committed && !s.abandoned) {
             if (encode_into(core, cb, item.slot, item.generation, extents.data(), extents.size()) !=
                 APX_IO_OK) {
                 // No IO will fill the slot; signal both events so an encoded
@@ -274,6 +266,7 @@ void submitter_loop(std::shared_ptr<Core> core) {
                 core->set_sticky(g_error);
             }
         }
+        s.has_step = false;
         core->pending.pop_front();
         core->cv.notify_all();
     }
@@ -528,6 +521,9 @@ int32_t apx_io_cancel(void *e, ApxIoLease l, int32_t *out_reclaimed) {
         // Best-effort stop; the slot returns only once the status is no longer
         // Pending (here, once the completion handler fires).
         if (s.committed && !s.retired && s.cb != nil) [s.cb tryCancel];
+        // A cancelled step must not be encoded by the submitter, which may not
+        // have run yet.
+        s.abandoned = true;
         // CPU-signal both events so any encoded device wait resolves and the
         // next generation's IO is not blocked.
         bump_event(s.fill, l.generation);
@@ -612,7 +608,6 @@ int32_t apx_io_bind_source(void *e, uint32_t capacity, uint64_t page_base, uint6
             if (core->source_bound) return fail_code(APX_IO_CONFIG, "device source already bound");
         }
         id<MTLSharedEvent> ev = [core->device newSharedEvent];
-        MTLSharedEventListener *listener = [MTLSharedEventListener sharedListener];
         std::vector<id<MTLBuffer>> index_buffers;
         index_buffers.reserve(core->slot_count);
         uint64_t index_bytes = static_cast<uint64_t>(capacity) * 8 + 8;
@@ -629,7 +624,6 @@ int32_t apx_io_bind_source(void *e, uint32_t capacity, uint64_t page_base, uint6
             core->page_base = page_base;
             core->page_bytes = page_bytes;
             core->select_event = ev;
-            core->listener = listener;
             core->index_buffers = index_buffers;
         }
         core->submitter = std::thread(submitter_loop, core);
@@ -661,6 +655,8 @@ int32_t apx_io_source_next_step(void *e, ApxIoStep *out) {
         }
         Slot &s = core->slots[slot];
         s.leased = true;
+        s.has_step = true;
+        s.abandoned = false;
         s.generation += 1;
         s.committed = false;
         s.retired = false;
@@ -696,8 +692,18 @@ void apx_io_source_abandon(void *e, uint64_t select_value) {
     std::shared_ptr<Core> core = core_of(e);
     if (!core || core->select_event == nil) return;
     // A step whose selection never ran still holds a queue entry the submitter
-    // waits on; bumping the event to its value releases that wait so later
-    // steps are not stalled behind it.
+    // waits on; marking it abandoned stops the submitter from encoding a batch
+    // from a stale index buffer, and bumping the event to its value releases
+    // that wait so later steps are not stalled behind it.
+    {
+        std::lock_guard<std::mutex> lock(core->mu);
+        for (const PendingStep &it : core->pending) {
+            if (it.value == select_value) {
+                core->slots[it.slot].abandoned = true;
+                break;
+            }
+        }
+    }
     bump_event(core->select_event, select_value);
 }
 
