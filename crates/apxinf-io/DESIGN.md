@@ -41,10 +41,34 @@ Without `native`, or off macOS aarch64, the crate still compiles and every const
 | CPU cost per IO command buffer | obtain + encode one load: 3.6 µs steady state. Commit + wait for a single 16 KiB load: 29 µs p50 |
 | the page cache cannot be dropped | `/usr/sbin/purge` needs root. A phase that re-reads recently touched bytes measures RAM, which silently corrupted a first probe (identical IO measured 40.4 ms and 15.0 ms). Every honest number needs a working set larger than RAM |
 
+### Read regimes (measured 2026-12-07, after the implementation rounds)
+
+Every absolute number in the table above was measured with a cold destination, so it is one of three
+regimes ~2x apart, not "the device rate". Measured with a standalone Objective-C probe
+(`.scratch-mtlio/serial_rate_probe.m`), 4 MiB sequential single-slot MTLIO loads, per-read p50,
+reproduced on several fresh 1 GiB regions of the 24 GiB file:
+
+| destination state | per-read p50 | rate |
+|---|---|---|
+| cold: nothing had read that destination buffer | 1.27 ms | 3.13 GB/s |
+| warm: the destination was read in full just before, by CPU or GPU | 0.65 ms | 6.2 GB/s |
+| the bytes themselves are in the page cache | 0.33 ms | 12 GB/s |
+
+A slot ring consumes a slot before reusing it, so a streaming engine's loads land in warm destinations
+by design, and its steady-state read rate is the middle row. This is why a fixed ceiling cannot judge a
+phase: the same engine reads at 3.1, 6.2 or 12 GB/s depending only on what touched the destination and
+the bytes first. The same probe also settled that a load's `signalEvent` fires only after the bytes
+land: 256 reads of 4 MiB plus 16 of 32 MiB, each destination scanned for pattern mismatches immediately
+after the wait, zero mismatched bytes. `waitUntilCompleted` is the slower of the two waits and its
+status lags the event, so the event is the engine's completion signal.
+
 Consequences the design absorbs rather than fights: weight streaming is bandwidth-bound and wants the
-largest block the plan allows; sparse KV pages are message-rate-bound at ~0.7 GB/s, so the lever there
-is selecting fewer pages, coalescing physically adjacent ones into a single larger load, and keeping
-depth sufficient, not a tighter ring.
+largest block the plan allows; sparse KV pages are a latency regime of their own, not a bandwidth one.
+A scattered 16 KiB page read costs 164-257 µs, so one page in flight is 64-100 MB/s, and that is a
+floor rather than a ceiling: the harness's `pages` phase verifies content between submits and so
+keeps exactly one read in flight, and no phase yet measures scattered pages with depth. The levers
+are selecting fewer pages, coalescing physically adjacent ones into a single larger load, and keeping
+several reads in flight, not a tighter ring.
 
 ## Usage (caller's view)
 
@@ -57,12 +81,11 @@ The attention kernel decides which KV pages this step needs. The CPU never reads
 blocks waiting for the selection to be submitted.
 
 ```rust
-use apxinf_io::{DeviceSourceConfig, Engine, Geometry, PageTable, Priority};
+use apxinf_io::{DeviceSourceConfig, Engine, Geometry, PageTable};
 
 let mut io = Engine::open(
     "kv_cache.bin",
-    Geometry { slot_bytes: 64 * 16 * 1024, slot_count: 4, max_loads_per_batch: 64,
-               priority: Priority::High },
+    Geometry { slot_bytes: 64 * 16 * 1024, slot_count: 4, max_loads_per_batch: 64 },
 )?;
 // 64 pages of 16 KiB per step, landing page k at dst offset k*16 KiB.
 let mut src = io.bind_device_source(DeviceSourceConfig {
@@ -105,8 +128,7 @@ Weights are variable-size extents planned by the CPU. Same engine, larger slots,
 ```rust
 let mut io = Engine::open(
     "experts.bf16",
-    Geometry { slot_bytes: 32 << 20, slot_count: 2, max_loads_per_batch: 8,
-               priority: Priority::Normal },
+    Geometry { slot_bytes: 32 << 20, slot_count: 2, max_loads_per_batch: 8 },
 )?;
 
 // plan.batches() splits a layer's tensor list into batches that fit one slot,
@@ -148,6 +170,16 @@ pages    random 16 KiB, sampled without replacement, fresh region per iteration:
 honesty  io-only spread 2.1% (< 10%) | peak read 3.30 <= 3.85 GB/s tripwire | verdict VALID
 ```
 
+Two lines of that transcript do not survive a later look and are kept only as the state at the time.
+The `pages` figure of 0.69 GB/s is 23 µs per scattered read, seven times faster than the 164-257 µs the
+same access pattern costs in every measurement since, including this design's own `lat` probe; the
+likely cause is that the phase's region was still partly in the page cache, which is the failure mode
+the region-reuse probability later measured at 0.90. The tripwire on the last line is the fixed
+3.85 GB/s constant that later condemned the engine's own warm-destination regime, and it is now
+relative to a reference the run measures itself (honesty rules 4 and 8 below). The block-size curve
+and the 3.30 GB/s are cold-destination numbers from a less loaded session; a 2026-12-07 run measured
+0.32 / 0.77 / 1.54 / 2.32 / 2.91 GB/s on the same file.
+
 ## Type sketch
 
 Bodies are `not implemented`, tricky logic is `// TODO` pseudocode, doc comments state intent and
@@ -178,7 +210,7 @@ mod request;
 mod source;
 mod bench;      // harness and probe support, documented as such
 
-pub use engine::{Engine, Geometry, Priority, SlotView};
+pub use engine::{Engine, Geometry, SlotView}; // Priority deleted before v1 shipped
 pub use error::{IoError, RoundStatus};
 pub use lease::{Lease, SyncPoint};
 pub use request::{DeviceSourceConfig, Extent, PageTable};
@@ -202,9 +234,9 @@ pub struct Geometry {
     pub slot_bytes: u64,
     pub slot_count: u32,          // 2 for weights, 4..8 for deep KV prefetch
     pub max_loads_per_batch: u32, // loadBuffer calls per IO command buffer
-    pub priority: Priority,
+    pub priority: Priority,       // deleted before v1 shipped; see the deviations table
 }
-pub enum Priority { High, Normal, Low }
+pub enum Priority { High, Normal, Low } // deleted before v1 shipped
 
 /// One engine = one file = one MTLIOCommandQueue + one MTLIOFileHandle + the
 /// slot ring and its events. Opening the same path twice yields two
@@ -528,21 +560,39 @@ enter a number, and so that contamination is detectable when it happens anyway.
    at least 2x faster, proving the page cache is active here and that the disjointness discipline is
    necessary. If the canary fails, the harness says so instead of reporting numbers from a different
    regime.
-4. **Ceiling tripwire.** The measured device ceiling is ~3.5 GB/s. Any read phase above 3.85 GB/s is
-   flagged `CACHE-CONTAMINATION SUSPECTED` and the run is marked invalid. A genuine engine regression
-   is slower than physics, not faster.
+4. **Ceiling tripwire, relative to a reference measured in the same run.** A fixed constant was the
+   first design and it was wrong: at 3.85 GB/s it sat below the warm-destination regime the ring
+   creates, so it flagged the engine's own steady state as contamination in every run. The run now
+   measures both references itself, a cold-destination control and a warm-destination control (4 MiB
+   loads, the destination read in full between loads, timed as bytes over the sum of the per-load
+   waits), and a phase whose rate exceeds `1.25x` the warm-destination reference is flagged
+   `CACHE-CONTAMINATION SUSPECTED` with its name and ratio. Every phase prints its rate with its
+   destination regime beside it, because a rate is not comparable across regimes. A genuine engine
+   regression is slower than physics, not faster.
 5. **Content verified in every phase.** Each chunk's leading bytes are checked against the file's
-   `offset % 251` pattern, so a phase that measured stale contents or a short load fails loudly.
+   `offset % 251` pattern, so a phase that measured stale contents or a short load fails loudly. A
+   content failure and a canary failure both reach the printed verdict and the exit code.
 6. **Overlap separated from noise.** The four numbers are reported together: `io-only`, `compute-only`,
-   `serial` split into its io and compute halves, and `pipelined` with `verify=ok`. Overlap is real iff
-   `pipelined ~= max(io_only, sum(compute))` and `serial ~= io_only + sum(compute)`; a speedup with an
-   unchanged `io_only` is overlap, and a speedup near 1 is no overlap, not a quiet win.
+   `serial` split into its io and compute halves, and `pipelined` with `verify=ok`. The identity is
+   `pipelined ~= max(io_only, sum(compute))` at one common depth, checked two-sided inside a
+   `[0.85x, 1.40x]` band: above it, no overlap; below it, the phase beat the max of its own parts, which
+   means a control is mismeasured and the number cannot be trusted either. As implemented the verdict
+   flips between runs (PASS at 1.25x ideal, FAIL above the band, on the same code), the io reference
+   `io_only` pays a 4 MiB CPU copy per chunk that `pipelined` does not, and `serial` mixes a depth-1 io
+   half with a depth-`RING` compute half. So the harness proves the mechanisms (byte-exact content,
+   the reuse gate, the device-produced list) and does **not** establish an overlap factor on this
+   machine. Report the ratio; do not claim the factor.
 7. **Control beside the engine.** A raw `--single-shot` mode measures bare MTLIO with one command
-   buffer and one wait, so the engine's own overhead is visible against the 3.29 GB/s at 4 MiB and
-   0.69 GB/s at 16 KiB controls from the probes.
-8. **Report minimums, discard spread.** `io_only` is repeated at least three times; the minimum is
-   reported and a run whose spread exceeds 10% is discarded, because that spread is the signature of
-   partial caching.
+   buffer and one wait, so the engine's own overhead is visible against the controls from the probes.
+   Its 4 MiB number is a cold-destination number (3.09 GB/s), not a ceiling.
+8. **Report minimums, keep the spread visible.** `io_only` is repeated at least three times and the
+   minimum is the number reported. A spread above 10% is printed on the verdict line as context,
+   because a wide spread is the signature of partial caching under memory pressure (it reached 22-48%
+   while this machine had 62 MiB free of 16 GiB and 4.7 GiB of swap in use). The spread does not by
+   itself change the verdict, and the printed line says so: under memory pressure an uneven run is
+   the machine, and the same wide spread is reachable without any caching. Only a tripwire breach or a
+   content or canary failure makes the verdict `INVALID`, and a tripwire breach caused by a partially
+   cached run is caught by the tripwire itself, since cached reads cross the ceiling.
 
 ## Module map and file layout
 
@@ -592,16 +642,42 @@ The seam was proven end to end before this design was frozen. A throwaway crate 
 compiled `native/probe.mm` through `cc` with `-fobjc-arc`, linked Metal and Foundation, and read a
 verified 16 KiB block from Rust through the C ABI on this machine.
 
+## Accepted deviations from this contract
+
+Each line is a place the shipped code differs from the text above, with what accepted it. Anything not
+listed here is still an open disagreement, not a silent change.
+
+| deviation | accepted by |
+|---|---|
+| One IO command queue per **process**, shared by every `Engine`, created lazily and self-tested on first open (the module map says the engine owns the queue) | measurement: `.scratch-mtlio/queue_cap_probe.m` shows a process gets exactly 16 `MTLIOCommandQueue` creations, and the 17th accepts a committed command buffer whose completion never fires, with no error and an untouched destination. A queue per engine wedges the 17th engine silently, so the budget must be one and a spent pool must fail loudly |
+| `Priority` deleted from `Geometry` and the ABI | it was inert in the public API: no consumer path read it, and the queue's priority is set once at creation |
+| `Engine::round_status` and `Engine::lease_error` take a `LeaseId`, not a `Lease` | the contract's own call site read the status after the lease had been consumed, which the two-fate rule makes impossible. Read-only queries therefore take the id and leave both fates to the lease |
+| One `select` event per **slot**, keyed by the step's generation | a single per-step event let a stale generation release a later wait; keying by generation makes the wait unrewindable, like `fill` and `consume` |
+| The device-produced page list is bounds-checked during expansion (`__builtin_mul_overflow` / `add_overflow`, then `page_bytes <= file_len - off`) | the GPU path calls `encode_into` directly and never passes `validate_extents`, so a kernel emitting a page id past the file end was a silent wrong-destination read. Test: `out_of_range_page_id_fails_loudly` |
+| On a failed load the completion handler bumps **both** `fill[s]` and `consume[s]` for that generation, and sets the sticky error | without it a consumer waiting on the lease hangs forever on a load that will never complete. Tests: `signalled_but_never_committed_drop_does_not_stall_later_steps`, `recycle_before_signal_is_an_error_not_a_hang`, `later_signal_does_not_release_earlier_steps_wait` |
+| `SelectStep::check_recyclable()`, and `recycle_on` returns `IoError::Config` when no signal was encoded | recycling a slot before signalling it is a race, and the design's answer is an error at the boundary, not a silent ordering assumption |
+| `cancel` releases the submitter's ring entry and bumps the step's events, and dropping a `SelectStep` whose lease was never recycled does the same through `apx_io_source_abandon`, with no dependence on whether the signal was encoded | the same wedge as the failed-load rescue, on the CPU-initiated path: a selection command buffer built and dropped without ever being committed can never wake the submitter by signal, so only a CPU bump can release its queue entry |
+| The queue self-test clamps its probe read to the file length | a file shorter than the probe's 4 KiB made `open` fail on a perfectly usable file. Test: `open_succeeds_on_a_file_shorter_than_4kib` |
+| CPU verification stays **inside** every timed wall, and the subtraction variant was rejected | the CPU's reads of a shared slot pace the DMA retire for the other in-flight slots, so the subtracted interval is not IO-free; its own output put `io-only` at 5.7-6.8 GB/s, above even the warm-destination regime |
+| `io_only` is a rolling window at the same depth as the pipelined loop's io half, and the identity band is two-sided | a one-sided band cannot see a phase that beat the max of its own parts, which is the signature of a mismeasured control rather than of good overlap |
+| The harness draws a fresh random region start per run, prints the start, the footprint, and the two-consecutive-run collision probability, and names every read-bearing phase that trips the tripwire | the page cache cannot be dropped here, so the only honest defense is never reading the same byte twice in a run, and the only honest failure mode is a named phase |
+| The ceiling tripwire is `1.25x` an in-run warm-destination reference instead of a fixed 3.85 GB/s constant | the three-regime measurement above: a fixed ceiling below the warm-destination regime condemns the engine's own steady state |
+| Every phase prints its destination regime beside its rate | a rate is not comparable across regimes, and the serial phase's io half is warm by design |
+| The verdict names each phase that failed content or the canary, not only that something did | an `INVALID` verdict reading `a phase failed content or the canary` is unactionable: a run on the final code produced exactly that while the canary line said `page cache ACTIVE` and the overlap line said `verify=ok`, so the failing phase could not be identified |
+| A spread above 10% prints as a labelled caveat and does not by itself change the verdict (honesty rule 8) | the same wide spread is reachable with no caching at all under memory pressure, and the tripwire already catches a partially cached run, because cached reads cross the ceiling. The earlier `run discarded` wording contradicted the next sentence of the same rule, and the code printed it while the verdict still read `VALID` |
+| The `pages` phase prints that it holds one page in flight, so it measures per-read latency rather than a ceiling | the phase verifies content before the next submit, which serializes it. Without the label a reader takes 0.09 GB/s for the engine's sparse-page capability instead of its latency floor |
+
 ## Open questions and risks
 
 - Does `maxCommandBufferCount = slot_count` with `maxCommandsInFlight = 0` actually admit `slot_count`
   concurrent IO command buffers on the M2, or does the queue serialize and quietly turn a depth-8 ring
   into depth 2? The harness should vary `slot_count` and report achieved in-flight depth, and the sweep
   should show the throughput knee.
-- Sparse 16 KiB pages are message-rate-bound at ~0.7 GB/s. A step that needs 2048 fresh pages costs
-  roughly 46 ms of IO at that rate, which is far more than a decode step. Is the KV consumer's real
-  volume much smaller (a cold tail behind a resident hot set), or does the protocol need page
-  coalescing into larger contiguous loads before this is worth shipping?
+- Sparse 16 KiB pages are a latency regime: 164-257 µs per scattered read with one in flight, and no
+  measurement yet establishes what depth does to it. A step that needs 2048 fresh pages costs roughly
+  0.3-0.5 s of IO at that rate, which is far more than a decode step. Is the KV consumer's real volume
+  much smaller (a cold tail behind a resident hot set), or does the protocol need page coalescing into
+  larger contiguous loads, and a depth sweep over scattered pages, before this is worth shipping?
 - Is one device source per engine enough for the attention loop, or does multi-query batching want two
   index buffers double-buffered? Shaped as a v1 limit, not a guess.
 - If a consumer's command buffer comes from a different Metal bridge (MLX), the `GpuCmdBuf` borrow is
