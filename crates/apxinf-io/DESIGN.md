@@ -175,8 +175,9 @@ The `pages` figure of 0.69 GB/s is 23 µs per scattered read, seven times faster
 same access pattern costs in every measurement since, including this design's own `lat` probe; the
 likely cause is that the phase's region was still partly in the page cache, which is the failure mode
 the region-reuse probability later measured at 0.90. The tripwire on the last line is the fixed
-3.85 GB/s constant that later condemned the engine's own warm-destination regime, and it is now
-relative to a reference the run measures itself (honesty rules 4 and 8 below). The block-size curve
+3.85 GB/s constant, which later condemned the engine's own warm-destination regime and was then raised
+to a fixed 8.0, which went blind on any device slower than this SSD; it now scales with the cold read
+the canary measures (honesty rules 4 and 8 below). The block-size curve
 and the 3.30 GB/s are cold-destination numbers from a less loaded session; a 2026-12-07 run measured
 0.32 / 0.77 / 1.54 / 2.32 / 2.91 GB/s on the same file.
 
@@ -560,15 +561,26 @@ enter a number, and so that contamination is detectable when it happens anyway.
    at least 2x faster, proving the page cache is active here and that the disjointness discipline is
    necessary. If the canary fails, the harness says so instead of reporting numbers from a different
    regime.
-4. **Ceiling tripwire, relative to a reference measured in the same run.** A fixed constant was the
-   first design and it was wrong: at 3.85 GB/s it sat below the warm-destination regime the ring
-   creates, so it flagged the engine's own steady state as contamination in every run. The run now
-   measures both references itself, a cold-destination control and a warm-destination control (4 MiB
-   loads, the destination read in full between loads, timed as bytes over the sum of the per-load
-   waits), and a phase whose rate exceeds `1.25x` the warm-destination reference is flagged
-   `CACHE-CONTAMINATION SUSPECTED` with its name and ratio. Every phase prints its rate with its
-   destination regime beside it, because a rate is not comparable across regimes. A genuine engine
-   regression is slower than physics, not faster.
+4. **Ceiling tripwire, scaled to the device's own cold probes.** A fixed constant was the first design
+   and it was wrong twice. At 3.85 GB/s it sat below the warm-destination regime the ring creates, so it
+   flagged the engine's own steady state as contamination in every run. Raised to 8.0 GB/s it was tuned
+   to this machine's internal SSD and went blind on a slower device: on the mini's T7 (988 MB/s over
+   USB, `Device Speed = 4`) a phase read 3.90 GB/s, four times the link, and a `warm-ref` of 1.24 GB/s
+   on a link capped at 0.99 did not trip either, because 8.0 sat eight times above the link. The run now
+   takes two cold 64 MiB sequential device probes, one as the canary's first pass and one after every
+   phase, and sets the ceiling to `DEVICE_READ_BAND` (2.5, the widest ratio destination state moves an
+   honest read, measured here at 2.12) times the **max** of them. The max and not the mean, because a
+   probe can only understate the device: on this machine, measured 2026-12-07 immediately after
+   `--prepare` wrote 1.5x RAM, the leading probe read 0.74 GB/s while the same run's later sweep read
+   2.52 GB/s cold, and a tripwire scaled off the leading probe alone flagged four legitimate phases. The
+   ceiling is capped at 8.0 GB/s so a cached probe cannot raise it behind the phase it judges: a cached
+   4 MiB sweep point reads 11 GB/s here, and `min(8.0, 2.5 x 11)` still trips it. That cap is also the
+   whole ceiling in a mode that takes no probe. The canary's premise test guards the leading probe
+   additionally, since a first pass served from cache cannot be twice as slow as the second. The
+   tripwire is the larger of the ceiling and `1.25x` the warm-destination reference. A phase above it is
+   flagged `CACHE-CONTAMINATION SUSPECTED` with its name, its rate, both references, and which term set
+   the ceiling. Every phase prints its rate with its destination regime beside it, because a rate is not
+   comparable across regimes. A genuine engine regression is slower than physics, not faster.
 5. **Content verified in every phase.** Each chunk's leading bytes are checked against the file's
    `offset % 251` pattern, so a phase that measured stale contents or a short load fails loudly. A
    content failure and a canary failure both reach the printed verdict and the exit code.
@@ -661,7 +673,8 @@ listed here is still an open disagreement, not a silent change.
 | CPU verification stays **inside** every timed wall, and the subtraction variant was rejected | the CPU's reads of a shared slot pace the DMA retire for the other in-flight slots, so the subtracted interval is not IO-free; its own output put `io-only` at 5.7-6.8 GB/s, above even the warm-destination regime |
 | `io_only` is a rolling window at the same depth as the pipelined loop's io half, and the identity band is two-sided | a one-sided band cannot see a phase that beat the max of its own parts, which is the signature of a mismeasured control rather than of good overlap |
 | The harness draws a fresh random region start per run, prints the start, the footprint, and the two-consecutive-run collision probability, and names every read-bearing phase that trips the tripwire | the page cache cannot be dropped here, so the only honest defense is never reading the same byte twice in a run, and the only honest failure mode is a named phase |
-| The ceiling tripwire is `1.25x` an in-run warm-destination reference instead of a fixed 3.85 GB/s constant | the three-regime measurement above: a fixed ceiling below the warm-destination regime condemns the engine's own steady state |
+| The ceiling tripwire is `2.5x` the run's own cold-device read, floored by `1.25x` its warm-destination reference, instead of a fixed constant | a fixed ceiling was wrong both ways: at 3.85 GB/s it sat below the warm-destination regime and condemned the engine's own steady state, and at 8.0 GB/s it sat eight times above a 988 MB/s USB link, where a cached phase read 3.90 GB/s and did not trip |
+| The canary's first pass doubles as the cold-device reference instead of a separate probe | it is already a cold 64 MiB read on a fresh region, so a second probe would spend IO to measure the same bytes, and the canary's own premise test already fails the run when that pass was cached |
 | Every phase prints its destination regime beside its rate | a rate is not comparable across regimes, and the serial phase's io half is warm by design |
 | The verdict names each phase that failed content or the canary, not only that something did | an `INVALID` verdict reading `a phase failed content or the canary` is unactionable: a run on the final code produced exactly that while the canary line said `page cache ACTIVE` and the overlap line said `verify=ok`, so the failing phase could not be identified |
 | A spread above 10% prints as a labelled caveat and does not by itself change the verdict (honesty rule 8) | the same wide spread is reachable with no caching at all under memory pressure, and the tripwire already catches a partially cached run, because cached reads cross the ceiling. The earlier `run discarded` wording contradicted the next sentence of the same rule, and the code printed it while the verdict still read `VALID` |
