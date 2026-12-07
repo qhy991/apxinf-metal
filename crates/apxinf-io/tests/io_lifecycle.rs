@@ -214,3 +214,15 @@ fn ring_depth_sweep_verifies_every_chunk() {
         }
     }
 }
+
+#[test]
+fn open_succeeds_on_a_file_shorter_than_4kib() {
+    // A 2 KiB file is shorter than the queue self-test's probe read; opening it
+    // must still succeed, and a short extent must round-trip with exact bytes.
+    let path = write_pattern_file("apxinf-io-tiny.bin", 2 * 1024);
+    let mut io = Engine::open(&path, geometry(16 * 1024, 2, 8)).expect("open 2 KiB file");
+    let lease = io.submit(&[Extent::new(0, 0, 2 * 1024)]).expect("submit");
+    let view = io.slot_view(&lease);
+    lease.wait().expect("wait");
+    verify(view, 0, 2 * 1024);
+}
