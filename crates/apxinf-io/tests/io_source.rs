@@ -172,7 +172,7 @@ fn device_source_lands_pages_at_predicted_offsets() {
 fn open_source_engine(name: &str) -> Engine {
     let path = write_pattern_file(name, 1 << 20);
     let slot_bytes = PAGE_BYTES * CAPACITY as u64;
-    let eng = Engine::open(
+    Engine::open(
         &path,
         Geometry {
             slot_bytes,
@@ -180,8 +180,7 @@ fn open_source_engine(name: &str) -> Engine {
             max_loads_per_batch: CAPACITY,
         },
     )
-    .unwrap();
-    eng
+    .unwrap()
 }
 
 fn bind_source(eng: &mut Engine) -> DeviceSource {
