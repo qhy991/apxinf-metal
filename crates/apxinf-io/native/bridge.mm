@@ -179,10 +179,12 @@ SharedContext *shared_context() {
 // already spent the process's sixteen IO-queue creations, the queue accepts
 // this command buffer but its completion handler never fires; the only symptom
 // of that state is that nothing ever completes, so the probe turns it into a
-// loud, remembered failure instead of a hang.
+// loud, remembered failure instead of a hang. The probe read is clamped to the
+// file's length: a shorter file is a valid engine input, and an unclamped read
+// past its end fails the probe with a message that blames the queue pool.
 bool io_queue_selftest(id<MTLDevice> dev, id<MTLIOCommandQueue> queue, id<MTLIOFileHandle> fh,
-                       std::string &msg) {
-    constexpr uint64_t kBytes = 4096;
+                       uint64_t file_len, std::string &msg) {
+    const uint64_t kBytes = file_len < 4096 ? file_len : 4096;
     id<MTLBuffer> scratch = [dev newBufferWithLength:kBytes options:MTLResourceStorageModeShared];
     if (scratch == nil) {
         msg = "self-test: scratch buffer allocation failed";
@@ -440,7 +442,9 @@ int32_t apx_io_engine_open(const char *path, uint64_t slot_bytes, uint32_t slot_
             std::lock_guard<std::mutex> lock(sc->mu);
             if (!sc->selftest_done) {
                 sc->selftest_done = true;
-                sc->selftest_ok = io_queue_selftest(dev, sc->queue, fh, sc->selftest_msg);
+                sc->selftest_ok = io_queue_selftest(dev, sc->queue, fh,
+                                                    static_cast<uint64_t>(st.st_size),
+                                                    sc->selftest_msg);
             }
             if (!sc->selftest_ok) {
                 return fail_code(APX_IO_OPEN, "MTLIOCommandQueue unusable: " + sc->selftest_msg);
