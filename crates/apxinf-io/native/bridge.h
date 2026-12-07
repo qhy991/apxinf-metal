@@ -77,6 +77,11 @@ void apx_io_dispatch(void *cb, void *pipe, void **buffers, uint32_t n_buffers,
                      const uint32_t *scalars, uint32_t n_scalars, uint64_t gx, uint64_t gy,
                      uint64_t gz, uint64_t tx, uint64_t ty, uint64_t tz);
 
+/* One MTLIOCommandBuffer, one load, one wait, bypassing the ring: the harness's
+ * control beside the engine. Returns elapsed seconds, or a negative value. */
+double apx_io_raw_read(void *e, void *buffer, uint64_t dst_offset, uint64_t file_offset,
+                       uint64_t len);
+
 #ifdef __cplusplus
 }
 #endif

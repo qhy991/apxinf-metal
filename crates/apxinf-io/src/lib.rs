@@ -36,6 +36,10 @@ pub use source::{DeviceSource, SelectStep};
 pub struct MetalBuffer(pub(crate) *mut core::ffi::c_void);
 
 impl MetalBuffer {
+    /// Wrap a raw `id<MTLBuffer>` from the consumer's own Metal bridge.
+    pub fn from_raw(ptr: *mut core::ffi::c_void) -> MetalBuffer {
+        MetalBuffer(ptr)
+    }
     #[allow(dead_code)] // read by the native harness only
     pub(crate) fn raw(&self) -> *mut core::ffi::c_void {
         self.0

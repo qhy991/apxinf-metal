@@ -23,3 +23,7 @@ libc = "0.2"
 [[test]]
 name = "io_lifecycle"
 required-features = ["native"]
+
+[[example]]
+name = "io_bench"
+required-features = ["native"]

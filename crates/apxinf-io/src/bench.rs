@@ -65,6 +65,12 @@ pub fn wait(cb: GpuCmdBuf) {
     unsafe { ffi::apx_io_cmdbuf_wait(cb.raw()) }
 }
 
+/// One bare MTLIO command buffer and one wait, bypassing the ring: the control
+/// beside the engine. Elapsed seconds, or negative on failure.
+pub fn raw_read(engine: &Engine, buffer: &Buffer, dst_offset: u64, file_offset: u64, len: u64) -> f64 {
+    unsafe { ffi::apx_io_raw_read(engine.handle(), buffer.raw(), dst_offset, file_offset, len) }
+}
+
 pub fn compile_msl(engine: &Engine, source: &str, function: &str) -> Result<Pipeline, IoError> {
     let src = std::ffi::CString::new(source.as_bytes())
         .map_err(|_| IoError::Config("MSL source contains a NUL byte".into()))?;
