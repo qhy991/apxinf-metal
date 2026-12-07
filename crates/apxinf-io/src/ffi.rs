@@ -95,6 +95,13 @@ extern "C" {
         ty: u64,
         tz: u64,
     );
+    pub fn apx_io_raw_read(
+        e: Handle,
+        buffer: *mut c_void,
+        dst_offset: u64,
+        file_offset: u64,
+        len: u64,
+    ) -> f64;
 }
 
 #[cfg(not(all(feature = "native", target_os = "macos", target_arch = "aarch64")))]
@@ -207,6 +214,15 @@ mod stub {
         _ty: u64,
         _tz: u64,
     ) {
+    }
+    pub unsafe extern "C" fn apx_io_raw_read(
+        _e: Handle,
+        _buffer: *mut c_void,
+        _dst_offset: u64,
+        _file_offset: u64,
+        _len: u64,
+    ) -> f64 {
+        -1.0
     }
 }
 

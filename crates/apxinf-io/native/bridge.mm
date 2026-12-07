@@ -801,3 +801,26 @@ void apx_io_dispatch(void *cb, void *pipe, void **buffers, uint32_t n_buffers,
 }
 
 const char *apx_io_error(void) { return apxio::g_error.c_str(); }
+
+double apx_io_raw_read(void *e, void *buffer, uint64_t dst_offset, uint64_t file_offset,
+                       uint64_t len) {
+    @autoreleasepool {
+        using namespace apxio;
+        std::shared_ptr<Core> core = core_of(e);
+        if (!core || buffer == nullptr) return -1.0;
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buffer;
+        id<MTLIOCommandBuffer> cb = [core->queue commandBuffer];
+        if (cb == nil) return -1.0;
+        auto t0 = std::chrono::steady_clock::now();
+        [cb loadBuffer:b
+                 offset:dst_offset
+                   size:len
+           sourceHandle:core->file_handle
+     sourceHandleOffset:file_offset];
+        [cb commit];
+        [cb waitUntilCompleted];
+        auto t1 = std::chrono::steady_clock::now();
+        if ((long)[cb status] != MTLIOStatusComplete) return -1.0;
+        return std::chrono::duration<double>(t1 - t0).count();
+    }
+}
