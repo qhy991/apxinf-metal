@@ -532,3 +532,43 @@ fn python_kv_options_clamp_the_offset_to_the_launch_context() {
     config.quantized_kv_start = 2_000;
     assert_eq!(python_kv_options(&config), Some((8, 2_000)));
 }
+
+#[test]
+fn native_text_manifest_binds_the_precision_the_launch_declares() {
+    let mut config = configuration(4096, 1024);
+    config.model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/serving/native-tokenizer");
+    let executable = std::env::current_exe().unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("apxinf-native-text-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let library = directory.join("libmlx.dylib");
+    std::fs::write(&library, b"native text runtime identity fixture").unwrap();
+    config.runtime = WorkerRuntime::NativeText {
+        executable: executable.clone(),
+        metal_library: library.clone(),
+        model_name: Some("metal_lfm3".into()),
+        model_variant: None,
+    };
+    config.worker_env = vec![(
+        crate::native_identity::FOUR_BIT_SWITCH.to_string(),
+        "1".to_string(),
+    )];
+    let runtime = crate::native_identity::text_runtime(&executable, &library).unwrap();
+    let execution = crate::native_identity::text_execution(
+        config.max_context,
+        config.max_output,
+        config.memory_budget,
+        "metal_lfm3",
+        "auto",
+        crate::native_identity::text_precision(true),
+        contracts::NATIVE_TEXT_PROMPT_PROTOCOL,
+    );
+    assert_eq!(execution["precision"], "q4");
+    let mut manifest = crate::native_identity::manifest(&config.model, runtime, execution).unwrap();
+    verify_manifest(&manifest, &config).unwrap();
+    manifest["execution"]["precision"] = crate::native_identity::text_precision(false).into();
+    assert!(verify_manifest(&manifest, &config).is_err());
+    config.worker_env.clear();
+    verify_manifest(&manifest, &config).unwrap();
+}

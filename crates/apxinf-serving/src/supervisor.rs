@@ -2403,14 +2403,20 @@ fn verify_manifest(manifest: &Value, config: &Config) -> Result<(), String> {
     {
         // Same verification path as the other native providers: the worker's
         // reported runtime, adapter revision and execution identity must equal
-        // what this launch configuration implies. Nothing is skipped.
+        // what this launch configuration implies. Nothing is skipped. The
+        // precision is reconstructed from the declared worker environment, which
+        // is the environment the worker receives.
         let expected = crate::native_identity::text_runtime(executable, metal_library)?;
+        let four_bit = config.worker_env.iter().any(|(key, value)| {
+            key == crate::native_identity::FOUR_BIT_SWITCH && value == "1"
+        });
         let execution = crate::native_identity::text_execution(
             config.max_context,
             config.max_output,
             config.memory_budget,
             model_name.as_deref().unwrap_or("auto"),
             model_variant.as_deref().unwrap_or("auto"),
+            crate::native_identity::text_precision(four_bit),
             contracts::NATIVE_TEXT_PROMPT_PROTOCOL,
         );
         if manifest["runtime"] != expected

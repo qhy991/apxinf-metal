@@ -23,6 +23,8 @@ apxinf-serve --provider native --model <snapshot 目录> --model-id <id> \
 `adapter_revision` 是 `apxinf-native-text-v1`。
 执行身份同时绑定 `provider`（registry 名）、`precision`、`variant` 和 `prompt_protocol`，
 所以另一个家族或另一个精度产出的 manifest 无法通过本 profile 的校验。
+`precision` 跟随权重精度开关：声明 `--worker-env APXINF_LFM3_4BIT=1` 时是 `q4`，否则是 `bf16`。
+启动器从它声明的 worker 环境推算，worker 从它收到的环境推算，两者不一致时校验失败。
 校验逻辑与其他 native profile 相同，没有跳过项：
 worker 上报的 `runtime`、`adapter_revision`、`execution` 必须与启动配置推算值相等。
 manifest 逐个摘要模型目录中的**常规文件**；

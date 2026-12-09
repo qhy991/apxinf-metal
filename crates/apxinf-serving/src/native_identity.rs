@@ -46,18 +46,34 @@ pub fn text_runtime(executable: &Path, library: &Path) -> Result<Value, String> 
     )
 }
 
+/// Worker switch that arms the 4-bit weight path in `metal_lfm3` (the variable
+/// `q4::enabled` reads). The execution identity follows the same switch.
+pub const FOUR_BIT_SWITCH: &str = "APXINF_LFM3_4BIT";
+
+/// The weight precision a native text execution reports. `APXINF_LFM3_4BIT`
+/// selects the 4-bit path in `metal_lfm3`, so the identity has to follow the
+/// same switch the worker loaded under: a 4-bit process that published `bf16`
+/// would make the request log and the replay quant guard describe a process it
+/// is not. The launcher resolves this from the worker environment it declares
+/// and the worker from the environment it received; `verify_manifest` rejects
+/// the launch when the two disagree.
+pub fn text_precision(four_bit: bool) -> &'static str {
+    if four_bit { "q4" } else { "bf16" }
+}
+
 /// Execution identity for the family-parameterized native text provider. The
-/// registry name and variant are part of the identity, so a different family or
-/// precision cannot satisfy a manifest produced by another one.
+/// registry name, precision and variant are part of the identity, so a different
+/// family or precision cannot satisfy a manifest produced by another one.
 pub fn text_execution(
     context: usize,
     output: usize,
     memory: u64,
     model_name: &str,
     variant: &str,
+    precision: &str,
     prompt_protocol: &str,
 ) -> Value {
-    json!({"provider":model_name, "precision":"bf16", "variant":variant,
+    json!({"provider":model_name, "precision":precision, "variant":variant,
         "parser":"plain_text", "enable_thinking":false, "prompt_protocol":prompt_protocol,
         "max_context":context, "max_output_tokens":output, "memory_limit_bytes":memory})
 }
@@ -163,6 +179,26 @@ mod tests {
         );
         bounded["output_policy"] = "minicpm5-initial-thinking-v1".into();
         assert_eq!(bounded, thinking_execution(16384, 1024, 9000000000));
+    }
+
+    #[test]
+    fn text_identity_binds_the_weight_precision_of_the_launch() {
+        let identity = |four_bit| {
+            text_execution(
+                8192,
+                48,
+                1 << 30,
+                "metal_lfm3",
+                "auto",
+                text_precision(four_bit),
+                "lane-chatml",
+            )
+        };
+        assert_eq!(identity(false)["precision"], "bf16");
+        assert_eq!(identity(true)["precision"], "q4");
+        // The declared property of this profile: a manifest produced at one
+        // precision cannot satisfy a launch at another.
+        assert_ne!(identity(true), identity(false));
     }
 
     #[test]

@@ -70,6 +70,7 @@ impl NativeProfile {
                 memory,
                 "auto",
                 "auto",
+                native_identity::text_precision(false),
                 contracts::NATIVE_TEXT_PROMPT_PROTOCOL,
             ),
         }
@@ -544,9 +545,10 @@ fn run(args: Args) -> Result<()> {
     let prefill_fast =
         std::env::var_os("APXINF_LFM3_PREFILL_FAST").is_some_and(|v| v == "1");
     // QUEUE #8: same env source as `metal_lfm3::q4::enabled()`, so the banner
-    // truthfully reports whether the worker was launched with the switch
+    // and the execution identity both report what the worker actually loaded
     // (empty-arm gate — an unset switch must print false, not claim a run).
-    let native_4bit = std::env::var_os("APXINF_LFM3_4BIT").is_some_and(|v| v == "1");
+    let native_4bit =
+        std::env::var_os(native_identity::FOUR_BIT_SWITCH).is_some_and(|v| v == "1");
     // QUEUE #6: the same env source the dispatcher will read. Unset or invalid
     // resolves to 1 so the empty-arm baseline can never claim a batched run;
     // the banner's `batch=<B>` field is the §6.3 effect proof for a window.
@@ -610,6 +612,7 @@ fn run(args: Args) -> Result<()> {
             args.memory_limit_bytes,
             &model_name,
             &model_variant,
+            native_identity::text_precision(native_4bit),
             contracts::NATIVE_TEXT_PROMPT_PROTOCOL,
         )
     } else {
