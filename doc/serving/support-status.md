@@ -11,6 +11,7 @@ The [interface contract](contracts-v0.1.md) and profile documents define request
 | --- | --- | --- |
 | MLX-LM text | Separate Python worker and external MLX-LM runtime. | Serial text generation under the checked runtime identity. |
 | Native MiniCPM5 | ApxInf Rust model with the native MLX SDK. | Explicit greedy, sampling, or thinking deployment profiles. Each profile retains its own limits. |
+| Native text family | ApxInf Rust model with the native MLX SDK, family and variant named by the launch. | Greedy text under the lane-chatml prompt protocol, at the BF16 or 4-bit execution precision the launch declares. The LFM3-1.7B geometry only. |
 | Native prepared MiniCPM5 | ApxInf Rust model with the native MLX SDK. | One ordinary BF16 greedy sequence and one retained code entry. Request KV is fresh. |
 | MiniCPM-V | Separate Python worker and external MLX-VLM runtime. | The declared PNG profile, checked dependency state, and serial requests. |
 | Clef text | Separate Python worker and the checked external Clef loader. | Structured text decisions for the declared question types. This is not the native Metal Clef model. |
