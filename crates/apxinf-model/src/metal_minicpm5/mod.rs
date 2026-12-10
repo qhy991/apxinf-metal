@@ -44,7 +44,8 @@ pub fn load(
             .ok_or(Error::Contract("checkpoint file has no parent"))?
     };
     let config = Config::from_json(&std::fs::read_to_string(directory.join("config.json"))?)?;
-    let (map, _) = apxinf_loader::safetensors::load_native_path(path).map_err(Error::Other)?;
+    let (map, _) =
+        crate::storage_loader::load_safetensors_native(path, device, options.storage_kind)?;
     let weights = weights::Weights::load(&config, native.stream(), map)?;
     let target = MiniCpm5::new(config, weights, native, variant)?;
     if let Some(draft) = draft {

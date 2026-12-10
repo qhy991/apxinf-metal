@@ -68,8 +68,8 @@ fn load_llama(
     backend: Arc<dyn Backend>,
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
-    let (mut tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
-        .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
+    let (mut tensors, metadata) =
+        crate::storage_loader::load_safetensors_native(path, device, options.storage_kind)?;
     if let Some(dtype) = options.text_weight_dtype {
         if !matches!(dtype, DType::F32 | DType::BF16) {
             return Err(Error::Other(format!(
@@ -89,9 +89,9 @@ fn load_llama(
 
 fn load_qwen3vl(
     path: &Path,
-    _device: Device,
+    device: Device,
     backend: Arc<dyn Backend>,
-    _options: &LoadOptions,
+    options: &LoadOptions,
 ) -> Result<LoadedModel> {
     let model_dir = if path.is_dir() {
         path
@@ -100,8 +100,8 @@ fn load_qwen3vl(
     };
     let config = Qwen3VLConfig::from_json_file(&model_dir.join("config.json"))?;
     let contract = crate::vision_preprocess::VisionContract::from_dir(model_dir, "qwen3vl", 1, DType::BF16)?;
-    let (tensors, _) = apxinf_loader::safetensors::load_native_path(path)
-        .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
+    let (tensors, _) =
+        crate::storage_loader::load_safetensors_native(path, device, options.storage_kind)?;
     let mut model = GeneralQwen3VL::from_weights_with_backend(config, tensors, backend)?;
     model.set_vision_contract(contract);
     Ok(LoadedModel::text(Box::new(model)))
@@ -148,8 +148,8 @@ fn load_qwen38(
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
     let model_dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
-    let (tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
-        .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
+    let (tensors, metadata) =
+        crate::storage_loader::load_safetensors_native(path, device, options.storage_kind)?;
     let config = apxinf_loader::safetensors::config_from_metadata(&metadata);
     let recipe = crate::auto::cuda_recipe_options(options)?;
     let contract = if tensors.contains_key("model.visual.patch_embed.proj.weight") {

@@ -21,7 +21,7 @@ pub use sampling::{
     TokenSelection,
 };
 pub use shape::Shape;
-pub use storage::Storage;
+pub use storage::{MappedBuffer, Storage, StorageBackend, StorageError, StorageExtent};
 pub use tensor::Tensor;
 
 /// Represents where a tensor lives.

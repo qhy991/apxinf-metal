@@ -230,6 +230,11 @@ impl SlotView {
     pub fn buffer(&self) -> MetalBuffer {
         self.buffer
     }
+    /// CPU-accessible pointer to the shared Metal slot buffer's contents, or
+    /// null when built without the `native` feature.
+    pub fn contents_ptr(&self) -> *const u8 {
+        unsafe { ffi::apx_io_buffer_contents(self.buffer.raw()) }
+    }
     pub fn bytes(&self) -> u64 {
         self.slot_bytes
     }

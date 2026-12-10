@@ -9,14 +9,13 @@
 //! Offsets are relative to the start of the data section (after the header).
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
-use memmap2::Mmap;
 use serde::Deserialize;
 
 use bytemuck;
-use apxinf_core::{DType, Device, Shape, Tensor};
+use apxinf_core::{DType, Device, Shape, StorageBackend, StorageError, Tensor};
+use apxinf_storage::FileStorageBackend;
 
 use crate::config::ModelConfig;
 
@@ -199,91 +198,267 @@ pub fn load_native_sharded(
     Ok((tensors, metadata))
 }
 
-fn load_impl(
-    path: &Path,
+/// Parsed descriptor for one tensor inside a SafeTensors shard.
+///
+/// `file_offset` is the absolute byte offset from the start of the file (header
+/// prefix already added), ready to pass directly into [`StorageBackend::read`],
+/// [`StorageBackend::prefetch`], or [`StorageBackend::map_buffer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorSpan {
+    pub name: String,
+    pub dtype: DType,
+    pub shape: Shape,
+    pub file_offset: u64,
+    pub byte_len: usize,
+}
+
+/// Indexed SafeTensors header backed by any [`StorageBackend`].
+///
+/// Only the JSON header is read on open; tensor payloads can be loaded on
+/// demand (`load_tensor`) or prefetched asynchronously (`prefetch_tensor`)
+/// through the underlying [`StorageBackend`] without touching `memmap2`.
+pub struct SafeTensorsStore<'a> {
+    backend: &'a dyn StorageBackend,
+    tensors: HashMap<String, TensorSpan>,
+    metadata: HashMap<String, String>,
+}
+
+impl<'a> SafeTensorsStore<'a> {
+    /// Parse the SafeTensors header via `backend` without reading tensor bodies.
+    pub fn open(backend: &'a dyn StorageBackend) -> Result<Self, String> {
+        let file_len = backend.file_len();
+        if file_len < 8 {
+            return Err("file too small to be a SafeTensors file".into());
+        }
+
+        let mut header_len_bytes = [0u8; 8];
+        backend
+            .read(0, &mut header_len_bytes)
+            .map_err(|e| format!("failed to read SafeTensors header length: {e}"))?;
+        let header_len = u64::from_le_bytes(header_len_bytes);
+        let data_start = 8u64
+            .checked_add(header_len)
+            .ok_or_else(|| "SafeTensors header length overflow".to_string())?;
+        if file_len < data_start {
+            return Err(format!(
+                "file too small: expected at least {data_start} bytes, got {file_len}"
+            ));
+        }
+
+        let header_len_usize = usize::try_from(header_len)
+            .map_err(|_| format!("SafeTensors header length {header_len} exceeds usize"))?;
+        let mut header_buf = vec![0u8; header_len_usize];
+        backend
+            .read(8, &mut header_buf)
+            .map_err(|e| format!("failed to read SafeTensors header: {e}"))?;
+
+        let header_json = std::str::from_utf8(&header_buf)
+            .map_err(|e| format!("invalid UTF-8 in header: {e}"))?;
+        let raw: HashMap<String, serde_json::Value> =
+            serde_json::from_str(header_json).map_err(|e| format!("JSON parse error: {e}"))?;
+
+        let mut metadata = HashMap::new();
+        if let Some(serde_json::Value::Object(meta)) = raw.get("__metadata__") {
+            for (k, v) in meta {
+                if let Some(s) = v.as_str() {
+                    metadata.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+
+        let mut tensors = HashMap::with_capacity(raw.len());
+        for (name, value) in &raw {
+            if name == "__metadata__" {
+                continue;
+            }
+            let info: TensorInfo = serde_json::from_value(value.clone())
+                .map_err(|e| format!("failed to parse tensor '{name}': {e}"))?;
+            let dtype = parse_dtype(&info.dtype)
+                .ok_or_else(|| format!("unsupported dtype '{}' for tensor '{name}'", info.dtype))?;
+            let [start, end] = info.data_offsets;
+            if end < start {
+                return Err(format!(
+                    "tensor '{name}': inverted data_offsets [{start}, {end}]"
+                ));
+            }
+            let abs_start = data_start
+                .checked_add(start as u64)
+                .ok_or_else(|| format!("tensor '{name}': offset overflow"))?;
+            let abs_end = data_start
+                .checked_add(end as u64)
+                .ok_or_else(|| format!("tensor '{name}': end offset overflow"))?;
+            if abs_end > file_len {
+                return Err(format!(
+                    "tensor '{name}': data_offsets [{start}, {end}] exceed file size {file_len}"
+                ));
+            }
+            tensors.insert(
+                name.clone(),
+                TensorSpan {
+                    name: name.clone(),
+                    dtype,
+                    shape: Shape::from(info.shape),
+                    file_offset: abs_start,
+                    byte_len: end - start,
+                },
+            );
+        }
+
+        Ok(Self {
+            backend,
+            tensors,
+            metadata,
+        })
+    }
+
+    pub fn metadata(&self) -> &HashMap<String, String> {
+        &self.metadata
+    }
+
+    pub fn span(&self, name: &str) -> Option<&TensorSpan> {
+        self.tensors.get(name)
+    }
+
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// Issue an asynchronous prefetch for `name` through the underlying
+    /// [`StorageBackend`], returning its leased [`apxinf_core::MappedBuffer`].
+    pub fn prefetch_tensor(&self, name: &str) -> Result<apxinf_core::MappedBuffer, StorageError> {
+        let span = self.tensors.get(name).ok_or_else(|| {
+            StorageError::InvalidAlignment(format!("unknown tensor '{name}'"))
+        })?;
+        self.backend.prefetch(span.file_offset, span.byte_len)
+    }
+
+    /// Read a single tensor on demand via [`StorageBackend::read`].
+    pub fn load_tensor(&self, name: &str, upcast_bf16: bool) -> Result<Tensor, String> {
+        let span = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("unknown tensor '{name}'"))?;
+        let mut bytes = vec![0u8; span.byte_len];
+        if span.byte_len > 0 {
+            let n = self
+                .backend
+                .read(span.file_offset, &mut bytes)
+                .map_err(|e| format!("failed to read tensor '{name}': {e}"))?;
+            if n != span.byte_len {
+                return Err(format!(
+                    "short read for tensor '{name}': expected {} bytes, got {n}",
+                    span.byte_len
+                ));
+            }
+        }
+        build_tensor(name, span.shape.clone(), span.dtype, bytes, upcast_bf16)
+    }
+
+    /// Materialize every tensor in this shard via [`StorageBackend::read`].
+    pub fn load_all(
+        &self,
+        upcast_bf16: bool,
+    ) -> Result<(HashMap<String, Tensor>, HashMap<String, String>), String> {
+        let mut out = HashMap::with_capacity(self.tensors.len());
+        for name in self.tensors.keys() {
+            let tensor = self.load_tensor(name, upcast_bf16)?;
+            out.insert(name.clone(), tensor);
+        }
+        Ok((out, self.metadata.clone()))
+    }
+}
+
+fn build_tensor(
+    name: &str,
+    shape: Shape,
+    dtype: DType,
+    bytes: Vec<u8>,
     upcast_bf16: bool,
+) -> Result<Tensor, String> {
+    if dtype == DType::BF16 && upcast_bf16 {
+        let bf16_data: &[half::bf16] = bytemuck::cast_slice(&bytes);
+        let f32_data: Vec<f32> = bf16_data.iter().map(|b| b.to_f32()).collect();
+        Tensor::from_f32(shape.dims().to_vec(), &f32_data)
+            .map_err(|e| format!("tensor '{name}' bf16->f32 conversion error: {e}"))
+    } else {
+        Tensor::from_raw(shape, dtype, Device::Cpu, bytes)
+            .map_err(|e| format!("tensor '{name}' construction error: {e}"))
+    }
+}
+
+/// Load a single SafeTensors shard through any [`StorageBackend`], preserving
+/// on-disk dtypes (the trait-decoupled equivalent of [`load_native`]).
+pub fn load_native_from_storage(
+    backend: &dyn StorageBackend,
 ) -> Result<(HashMap<String, Tensor>, HashMap<String, String>), String> {
-    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap failed: {e}"))? };
+    SafeTensorsStore::open(backend)?.load_all(/* upcast_bf16 */ false)
+}
 
-    if mmap.len() < 8 {
-        return Err("file too small to be a SafeTensors file".into());
+/// Load a single SafeTensors file, sharded index, or checkpoint directory by
+/// opening each shard through `open_shard` (e.g. `apxinf_storage::opener_for`).
+pub fn load_native_path_with_storage<F, B>(
+    path: &Path,
+    mut open_shard: F,
+) -> Result<(HashMap<String, Tensor>, HashMap<String, String>), String>
+where
+    F: FnMut(&Path) -> Result<B, StorageError>,
+    B: std::ops::Deref<Target = dyn StorageBackend>,
+{
+    let resolved = resolve_checkpoint(path)?;
+    if !is_index(&resolved) {
+        let backend = open_shard(&resolved)
+            .map_err(|e| format!("failed to open storage for {}: {e}", resolved.display()))?;
+        return load_native_from_storage(&*backend);
     }
 
-    // Read 8-byte LE header length
-    let header_len = u64::from_le_bytes(mmap[..8].try_into().unwrap()) as usize;
-
-    if mmap.len() < 8 + header_len {
-        return Err(format!(
-            "file too small: expected at least {} bytes, got {}",
-            8 + header_len,
-            mmap.len()
-        ));
-    }
-
-    // Parse JSON header
-    let header_json = std::str::from_utf8(&mmap[8..8 + header_len])
-        .map_err(|e| format!("invalid UTF-8 in header: {e}"))?;
-
-    let raw: HashMap<String, serde_json::Value> =
-        serde_json::from_str(header_json).map_err(|e| format!("JSON parse error: {e}"))?;
-
-    // Extract metadata (optional __metadata__ key)
+    let (index, shards) = read_index(&resolved)?;
+    let parent = resolved.parent().unwrap_or_else(|| Path::new("."));
+    let mut tensors = HashMap::with_capacity(index.weight_map.len());
     let mut metadata = HashMap::new();
-    if let Some(serde_json::Value::Object(meta)) = raw.get("__metadata__") {
-        for (k, v) in meta {
-            if let Some(s) = v.as_str() {
-                metadata.insert(k.clone(), s.to_string());
+
+    for shard in shards {
+        let shard_path = parent.join(&shard);
+        let backend = open_shard(&shard_path)
+            .map_err(|e| format!("failed to open storage for {}: {e}", shard_path.display()))?;
+        let (shard_tensors, shard_metadata) = load_native_from_storage(&*backend)?;
+        metadata.extend(shard_metadata);
+        for (name, tensor) in shard_tensors {
+            let Some(expected_shard) = index.weight_map.get(&name) else {
+                continue;
+            };
+            if expected_shard != &shard {
+                return Err(format!(
+                    "tensor `{name}` was found in `{shard}`, index assigns it to `{expected_shard}`"
+                ));
+            }
+            if tensors.insert(name.clone(), tensor).is_some() {
+                return Err(format!("duplicate indexed tensor `{name}`"));
             }
         }
     }
 
-    // Data section starts after the 8-byte length + header
-    let data_start = 8 + header_len;
-
-    let mut tensors = HashMap::new();
-
-    for (name, value) in &raw {
-        if name == "__metadata__" {
-            continue;
-        }
-
-        let info: TensorInfo = serde_json::from_value(value.clone())
-            .map_err(|e| format!("failed to parse tensor '{name}': {e}"))?;
-
-        let dtype = parse_dtype(&info.dtype)
-            .ok_or_else(|| format!("unsupported dtype '{}' for tensor '{name}'", info.dtype))?;
-
-        let [start, end] = info.data_offsets;
-        let abs_start = data_start + start;
-        let abs_end = data_start + end;
-
-        if abs_end > mmap.len() {
-            return Err(format!(
-                "tensor '{name}': data_offsets [{start}, {end}] exceed file size {}",
-                mmap.len()
-            ));
-        }
-
-        let bytes = mmap[abs_start..abs_end].to_vec();
-        let shape = Shape::from(info.shape);
-
-        // BF16: upcast to F32 for the legacy path, or keep native for bf16 CUDA.
-        let tensor = if dtype == DType::BF16 && upcast_bf16 {
-            let bf16_bytes: &[u8] = &bytes;
-            let bf16_data: &[half::bf16] = bytemuck::cast_slice(bf16_bytes);
-            let f32_data: Vec<f32> = bf16_data.iter().map(|b| b.to_f32()).collect();
-            Tensor::from_f32(shape.dims().to_vec(), &f32_data)
-                .map_err(|e| format!("tensor '{name}' bf16->f32 conversion error: {e}"))?
-        } else {
-            Tensor::from_raw(shape, dtype, Device::Cpu, bytes)
-                .map_err(|e| format!("tensor '{name}' construction error: {e}"))?
-        };
-
-        tensors.insert(name.clone(), tensor);
+    let missing = index
+        .weight_map
+        .keys()
+        .filter(|name| !tensors.contains_key(*name))
+        .take(8)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(format!(
+            "SafeTensors shards are missing indexed tensors: {}",
+            missing.join(", ")
+        ));
     }
-
     Ok((tensors, metadata))
+}
+
+fn load_impl(
+    path: &Path,
+    upcast_bf16: bool,
+) -> Result<(HashMap<String, Tensor>, HashMap<String, String>), String> {
+    let backend = FileStorageBackend::open(path).map_err(|e| e.to_string())?;
+    SafeTensorsStore::open(&backend)?.load_all(upcast_bf16)
 }
 
 /// Try to extract a ModelConfig from SafeTensors metadata.
@@ -576,5 +751,84 @@ mod tests {
                 .unwrap_err()
                 .contains("unsafe shard path"));
         }
+    }
+
+    #[test]
+    fn test_safetensors_store_on_demand_and_prefetch_via_storage_backend() {
+        let a_data: Vec<u8> = vec![1.5f32, -2.5]
+            .iter()
+            .flat_map(|x: &f32| x.to_le_bytes())
+            .collect();
+        let b_data: Vec<u8> = vec![10.0f32, 20.0, 30.0]
+            .iter()
+            .flat_map(|x: &f32| x.to_le_bytes())
+            .collect();
+        let file_bytes = make_safetensors(&[
+            ("layer0.weight", DType::F32, &[2], &a_data),
+            ("layer1.weight", DType::F32, &[3], &b_data),
+        ]);
+
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(&file_bytes).unwrap();
+        tmp.flush().unwrap();
+
+        let backend = FileStorageBackend::open(tmp.path()).unwrap();
+        let store = SafeTensorsStore::open(&backend).unwrap();
+        let span = store.span("layer1.weight").unwrap();
+        assert_eq!(span.byte_len, 12);
+
+        let mapped = store.prefetch_tensor("layer1.weight").unwrap();
+        assert_eq!(mapped.len, 12);
+        backend.wait_lease(mapped.slot, mapped.generation).unwrap();
+
+        let t1 = store.load_tensor("layer1.weight", false).unwrap();
+        assert_eq!(t1.as_f32().unwrap(), &[10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn test_load_native_path_with_storage_opener() {
+        let directory = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = vec![4.0f32, 8.0]
+            .iter()
+            .flat_map(|x: &f32| x.to_le_bytes())
+            .collect();
+        std::fs::write(
+            directory.path().join("model.safetensors"),
+            make_safetensors(&[("w", DType::F32, &[2], &data)]),
+        )
+        .unwrap();
+
+        let opener = apxinf_storage::opener_for(apxinf_storage::StorageKind::File);
+        let (tensors, _) = load_native_path_with_storage(directory.path(), |p| opener(p)).unwrap();
+        assert_eq!(tensors["w"].as_f32().unwrap(), &[4.0, 8.0]);
+    }
+
+    #[cfg(all(feature = "metal-native", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn test_load_native_from_metal_storage_backend() {
+        let data: Vec<u8> = (0..1024usize)
+            .map(|i| i as f32)
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let file_bytes = make_safetensors(&[("weight", DType::F32, &[32, 32], &data)]);
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(&file_bytes).unwrap();
+        tmp.flush().unwrap();
+
+        let metal = apxinf_storage::MetalStorageBackend::open(
+            tmp.path(),
+            apxinf_storage::Geometry {
+                slot_bytes: 64 * 1024,
+                slot_count: 2,
+                max_loads_per_batch: 8,
+            },
+        )
+        .unwrap();
+
+        let (tensors, _) = load_native_from_storage(&metal).unwrap();
+        let got = tensors["weight"].as_f32().unwrap();
+        assert_eq!(got.len(), 1024);
+        assert_eq!(got[0], 0.0);
+        assert_eq!(got[1023], 1023.0);
     }
 }
