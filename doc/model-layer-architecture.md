@@ -318,15 +318,14 @@ That guard checks PI0.5 only; a new family must enforce its own declared boundar
 
 ### Where backend-native model code lives
 
-A model written directly against one backend's native API (cuda-new, MLX, HIP,
-MUSA), rather than through `dyn Backend`, is a **port**. Ports follow one rule,
+A model written directly against one backend's native API (cuda-new, MLX, HIP),
+rather than through `dyn Backend`, is a **port**. Ports follow one rule,
 whether or not another backend already implements the same family:
 
 1. **A port is a top-level module `<backend>_<family>/`** in `apxinf-model/src/`,
-   named by the `Device` it targets: `cuda_`, `hip_`, `metal_`, `musa_`, `cpu_`.
-   For example `metal_qwen3/` is the Metal port of Qwen3, `musa_pi05/` is the MUSA
-   port of PI0.5, and a CUDA port of the same family would be `cuda_qwen3/`,
-   beside it rather than inside it.
+   named by the `Device` it targets: `cuda_`, `hip_`, `metal_`, `cpu_`. For
+   example `metal_qwen3/` is the Metal port of Qwen3; a CUDA port of the same
+   family would be `cuda_qwen3/`, beside it rather than inside it.
 2. **A port is self-contained.** It depends only on the core crates
    (`apxinf-core`, `apxinf-loader`), its backend crate, and the cross-model
    interfaces (`vla`, `llm_trait`, `auto`/`registry`, `LoadOptions`). It never
@@ -362,7 +361,6 @@ renamed as part of unrelated work.
 | --- | --- |
 | PI0.5 / `VlaRuntime` | CUDA: `model/`, `model_runner/`, `weights/`; explicit preparation policy/status, stale-plan checks and retained-resource tests; `model_variant` selects `auto`, `bf16`, `fp8_static`, `int8_dynamic` |
 | PI0.5 CPU / `VlaRuntime` | Independent `cpu_pi05/{config,weights,model,runner,load}.rs`; concrete `CpuPi05Model` and `CpuPi05Runner`, FP32 eager reference. See [CPU contract](pi05-cpu-reference.md). |
-| PI0.5 / `VlaRuntime`, MUSA | Independent `musa_pi05/` (`config.rs`, `math.rs`, `load.rs`, `model/`, `model_runner/`, `weights/`); `model_variant` selects `auto` (resolves to BF16), `bf16`, `int8_dynamic` or `int8_dynamic_no_encode`, while `fp8_static` is rejected before weights load; eager and captured execution, a prepared-shape ledger and a load-time tactic database. See [MUSA backend](musa-backend.md). |
 | Cosmos Policy / `VlaRuntime` | `cuda_cosmos_policy/`; single `model/blocks/bf16.rs` behind `Bf16Blocks`, `weights/{host,bf16}`, and `model_runner/{runner,prepare}`; BF16 LIBERO direct profile, full joint action/future-state/image/value denoising, FP64 solver state and family-owned fixed-profile preparation. [Scope and validation status](cosmos-policy.md) |
 | MiniMax-H3-Image / `ImageRuntime` | `cuda_minimax_h3_image/`; `model/blocks/{int8,text,vae,refiner}`, `weights/{host,bf16,text,vae}`, and `model_runner/{runner,prepare}`; INT8 ConvRot DiT with graph-captured six-step PDD denoise, Qwen3-VL text encoder streamed by DMA from the page-locked checkpoint, and tiled ViT VAE decode. [Scope and validation status](minimax-h3-image.md) |
 | SmolVLA / `VlaRuntime` | `smolvla/`; native BF16 default with optional FP16 tensor-core GEMMs over a BF16 residual stream, two resized RGB views, native HF tokenizer in the Python policy, eager preparation and a 10-step flow schedule |
