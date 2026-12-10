@@ -16,7 +16,6 @@ The first version of ApxInf ships with highly optimized PI-0.5 VLA model on Jets
 Orin devices, and supports BF16, FP8 and INT8 precisions.
 
 ## What's NEW!
-- [2026/11] 🔥 ApxInf supports Moore Threads MUSA as Backend.
 - [2026/10] 🔥 ApxInf supports Decision 3.0 mini and Qwen3.8-27B with image inference.
 - [2026/10] 🔥 ApxInf supoorts SmolVLA, deployable on Jetson Xavier / Thor / Orin / RTX 4090.
 - [2026/09] 🔥 ApxInf supports PI0-FAST, GR00T-N1.7, Qwen-Drive, Qwen3.8-27B.
@@ -59,13 +58,9 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
         <ul style="margin-left: 0; padding-left: 16px;">
           <li>NVIDIA CUDA ✅
           </li>
-          <li>Moore Threads MUSA ✅
-          </li>
           <li>AMD HIP/ROCm
           </li>
           <li>Apple Metal
-          </li>
-          <li>Moore Threads MUSA
           </li>
         </ul>
       </td>

@@ -83,7 +83,6 @@ dependencies = [
  "apxinf-loader",
  "apxinf-mlx",
  "apxinf-model",
- "apxinf-musa",
  "apxinf-serving",
  "apxinf-tokenizer",
  "base64 0.13.1",
@@ -198,7 +197,6 @@ dependencies = [
  "apxinf-hip",
  "apxinf-loader",
  "apxinf-mlx",
- "apxinf-musa",
  "apxinf-tokenizer",
  "cc",
  "flate2",
@@ -212,17 +210,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "apxinf-musa"
-version = "0.1.0"
-dependencies = [
- "apxinf-core",
- "bytemuck",
- "half",
- "serde",
- "serde_json",
 ]
 
 [[package]]

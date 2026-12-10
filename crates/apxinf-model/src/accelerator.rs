@@ -39,16 +39,6 @@ pub(crate) fn create_backend_with_recipe_options(
         Device::Hip(id) => hip::create(id),
         #[cfg(not(feature = "hip"))]
         Device::Hip(_) => Err(Error::Other("HIP support not compiled in".into())),
-        // No `dyn Backend` family is ported to MUSA: PI0.5 reaches it through
-        // its own concrete seam in `musa_pi05/`. Both arms spell `Error` out in
-        // full because the import above is gone exactly when every other
-        // backend feature is on, and one of these two arms always compiles.
-        #[cfg(feature = "musa")]
-        Device::Musa(_) => Err(apxinf_core::Error::UnsupportedDevice(device)),
-        #[cfg(not(feature = "musa"))]
-        Device::Musa(_) => Err(apxinf_core::Error::Other(
-            "MUSA support not compiled in".into(),
-        )),
     }
 }
 
@@ -67,23 +57,10 @@ pub(crate) mod hip {
     }
 }
 
-/// Moore Threads seam.
-///
-/// No `dyn Backend` family is ported to MUSA — PI0.5 reaches the device through
-/// its own concrete port in `musa_pi05/`, which owns every device import. What
-/// the model layer needs from this backend is the profiling marker, so it is
-/// re-exported here and `profiling::trace` reaches it the same way it reaches
-/// `apxinf_cuda_new::nvtx`. That module picks one backend for the whole process,
-/// so this is compiled exactly when MUSA is the one it picks.
-#[cfg(all(feature = "musa", not(feature = "cuda")))]
-pub(crate) mod musa {
-    pub(crate) use apxinf_musa::mttx;
-}
-
-/// Apple seam. Like MUSA, what `profiling::trace` needs from this backend is
-/// its marker module, and it is compiled exactly when Apple is the backend
-/// that module picks.
-#[cfg(all(feature = "mlx-signpost", not(any(feature = "cuda", feature = "musa"))))]
+/// Apple seam. What `profiling::trace` needs from this backend is its marker
+/// module, and it is compiled exactly when Apple is the backend that module
+/// picks.
+#[cfg(all(feature = "mlx-signpost", not(feature = "cuda")))]
 pub(crate) mod mlx {
     pub(crate) use apxinf_mlx::signpost;
 }
