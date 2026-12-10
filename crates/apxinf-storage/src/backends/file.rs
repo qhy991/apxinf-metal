@@ -2,7 +2,7 @@
 //! positional reads).
 //!
 //! Serves as the default backend on non-Metal platforms (Linux, CUDA, HIP,
-//! MUSA, CPU) and as the fallback when `apxinf-io/native` is unavailable.
+//! CPU) and as the fallback when `apxinf-io/native` is unavailable.
 
 use std::fs::File;
 use std::path::Path;

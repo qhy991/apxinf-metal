@@ -54,9 +54,6 @@ pub struct LoadOptions {
     pub model_variant: Option<String>,
     /// Legacy selection for model families not yet migrated to model_variant.
     pub precision: ModelPrecision,
-    /// How a VLA runtime that owns implicit plans should build them. `None`
-    /// keeps the family's own default (PI0.5 runs `PreferGraph`).
-    pub execution_policy: Option<crate::ExecutionPolicy>,
     /// Optional text-model weight dtype. `None` preserves checkpoint dtype
     /// (except CPU backends, which currently require f32).
     pub text_weight_dtype: Option<DType>,
@@ -582,7 +579,6 @@ impl AutoModel {
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
-            Device::Musa(_) => Some("musa"),
             Device::Metal(_) | Device::Cpu => None,
         };
 
