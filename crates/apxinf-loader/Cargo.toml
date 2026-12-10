@@ -4,8 +4,13 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 
+[features]
+default = []
+metal-native = ["apxinf-storage/metal-native"]
+
 [dependencies]
 apxinf-core = { path = "../apxinf-core" }
+apxinf-storage = { path = "../apxinf-storage" }
 thiserror = "1"
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
