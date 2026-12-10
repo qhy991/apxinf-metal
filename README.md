@@ -749,9 +749,6 @@ Built with Rust 1.95 and 1.96; no minimum supported version is declared.
 ## Acknowledgement
 
 > [!TIP]
-> <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/vendor/MTLOGO-PNG/horizontal-color1.png" alt="Moore Threads logo" width="128px" />
->
-> We sincerely thank **Moore Threads** for providing the hardware platform, software ecosystem, and engineering support for adapting APXInf to the MTT E300. This effort focuses on the deployment and inference of the PI 0.5 model, further extending APXInf’s capabilities across diverse computing platforms and contributing valuable practical experience to the efficient on-device deployment of embodied AI models. We look forward to deeper collaboration with Moore Threads across cloud, edge, and on-device computing, jointly exploring new possibilities for efficient on-device AI deployment and applications at scale.
 >
 > <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/vendor/drobotics/logo.png" alt="D-Robotics logo" width="128px" />
 >
