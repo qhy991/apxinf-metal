@@ -25,7 +25,8 @@ pub fn load(
         .map_err(|e| Error::Other(format!("cannot read Qwen3 config: {e}")))?;
     let config = Qwen3Config::from_json(&json)?;
     config.validate_checkpoint_scope()?;
-    let (tensors, _) = apxinf_loader::safetensors::load_native_path(path).map_err(Error::Other)?;
+    let (tensors, _) =
+        crate::storage_loader::load_safetensors_native(path, device, options.storage_kind)?;
     Ok(LoadedModel::text(Box::new(Qwen3Model::new(
         config, tensors, backend, variant,
     )?)))

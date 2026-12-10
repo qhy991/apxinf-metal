@@ -1,0 +1,20 @@
+[package]
+name = "apxinf-storage"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[features]
+default = []
+# Enable Metal native MTLIOCommandQueue execution through `apxinf-io/native`.
+# Off macOS aarch64, or without this feature, the crate still compiles and
+# MetalStorageBackend constructors return `StorageError::Unavailable`.
+metal-native = ["apxinf-io/native"]
+
+[dependencies]
+apxinf-core = { path = "../apxinf-core" }
+apxinf-io = { path = "../apxinf-io" }
+memmap2 = "0.9"
+
+[dev-dependencies]
+tempfile = "3"

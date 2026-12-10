@@ -42,6 +42,11 @@ pub struct MetalBuffer(#[allow(dead_code)] pub(crate) *mut core::ffi::c_void);
 pub struct GpuCmdBuf(#[allow(dead_code)] pub(crate) *mut core::ffi::c_void);
 
 impl MetalBuffer {
+    /// Raw opaque `id<MTLBuffer>` handle for FFI / backend integration.
+    pub fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
+
     #[allow(dead_code)] // read by the native harness only
     pub(crate) fn raw(&self) -> *mut core::ffi::c_void {
         self.0
@@ -49,6 +54,16 @@ impl MetalBuffer {
 }
 
 impl GpuCmdBuf {
+    /// Wrap a caller-owned `id<MTLCommandBuffer>` pointer.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a valid `id<MTLCommandBuffer>` owned by the caller for the
+    /// duration of any wait/signal encoding performed through this handle.
+    pub unsafe fn from_raw(raw: *mut core::ffi::c_void) -> Self {
+        Self(raw)
+    }
+
     #[allow(dead_code)] // read by the native harness only
     pub(crate) fn raw(&self) -> *mut core::ffi::c_void {
         self.0

@@ -47,6 +47,7 @@ pub mod registry;
 #[cfg(feature = "cuda")]
 pub mod smolvla;
 pub mod speech;
+pub mod storage_loader;
 pub mod tts_trait;
 pub mod vision_preprocess;
 pub mod vla;

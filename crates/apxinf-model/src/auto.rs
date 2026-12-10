@@ -96,6 +96,9 @@ pub struct LoadOptions {
     /// Deployment-level settings applied over model defaults and under each
     /// request's explicit [`GenerationOptions`].
     pub generation_overrides: GenerationOptions,
+    /// Optional storage backend policy for checkpoint weight reads (`None`
+    /// selects `StorageKind::Auto` on Metal and `StorageKind::File` elsewhere).
+    pub storage_kind: Option<apxinf_storage::StorageKind>,
 }
 
 /// A loaded autoregressive language model (text-only or VLM), or a VLA model.

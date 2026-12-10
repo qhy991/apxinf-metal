@@ -7,6 +7,7 @@ members = [
     "crates/apxinf-mlx",
     "crates/apxinf-coreml",
     "crates/apxinf-io",
+    "crates/apxinf-storage",
     "crates/apxinf-loader",
     "crates/apxinf-model",
     "crates/apxinf-musa",

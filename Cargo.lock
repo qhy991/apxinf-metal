@@ -168,6 +168,7 @@ name = "apxinf-loader"
 version = "0.1.0"
 dependencies = [
  "apxinf-core",
+ "apxinf-storage",
  "bytemuck",
  "byteorder",
  "half",
@@ -199,6 +200,7 @@ dependencies = [
  "apxinf-loader",
  "apxinf-mlx",
  "apxinf-musa",
+ "apxinf-storage",
  "apxinf-tokenizer",
  "cc",
  "flate2",
@@ -257,6 +259,16 @@ dependencies = [
  "sha2",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "apxinf-storage"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-io",
+ "memmap2",
+ "tempfile",
 ]
 
 [[package]]
