@@ -186,3 +186,28 @@ echo "a rename breaks every checkout that tracks the old name."
 n=$(count "$stale_wip")
 say "wip branches untouched for more than ${stale_days} days ($n):"
 [ "$n" = 0 ] && echo "  none" || for b in $stale_wip; do printf '  %s\n' "$b"; done
+
+# A branch audit cannot see either of these, and on 2026-12-10 a finished,
+# compiling crate (apxinf-storage, 605 lines) sat uncommitted in a worktree
+# while every branch in the repository was accounted for.
+say "Work that exists only on this machine:"
+found=0
+for w in $(git worktree list --porcelain | awk '/^worktree /{print $2}'); do
+  [ -d "$w" ] || continue
+  n=$(git -C "$w" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${n:-0}" != 0 ]; then
+    found=1
+    printf '  uncommitted %s entries in %s [%s]\n' "$n" "$w" "$(git -C "$w" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+    echo "    git -C $w commit -m 'wip: park <what it is>'   # a commit is the only thing a tag can hold"
+  fi
+done
+while read -r b sha; do
+  [ -z "$b" ] && continue
+  n=$(git rev-list "$sha" --not --remotes --tags 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${n:-0}" != 0 ]; then
+    found=1
+    printf '  local-only  %-42s %s commits on no remote ref\n' "$b" "$n"
+  fi
+done < <(git for-each-ref --format='%(refname:short) %(objectname)' refs/heads/)
+[ "$found" = 0 ] && echo "  none"
+

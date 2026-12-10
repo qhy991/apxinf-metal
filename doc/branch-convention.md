@@ -122,6 +122,13 @@ Run `scripts/branch-audit.sh` on a schedule, or before a release. It is
 read-only and prints what it finds plus the command for each case. It does not
 delete anything.
 
+It also reports work that exists only on the machine it runs on: uncommitted
+changes in any worktree, and local branches whose commits are on no remote ref.
+Neither is visible to a branch audit, and on 2026-12-10 that gap hid a finished,
+compiling crate (`apxinf-storage`, 605 lines) sitting uncommitted in a worktree
+while every branch in the repository was accounted for. A tag can only hold a
+commit, so parking that work means committing it first.
+
 Reap in this order, and only ever with the deletion rule above satisfied:
 
 1. Branches with no unique commit.
