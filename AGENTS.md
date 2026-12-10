@@ -1,5 +1,17 @@
 # Repository Instructions
 
+## Branches
+
+Read [Branch Convention](doc/branch-convention.md) before creating a branch. In
+short: one branch per model line and backend, listed in
+[doc/lanes.tsv](doc/lanes.tsv); temporary work goes on
+`wip/<lane>/<slug>-<yyyymmdd>`; documentation and small fixes go on the lane,
+not on a branch of their own. Do not put a machine name, an agent name, or a
+random hash in a branch name. Do not delete a branch unless it has no unique
+commit or its tip is tagged `attic/<name>`, and never delete `main`, a lane, or
+the head or base of an open pull request. Run `scripts/branch-audit.sh` before
+a release.
+
 ## Development artifacts
 
 - This policy applies to ordinary development sessions, skills, and workflows.
