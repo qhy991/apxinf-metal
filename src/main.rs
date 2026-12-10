@@ -115,7 +115,7 @@ enum Commands {
         #[arg(long)]
         system: Option<String>,
 
-        /// Device to run inference on (cpu, cuda[:N], hip[:N], musa[:N], or
+        /// Device to run inference on (cpu, cuda[:N], hip[:N], or
         /// metal[:N]; mlx is an alias)
         #[arg(short, long, default_value = "cpu")]
         device: String,
@@ -462,7 +462,7 @@ fn parse_device(spec: &str) -> Result<Device, String> {
     let (kind, index) = match normalized.split_once(':') {
         Some((kind, index)) => {
             let index = index.parse::<usize>().map_err(|_| {
-                format!("Invalid device index in '{spec}'; use cpu, cuda:N, hip:N, musa:N, or metal:N")
+                format!("Invalid device index in '{spec}'; use cpu, cuda:N, hip:N, or metal:N")
             })?;
             (kind, index)
         }
@@ -472,10 +472,9 @@ fn parse_device(spec: &str) -> Result<Device, String> {
         "cpu" if index == 0 => Ok(Device::Cpu),
         "cuda" | "gpu" => Ok(Device::Cuda(index)),
         "hip" => Ok(Device::Hip(index)),
-        "musa" => Ok(Device::Musa(index)),
         "metal" | "mlx" => Ok(Device::Metal(index)),
         _ => Err(format!(
-            "Unknown device '{spec}'; use cpu, cuda:N, hip:N, musa:N, or metal:N (mlx:N is an alias)"
+            "Unknown device '{spec}'; use cpu, cuda:N, hip:N, or metal:N (mlx:N is an alias)"
         )),
     }
 }
@@ -536,8 +535,6 @@ mod device_tests {
         assert_eq!(parse_device("gpu").unwrap(), Device::Cuda(0));
         assert_eq!(parse_device("cuda:2").unwrap(), Device::Cuda(2));
         assert_eq!(parse_device("hip").unwrap(), Device::Hip(0));
-        assert_eq!(parse_device("musa").unwrap(), Device::Musa(0));
-        assert_eq!(parse_device("MUSA:1").unwrap(), Device::Musa(1));
         assert_eq!(parse_device("metal").unwrap(), Device::Metal(0));
         assert_eq!(parse_device("MLX:1").unwrap(), Device::Metal(1));
     }
