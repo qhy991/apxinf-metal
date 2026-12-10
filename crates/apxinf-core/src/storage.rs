@@ -181,3 +181,95 @@ impl std::fmt::Debug for OpaqueStorageHandle {
             .finish_non_exhaustive()
     }
 }
+
+/// Errors produced by [`StorageBackend`] implementations.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StorageError {
+    #[error("storage backend unavailable")]
+    Unavailable,
+    #[error("storage I/O error: {0}")]
+    IoError(String),
+    #[error("storage out of memory / ring capacity exhausted")]
+    OutOfMemory,
+    #[error("invalid alignment or extent: {0}")]
+    InvalidAlignment(String),
+    #[error("storage backend not ready: {0}")]
+    BackendNotReady(String),
+    #[error("storage request cancelled")]
+    Cancelled,
+}
+
+/// A byte-range transfer descriptor for [`StorageBackend`] operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageExtent {
+    pub file_offset: u64,
+    pub dst_offset: u64,
+    pub len: u64,
+}
+
+impl StorageExtent {
+    pub const fn new(file_offset: u64, dst_offset: u64, len: u64) -> Self {
+        Self {
+            file_offset,
+            dst_offset,
+            len,
+        }
+    }
+}
+
+/// Backend-agnostic handle to a leased destination buffer returned by
+/// [`StorageBackend::map_buffer`] or [`StorageBackend::prefetch`].
+///
+/// The `device_address` carries the backend's native buffer pointer (e.g. an
+/// `id<MTLBuffer>` on Metal or a device pointer on CUDA) while `slot` and
+/// `generation` identify the ring lease for asynchronous completion queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedBuffer {
+    pub device_address: *const std::ffi::c_void,
+    pub len: usize,
+    pub slot: u32,
+    pub generation: u64,
+}
+
+// Safety: `MappedBuffer` is a plain descriptor of a backend-owned device handle;
+// dereferencing `device_address` remains the caller's responsibility under the
+// backend's synchronization contract.
+unsafe impl Send for MappedBuffer {}
+unsafe impl Sync for MappedBuffer {}
+
+/// Storage semantic layer decoupling `apxinf-loader` / `apxinf-model` from
+/// concrete asynchronous I/O engines such as `apxinf-io`.
+pub trait StorageBackend: Send + Sync {
+    /// Total addressable byte length of the backing file or object.
+    fn file_len(&self) -> u64;
+
+    /// Asynchronously prefetch a single contiguous range into a staging slot
+    /// and return its lease descriptor.
+    fn prefetch(&self, offset: u64, size: usize) -> Result<MappedBuffer, StorageError>;
+
+    /// Asynchronously prefetch a scatter-gather batch of extents into one
+    /// staging slot and return its lease descriptor.
+    fn prefetch_extents(&self, extents: &[StorageExtent]) -> Result<MappedBuffer, StorageError> {
+        match extents {
+            [only] => self.prefetch(only.file_offset, only.len as usize),
+            _ => Err(StorageError::BackendNotReady(
+                "batch prefetch_extents not implemented by this backend".into(),
+            )),
+        }
+    }
+
+    /// Synchronously read bytes from `offset` into `buffer`, returning the
+    /// number of bytes read.
+    fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, StorageError>;
+
+    /// Map a range into a device-accessible buffer and return its zero-copy
+    /// descriptor (`device_address` + extent metadata).
+    fn map_buffer(&self, offset: u64, size: usize) -> Result<MappedBuffer, StorageError>;
+
+    /// Block the calling thread until the lease identified by `(slot, generation)`
+    /// completes (and release its ring slot if still held).
+    fn wait_lease(&self, slot: u32, generation: u64) -> Result<(), StorageError>;
+
+    /// Cancel an in-flight lease and release its ring slot.
+    fn cancel_lease(&self, slot: u32, generation: u64) -> Result<(), StorageError>;
+}
