@@ -156,8 +156,9 @@ for b in $protected_bases; do printf '  pr base  %s\n' "$b"; done
 echo
 echo "  A pr base is why this script fetches refs/pull/*/merge: GitHub protects"
 echo "  no ref for it, so a base branch reads as deletable and taking it closes"
-echo "  the PR. On 2026-12-10 that nearly removed feat/apxinf-io (PR #131's base)"
-echo "  and APXInf-Contest-2026 (PR #5's)."
+echo "  the PR. The merge ref gives a base commit, not a branch, so every branch"
+echo "  at that commit is protected: that saved APXInf-Contest-2026 (PR #5's) and"
+echo "  over-protected feat/apxinf-io, which merely shared main's tip."
 
 n=$(count "$zero_unique")
 say "No unique commit ($n). Another ref already holds each of their commits, so"

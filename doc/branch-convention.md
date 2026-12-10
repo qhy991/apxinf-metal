@@ -74,9 +74,15 @@ for r in $(git for-each-ref --format='%(refname)' refs/prmerge/); do
 done
 ```
 
-Run that before any bulk deletion. On 2026-12-10 it was the check that stopped
-`feat/apxinf-io` (base of PR #131) and `APXInf-Contest-2026` (base of PR #5)
-from being deleted.
+Run that before any bulk deletion. On 2026-12-10 it stopped
+`APXInf-Contest-2026`, PR #5's base, from being deleted.
+
+The recipe yields a base *commit*, and a commit does not name the branch it
+belongs to. When several branches sit at it, the honest reading is all of them,
+so protect each one. On that same day the ambiguity over-protected
+`feat/apxinf-io`, which happened to share main's tip: PR #131's base was `main`
+all along, and `feat/apxinf-io` was redundant. Protecting one branch too many
+costs a stale name; missing the base closes somebody's pull request.
 
 ## The deletion rule
 
