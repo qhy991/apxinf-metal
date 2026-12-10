@@ -56,13 +56,10 @@ class ModelRunner:
         assets: dict[str, str] | None = ...,
         model_variant: str | None = ...,
         weight_layout_budget_bytes: int | None = ...,
-        execution: str | None = ...,
     ) -> "ModelRunner":
         """Load a checkpoint through the unified ``AutoModel`` frontend.
 
-        ``device`` selects a compiled backend: ``cuda:N`` (default), ``hip:N``,
-        ``musa:N``, ``metal:N`` (alias ``mlx:N``), or ``cpu``. Model support
-        depends on the selected backend.
+        ``device`` is ``cuda:N`` (default) or ``cpu``.
         ``precision`` is ``auto`` (default), ``fp8``, ``bf16``, or ``int8``.
         PI0.5 uses ``model_variant``: CUDA accepts ``auto``, ``bf16``,
         ``fp8_static``, ``int8_dynamic``; CPU accepts ``auto``/``fp32_reference``.
@@ -76,10 +73,7 @@ class ModelRunner:
         the absent views but skips their patch tokens.
         ``num_flow_steps`` and ``flow_start_time`` are PI0.5 deployment overrides.
         ``sampling_seed`` seeds the implicit device-side noise stream.
-        ``execution`` selects MUSA PI0.5's implicit preparation policy:
-        ``eager``, ``prefer-graph``, or ``require-graph``. ``None`` keeps the
-        family default (``prefer-graph`` for MUSA PI0.5).
-        ``weight_layout_budget_bytes`` limits live extra CUDA PI0.5 BF16/FP8
+        ``weight_layout_budget_bytes`` limits live extra PI0.5 BF16/FP8
         language gate/up weight layouts. ``None`` permits one extra per weight
         for concurrent consumers, released with its last execution/graph;
         retired bases may change layout in place. ``0`` uses canonical layouts.
