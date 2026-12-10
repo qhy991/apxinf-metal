@@ -1,0 +1,20 @@
+# lane<TAB>branch. One lane is one model line on one backend.
+# Read by scripts/branch-audit.sh; the branches here are protected refs.
+# Existing lane branches keep the names other machines already track. New lanes
+# use lane/<lane-name>.
+clef	codex/metal-clef
+clef-vision	feat/clef-vision
+lfm3	feat/lfm3-metal
+inkling2	feat/inkling2-opencode-demo
+qwen3	perf/qwen35-http-server-v5
+qwen38	codex/qwen38-flash-next
+qwen25-omni	codex/qwen25-omni-3b
+qwen-image	codex/qwen-image-metal-transfer
+qwen-drive	codex/qwen-drive-thor-sm110
+qwen3-tts	tts-w8-upstream-pr
+minicpm5	codex/minicpm5-prompt-prepare
+d3	feat/metal-d3
+mario	release/mario-demo
+serving	codex/metal-serving-runtime
+gr00t-pi0	codex/dm05-libero-4090-combined
+mlx-infra	codex/apxinf-mlx-models
