@@ -17,7 +17,9 @@ fn main() {
     }
     // Feature unification on Linux/CUDA must not require an Apple SDK.
     // Rust modules/registrations use the same platform guard.
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let ios = target_os == "ios";
+    if !(target_os == "macos" || ios)
         || env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64")
     {
         return;
@@ -43,10 +45,10 @@ fn main() {
             && macro_value("MLX_VERSION_PATCH") == Some("4"),
         "apxinf-mlx pins MLX 0.32.4 headers and library"
     );
-    assert!(
-        root.join("lib/libmlx.dylib").is_file(),
-        "MLX_ROOT lacks lib/libmlx.dylib"
-    );
+    // iOS links MLX statically (an app cannot ship a loose dylib); its
+    // `mlx.metallib` must be bundled next to the app executable.
+    let library = if ios { "lib/libmlx.a" } else { "lib/libmlx.dylib" };
+    assert!(root.join(library).is_file(), "MLX_ROOT lacks {library}");
     cc::Build::new()
         .cpp(true)
         .std("c++20")
@@ -58,6 +60,14 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         root.join("lib").display()
     );
+    if ios {
+        println!("cargo:rustc-link-lib=static=mlx");
+        println!("cargo:rustc-link-lib=dylib=c++");
+        for framework in ["Metal", "Foundation", "QuartzCore", "Accelerate"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        return;
+    }
     println!("cargo:rustc-link-lib=dylib=mlx");
     println!("cargo:rustc-link-lib=dylib=c++");
     // This rpath applies only to this crate's tests/examples. Downstream

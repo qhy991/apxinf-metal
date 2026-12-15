@@ -311,6 +311,20 @@ pub trait LlmTrait {
     /// Reset state for a new generation.
     fn reset(&mut self);
 
+    /// Release request-owned state after checked device settlement. The default rejects the
+    /// request, so a family that owns per-request arrays opts in by overriding it; callers on
+    /// this branch do not invoke it yet, which is why the default fails closed rather than
+    /// pretending to have released anything.
+    fn release_request_state(&mut self) -> Result<()> {
+        Err(Error::Contract("request state release is unsupported"))
+    }
+
+    /// Release request arrays while retaining one bounded model-owned preparation entry.
+    /// Implementations must reject this operation unless they separate these lifetimes.
+    fn release_request_state_retaining_preparation(&mut self) -> Result<()> {
+        Err(Error::Contract("prepared-code retention is unsupported"))
+    }
+
     /// Optional hook called once before prefill, with the prompt length and
     /// the number of tokens that will be generated. Models with a CUDA
     /// decode graph use it to pre-capture every bucket they'll hit so the

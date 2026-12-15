@@ -5,6 +5,7 @@
 #include <mlx/version.h>
 #include <mlx/memory.h>
 #include <algorithm>
+#include <atomic>
 #include <mlx/linalg.h>
 #include <cstring>
 #include <cstdlib>
@@ -13,6 +14,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 namespace mx = mlx::core;
 namespace {
 thread_local std::string last_error;
@@ -30,8 +34,16 @@ std::vector<A> arrays(const void* const* handles,size_t n) {std::vector<A> out;o
 void publish(const std::vector<A>& values,void** out,size_t count) {if(values.size()!=count)throw std::invalid_argument("output count differs from contract");std::vector<std::unique_ptr<A>> owned;for(const auto& v:values)owned.emplace_back(std::make_unique<A>(v));for(size_t i=0;i<count;++i)out[i]=owned[i].release();}
 template<class T>A upload(const uint8_t* bytes,size_t len,mx::Shape sh,mx::Dtype dt){std::vector<T> owned(len/sizeof(T));if(len)std::memcpy(owned.data(),bytes,len);return A(owned.begin(),sh,dt);}
 }
+// Primitives issued since the last reset. Each call below builds one MLX primitive,
+// which is one Metal dispatch; views (reshape, slice, transpose) do not go through
+// these entry points and do not dispatch.
+static std::atomic<uint64_t> g_ops_issued{0};
+static std::atomic<uint64_t> g_ops_by_code[256];
 extern "C" {
 const char* apx_mlx_error(void){return last_error.c_str();}
+uint64_t apx_mlx_ops_issued(void){return g_ops_issued.load(std::memory_order_relaxed);}
+void apx_mlx_ops_reset(void){g_ops_issued.store(0,std::memory_order_relaxed);for(auto& c:g_ops_by_code)c.store(0,std::memory_order_relaxed);}
+void apx_mlx_ops_by_code(uint64_t* out,size_t n){for(size_t i=0;i<n&&i<256;++i)out[i]=g_ops_by_code[i].load(std::memory_order_relaxed);}
 int apx_mlx_stream_new(int32_t gpu,int32_t index,void** out){TRY
  if(std::string(mx::version())!="0.32.4")throw std::runtime_error("linked MLX runtime differs from pinned 0.32.4 SDK");
  mx::Device d(gpu?mx::Device::gpu:mx::Device::cpu,index);
@@ -56,6 +68,25 @@ int apx_mlx_device_info(int32_t index,const char** name,const char** architectur
  const auto& info=mx::gpu::device_info(index);
  *name=std::get<std::string>(info.at("device_name")).c_str();
  *architecture=std::get<std::string>(info.at("architecture")).c_str();CATCH}
+// Map [offset, offset+len) of a file read-only and wrap it as a U8 array
+// without copying: the page-aligned mapping becomes a Metal no-copy buffer
+// (MLX `array(void*, ...)` -> `newBufferWithBytesNoCopy`), and the leading
+// alignment pad is sliced away. MLX silently copies when Metal refuses the
+// pointer, so `zero_copy` reports whether the array really aliases the file.
+int apx_mlx_array_map_file(const char* path,uint64_t offset,uint64_t len,int32_t* zero_copy,void** out){TRY
+ if(len==0)throw std::invalid_argument("empty file mapping");
+ const uint64_t page=uint64_t(getpagesize());const uint64_t base=offset/page*page;const uint64_t pad=offset-base;
+ const uint64_t span=(pad+len+page-1)/page*page;
+ if(span>uint64_t(INT32_MAX))throw std::invalid_argument("file mapping exceeds one MLX array dimension");
+ int fd=open(path,O_RDONLY);if(fd<0)throw std::runtime_error("open failed for file mapping");
+ void* ptr=mmap(nullptr,size_t(span),PROT_READ,MAP_SHARED,fd,off_t(base));close(fd);
+ if(ptr==MAP_FAILED)throw std::runtime_error("mmap failed");
+ const size_t mapped=size_t(span);
+ A whole(ptr,mx::Shape{int32_t(span)},mx::uint8,[mapped](void* p){munmap(p,mapped);});
+ *zero_copy=whole.data<uint8_t>()==static_cast<uint8_t*>(ptr)?1:0;
+ A view=mx::slice(whole,mx::Shape{int32_t(pad)},mx::Shape{int32_t(pad+len)});
+ mx::eval(view);
+ *out=new A(std::move(view));CATCH}
 int apx_mlx_array_new(void*,const int32_t* dims,size_t rank,int32_t dt,const uint8_t* bytes,size_t len,void** out){TRY
  auto sh=shape(dims,rank);size_t count=1;for(auto d:sh){if(d&&count>SIZE_MAX/size_t(d))throw std::overflow_error("shape overflow");count*=d;}
  if(count>SIZE_MAX/mx::size_of(dtype(dt))||count*mx::size_of(dtype(dt))!=len)throw std::invalid_argument("upload byte length mismatch");
@@ -72,6 +103,8 @@ int apx_mlx_eval(void* s,const void* const* p,size_t n){TRY mx::eval(arrays(p,n)
 // Enqueues evaluation and returns; a later eval or read of the same arrays waits for it.
 int apx_mlx_async_eval(const void* const* p,size_t n){TRY mx::async_eval(arrays(p,n));CATCH}
 int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,const int32_t* ints,size_t nints,const float* floats,size_t nfloats,void** out){TRY
+ g_ops_issued.fetch_add(1,std::memory_order_relaxed);
+ if(op>=0&&op<256)g_ops_by_code[size_t(op)].fetch_add(1,std::memory_order_relaxed);
  auto s=*static_cast<S*>(stream);auto a=arrays(inputs,count);std::vector<int> iv(ints,ints+nints);
  auto i=[&](size_t n){if(n>=nints)throw std::invalid_argument("missing integer argument");return ints[n];};
  auto f=[&](size_t n){if(n>=nfloats)throw std::invalid_argument("missing scalar argument");return floats[n];};
@@ -161,6 +194,18 @@ int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,co
  case 84:return mx::logical_and(a.at(0),a.at(1),s);
  case 85:return mx::full(shape(ints+1,nints-1),a.at(0),dtype(i(0)),s);
  case 86:return mx::argsort(a.at(0),i(0),s);
+ // Dense per-expert matmul, the BF16 counterpart of gather_qmm (case 63).
+ // `rhs_indices` picks one weight matrix per row of the receiver's leading
+ // dimensions; `lhs_indices` picks activation rows and is usually absent.
+ case 87:{size_t n=2;std::optional<A> lhs=i(0)?std::optional<A>(a.at(n++)):std::nullopt;std::optional<A> rhs=i(1)?std::optional<A>(a.at(n++)):std::nullopt;if(n!=a.size())throw std::invalid_argument("gather_mm operand count mismatch");return mx::gather_mm(a.at(0),a.at(1),lhs,rhs,i(2)!=0,s);}
+ // Real-input power spectrum over the last axis: |rfft(x)|^2, with the last
+ // extent replaced by n/2+1. The complex array stays inside this call, so no
+ // complex dtype crosses the bridge's dtype table. Callers frame, window and
+ // pad the input themselves.
+ case 88:return mx::square(mx::abs(mx::fft::rfft(a.at(0),a.at(0).shape(-1),-1,mx::fft::FFTNorm::Backward,s),s),s);
+ // Base ten logarithm, which the front-end clamps before taking so no zero
+ // reaches it.
+ case 89:return mx::log10(a.at(0),s);
  case 61:return mx::random::split(a.at(0),2,s);
  case 62:return mx::random::categorical(a.at(0),i(0),a.at(1),s);
  default:throw std::invalid_argument("unknown MLX bridge operation");}}();
@@ -196,5 +241,7 @@ int apx_mlx_metal_call(void* stream,void* kernel,const void* const* inputs,size_
  std::vector<mx::Shape> shapes;std::vector<mx::Dtype> types;size_t offset=0;for(size_t j=0;j<no;++j){shapes.push_back(shape(dims+offset,ranks[j]));offset+=ranks[j];types.push_back(dtype(dtypes[j]));}
  // Template kinds: 0 dtype code, 1 int, 2 bool.
  std::vector<std::pair<std::string,mx::fast::TemplateArg>> templates;for(size_t j=0;j<nt;++j){switch(tkinds[j]){case 0:templates.push_back({tnames[j],dtype(tvalues[j])});break;case 1:templates.push_back({tnames[j],int(tvalues[j])});break;case 2:templates.push_back({tnames[j],tvalues[j]!=0});break;default:throw std::invalid_argument("unknown Metal template kind");}}
+ g_ops_issued.fetch_add(1,std::memory_order_relaxed);
+ g_ops_by_code[255].fetch_add(1,std::memory_order_relaxed);
  auto result=(*static_cast<K*>(kernel))(arrays(inputs,ni),shapes,types,{grid[0],grid[1],grid[2]},{group[0],group[1],group[2]},templates,std::nullopt,false,*static_cast<S*>(stream));publish(result,outputs,no);CATCH}
 }

@@ -126,3 +126,7 @@ required-features = ["cuda"]
 [[example]]
 name = "clef_decision_index"
 required-features = ["mlx"]
+
+[[example]]
+name = "minicpm5_moe_gguf_check"
+required-features = ["mlx"]

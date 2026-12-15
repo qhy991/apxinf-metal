@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod gguf;
+pub mod kquant;
 pub mod mapped;
 pub mod safetensors;
 

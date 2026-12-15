@@ -6,7 +6,7 @@ use std::sync::Arc;
     feature = "cuda",
     feature = "hip",
     feature = "mlx",
-    target_os = "macos",
+    any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 )))]
 use apxinf_core::Error;
@@ -23,9 +23,9 @@ pub(crate) fn create_backend_with_recipe_options(
 ) -> Result<Arc<dyn Backend>> {
     match device {
         Device::Cpu => Ok(Arc::new(apxinf_cpu::CpuBackend)),
-        #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
         Device::Metal(id) => Ok(Arc::new(apxinf_mlx::MlxBackend::new(id)?)),
-        #[cfg(not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")))]
         Device::Metal(_) => Err(Error::Other(
             "MLX support not compiled in; enable the mlx feature".into(),
         )),

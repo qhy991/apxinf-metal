@@ -202,6 +202,22 @@ impl Stream {
         self.0.metal
     }
     /// Device facts of a Metal stream; `None` for a CPU stream.
+    /// Primitives issued since the last reset, process-wide: one per built-in op
+    /// and one per custom kernel call. Views do not count; each of these becomes
+    /// one Metal dispatch when evaluated.
+    pub fn issued_ops() -> u64 {
+        unsafe { ffi::apx_mlx_ops_issued() }
+    }
+    pub fn reset_issued_ops() {
+        unsafe { ffi::apx_mlx_ops_reset() }
+    }
+    /// Per-op-code primitive counts since the last reset. Index 255 is the custom
+    /// kernel call; the rest are `apx_mlx_op` codes.
+    pub fn issued_ops_by_code() -> [u64; 256] {
+        let mut out = [0u64; 256];
+        unsafe { ffi::apx_mlx_ops_by_code(out.as_mut_ptr(), out.len()) };
+        out
+    }
     pub fn metal_caps(&self) -> Option<&MetalDeviceCaps> {
         self.0.caps.as_ref()
     }
@@ -372,6 +388,18 @@ impl Array {
         let array = unsafe { Self::own(stream.clone(), out) }?;
         stream.record(|c| c.uploads_bytes = c.uploads_bytes.saturating_add(bytes.len()));
         Ok(array)
+    }
+    /// `len` bytes of `path` at `offset` as a flat U8 array that aliases the
+    /// file through a read-only mapping (no host or device copy; the pages are
+    /// file-backed and reclaimable). The bool is false when Metal refused the
+    /// pointer and MLX fell back to a copy.
+    pub fn map_file(stream: &Stream, path: &std::path::Path, offset: u64, len: u64) -> Result<(Self, bool)> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| error("NUL in mapped path"))?;
+        let mut zero_copy = 0;
+        let mut out = std::ptr::null_mut();
+        check(unsafe { ffi::apx_mlx_array_map_file(path.as_ptr(), offset, len, &mut zero_copy, &mut out) })?;
+        Ok((unsafe { Self::own(stream.clone(), out) }?, zero_copy == 1))
     }
     pub fn from_f32(stream: &Stream, shape: &[usize], data: &[f32]) -> Result<Self> {
         let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_ne_bytes()).collect();
@@ -742,6 +770,18 @@ impl Array {
     pub fn sqrt(&self) -> Result<Self> {
         self.unary(51)
     }
+    /// Squared magnitude of MLX's real FFT over the last axis, in the receiver's
+    /// dtype: the power spectrum of one real, already windowed row, with the
+    /// last extent replaced by `n/2 + 1`.
+    ///
+    /// The complex intermediate never leaves the call. Callers do the framing,
+    /// windowing and padding themselves.
+    pub fn rfft_power(&self) -> Result<Self> {
+        self.unary(88)
+    }
+    pub fn log10(&self) -> Result<Self> {
+        self.unary(89)
+    }
     /// MLX `clip` with array bounds; pass scalars in the operand's dtype to
     /// match MLX Python's scalar promotion.
     pub fn clip(&self, min: &Self, max: &Self) -> Result<Self> {
@@ -1078,6 +1118,34 @@ impl Array {
             39,
             &operands,
             &[group_size, bits, mode as i32],
+            &[],
+        )
+    }
+    /// Per-expert dense matmul: `rhs_indices` selects one weight matrix per row
+    /// of the receiver's leading dimensions, as routed experts do. This is the
+    /// BF16 counterpart of [`gather_qmm`](Self::gather_qmm).
+    pub fn gather_mm(
+        &self,
+        weight: &Self,
+        lhs_indices: Option<&Self>,
+        rhs_indices: Option<&Self>,
+        sorted_indices: bool,
+    ) -> Result<Self> {
+        let mut operands = vec![self, weight];
+        if let Some(lhs) = lhs_indices {
+            operands.push(lhs);
+        }
+        if let Some(rhs) = rhs_indices {
+            operands.push(rhs);
+        }
+        self.stream().op(
+            87,
+            &operands,
+            &[
+                lhs_indices.is_some() as i32,
+                rhs_indices.is_some() as i32,
+                sorted_indices as i32,
+            ],
             &[],
         )
     }

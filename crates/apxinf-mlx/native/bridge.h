@@ -14,6 +14,12 @@ int apx_mlx_reset_peak_memory(void);
 int apx_mlx_clear_cache(void);
 int apx_mlx_set_cache_limit(size_t limit, size_t* previous);
 int apx_mlx_device_info(int32_t index, const char** name, const char** architecture);
+/* Primitives issued since the last reset: one per built-in op and per custom kernel call. */
+uint64_t apx_mlx_ops_issued(void);
+void apx_mlx_ops_reset(void);
+/* Per-op-code counts since the last reset; 255 is the custom-kernel call. */
+void apx_mlx_ops_by_code(uint64_t* out, size_t n);
+int apx_mlx_array_map_file(const char* path, uint64_t offset, uint64_t len, int32_t* zero_copy, void** out);
 int apx_mlx_array_new(void* stream, const int32_t* shape, size_t rank, int32_t dtype, const uint8_t* bytes, size_t len, void** out);
 int apx_mlx_array_clone(const void* array, void** out);
 void apx_mlx_array_free(void* array);

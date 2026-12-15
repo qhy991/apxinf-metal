@@ -14,13 +14,23 @@ use crate::registry;
 /// Register every implementation shipped in this crate. Re-registering is
 /// harmless and keeps `AutoModel::load_model` self-contained for users.
 pub fn register_builtin_models() {
-    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     registry::register("metal_clef", crate::metal_clef::load);
-    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     registry::register("metal_d3", crate::metal_d3::load);
-    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     registry::register("metal_minicpm5", crate::metal_minicpm5::load);
-    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    // The 15B checkpoint declares model_type "minicpm5_moe", which resolves to
+    // this `metal_` name; register its own spelling as well.
+    #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    registry::register("metal_minicpm5_moe", crate::metal_minicpm5_moe::load);
+    #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    registry::register("minicpm5_moe", crate::metal_minicpm5_moe::load);
+    // Checkpoint detection reads `model_type: lfm3`, which `metal_registry_name`
+    // maps to `metal_lfm3`; an explicit name resolves too.
+    #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    registry::register("metal_lfm3", crate::metal_lfm3::load);
+    #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     registry::register("metal_qwen3", crate::metal_qwen3::load);
     // The checkpoint declares model_type "qwen4_exp"; register both the
     // prefixed name and the checkpoint's own spelling so detection resolves.
@@ -30,8 +40,12 @@ pub fn register_builtin_models() {
     registry::register("metal_qwen4_exp", crate::metal_qwen4::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
     registry::register("metal_qwen_image", crate::metal_qwen_image::load);
-    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     registry::register("metal_qwen3_tts", crate::metal_qwen3_tts::load);
+    // The checkpoint's `model_type` is "whisper", which the Metal registry
+    // resolves to `metal_whisper`; this family is registered under that name.
+    #[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    registry::register("metal_whisper", crate::metal_whisper::load);
     registry::register("llama", load_llama);
     registry::register("qwen3_vl", load_qwen3vl);
     registry::register("qwen3vl", load_qwen3vl);

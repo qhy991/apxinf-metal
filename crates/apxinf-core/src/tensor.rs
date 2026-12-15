@@ -83,7 +83,7 @@ impl Tensor {
     /// raw-parts constructor can rebuild different metadata around the same
     /// storage. The owning backend's downcast and native dtype/device/extent
     /// validation before every use is authoritative. CPU data uses `from_raw`.
-    #[cfg(all(feature = "opaque-storage", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(feature = "opaque-storage", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     pub fn from_opaque_parts(
         shape: Shape,
         dtype: DType,
@@ -370,7 +370,7 @@ impl Tensor {
                     handle: handle.clone(),
                 },
             }),
-            #[cfg(all(feature = "opaque-storage", target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(all(feature = "opaque-storage", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
             Storage::Opaque { device, handle } => Ok(Self {
                 shape: new_shape,
                 dtype: self.dtype,

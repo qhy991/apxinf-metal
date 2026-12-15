@@ -3,6 +3,9 @@ pub type Handle = *mut c_void;
 pub type Callback =
     unsafe extern "C" fn(Handle, *const *const c_void, usize, *mut Handle, usize) -> i32;
 extern "C" {
+    pub fn apx_mlx_ops_issued() -> u64;
+    pub fn apx_mlx_ops_reset();
+    pub fn apx_mlx_ops_by_code(out: *mut u64, n: usize);
     pub fn apx_mlx_error() -> *const c_char;
     pub fn apx_mlx_stream_new(gpu: i32, index: i32, out: *mut Handle) -> i32;
     pub fn apx_mlx_stream_free(stream: Handle);
@@ -16,6 +19,13 @@ extern "C" {
         index: i32,
         name: *mut *const c_char,
         architecture: *mut *const c_char,
+    ) -> i32;
+    pub fn apx_mlx_array_map_file(
+        path: *const c_char,
+        offset: u64,
+        len: u64,
+        zero_copy: *mut i32,
+        out: *mut Handle,
     ) -> i32;
     pub fn apx_mlx_array_new(
         stream: Handle,

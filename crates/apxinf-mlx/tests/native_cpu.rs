@@ -821,3 +821,47 @@ fn ready_downloads_wait_for_their_own_array_and_need_row_contiguity() -> Result<
     assert!(a.transpose(&[1, 0])?.to_bytes_ready().is_err());
     Ok(())
 }
+
+/// The power spectrum the Whisper front-end frames into, and the log it takes of
+/// it. Both are checked against values a person can work out: with MLX's unscaled
+/// (`backward`) real FFT, a cosine that completes `k` cycles over `n` samples
+/// carries `n/2` at bin `k` and nothing at the other bins, so its power is
+/// `(n/2)^2` there. A binding that got the axis, the normalization or the
+/// squaring wrong cannot land on those numbers.
+#[test]
+fn real_fft_power_and_log10_match_hand_computed_values() -> Result<()> {
+    let s = Stream::cpu()?;
+    let n = 8;
+    let cosines: Vec<f32> = (0..n)
+        .map(|i| (2.0 * std::f32::consts::PI * 2.0 * i as f32 / n as f32).cos())
+        .collect();
+    // Two rows, so the reduction over the last axis has to keep the first one.
+    let rows = Array::from_f32(
+        &s,
+        &[2, n],
+        &[cosines.clone(), cosines.clone()].concat(),
+    )?;
+    let power = rows.rfft_power()?;
+    assert_eq!(power.shape(), [2, n / 2 + 1]);
+    let values = power.to_f32_vec()?;
+    assert!((values[2] - 16.0).abs() < 1e-3, "bin 2 holds (8/2)^2: {values:?}");
+    assert!((values[n / 2 + 1 + 2] - 16.0).abs() < 1e-3, "row 2 differs: {values:?}");
+    for bin in [0, 1, 3, 4] {
+        assert!(values[bin].abs() < 1e-4, "bin {bin} is empty: {values:?}");
+    }
+    // A constant carries everything at bin 0.
+    let flat = Array::from_f32(&s, &[n], &[1.0f32; 8])?;
+    let flat_power = flat.rfft_power()?.to_f32_vec()?;
+    assert!((flat_power[0] - 64.0).abs() < 1e-3, "DC holds n^2: {flat_power:?}");
+    assert!(flat_power[1..].iter().all(|v| v.abs() < 1e-4), "{flat_power:?}");
+    // A 400-sample frame is what the front-end actually feeds, so the shape has
+    // to come out at 201 bins there too.
+    let long = Array::from_f32(&s, &[2, 400], &[0.5f32; 800])?;
+    assert_eq!(long.rfft_power()?.shape(), [2, 201]);
+    let logs = Array::from_f32(&s, &[3], &[1., 10., 100.])?;
+    assert_eq!(logs.log10()?.to_f32_vec()?, [0., 1., 2.]);
+    // The front-end clamps below 1e-10 rather than taking the log of zero.
+    let tiny = Array::from_f32(&s, &[2], &[1e-10, 0.])?;
+    assert_eq!(tiny.log10()?.to_f32_vec()?, [-10., f32::NEG_INFINITY]);
+    Ok(())
+}

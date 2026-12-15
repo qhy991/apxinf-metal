@@ -76,26 +76,59 @@ pub struct GgufFile {
 }
 
 /// Load a GGUF file. Only F32 and BF16 tensors are loaded.
-pub fn load(path: &Path) -> Result<GgufFile, String> {
+/// One tensor's header entry, with the raw GGML type and dimensions kept as the
+/// file stores them (innermost first), so a caller can read quantized blocks.
+#[derive(Debug, Clone)]
+pub struct GgufTensorInfo {
+    pub name: String,
+    /// Dimensions in GGML order: `ne[0]` is the contiguous (innermost) axis.
+    pub ne: Vec<usize>,
+    pub ggml_type: u32,
+    /// Byte offset of the tensor's data from the start of the file.
+    pub start: usize,
+}
+
+/// A parsed GGUF header over the mapped file, for callers that read tensor
+/// bytes in place instead of materialising F32/BF16 copies.
+pub struct GgufIndex {
+    pub metadata: HashMap<String, GgufValue>,
+    pub tensors: Vec<GgufTensorInfo>,
+    pub mmap: Mmap,
+}
+
+impl GgufIndex {
+    pub fn tensor(&self, name: &str) -> Option<&GgufTensorInfo> {
+        self.tensors.iter().find(|t| t.name == name)
+    }
+
+    /// The bytes of `info`, `len` long, bounds-checked against the file.
+    pub fn bytes(&self, info: &GgufTensorInfo, len: usize) -> Result<&[u8], String> {
+        let end = info
+            .start
+            .checked_add(len)
+            .filter(|&end| end <= self.mmap.len())
+            .ok_or_else(|| format!("tensor '{}' data out of bounds", info.name))?;
+        Ok(&self.mmap[info.start..end])
+    }
+}
+
+/// Parse the header and tensor directory of a GGUF file.
+pub fn index(path: &Path) -> Result<GgufIndex, String> {
     let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap failed: {e}"))? };
     let mut cursor = std::io::Cursor::new(&mmap[..]);
 
-    // ── Header ──────────────────────────────────────────────────────
     let magic = cursor.read_u32::<LE>().map_err(|e| format!("read magic: {e}"))?;
     if magic != GGUF_MAGIC {
         return Err(format!("not a GGUF file (magic = 0x{magic:08x})"));
     }
-
     let version = cursor.read_u32::<LE>().map_err(|e| format!("read version: {e}"))?;
     if version != 2 && version != 3 {
         return Err(format!("unsupported GGUF version {version} (expected 2 or 3)"));
     }
-
     let tensor_count = cursor.read_u64::<LE>().map_err(|e| format!("read tensor_count: {e}"))? as usize;
     let kv_count     = cursor.read_u64::<LE>().map_err(|e| format!("read kv_count: {e}"))? as usize;
 
-    // ── Metadata key-value pairs ────────────────────────────────────
     let mut metadata = HashMap::new();
     for _ in 0..kv_count {
         let key = read_gguf_string(&mut cursor)?;
@@ -104,38 +137,51 @@ pub fn load(path: &Path) -> Result<GgufFile, String> {
         metadata.insert(key, value);
     }
 
-    // ── Tensor info entries ─────────────────────────────────────────
+    let mut raw = Vec::with_capacity(tensor_count);
+    for _ in 0..tensor_count {
+        let name = read_gguf_string(&mut cursor)?;
+        let n_dims = cursor.read_u32::<LE>().map_err(|e| format!("read n_dims: {e}"))? as usize;
+        let mut ne = vec![0usize; n_dims];
+        for d in &mut ne {
+            *d = cursor.read_u64::<LE>().map_err(|e| format!("read dim: {e}"))? as usize;
+        }
+        let ggml_type = cursor.read_u32::<LE>().map_err(|e| format!("read ggml_type: {e}"))?;
+        let offset    = cursor.read_u64::<LE>().map_err(|e| format!("read offset: {e}"))? as usize;
+        raw.push((name, ne, ggml_type, offset));
+    }
+
+    let alignment: usize = metadata.get("general.alignment")
+        .and_then(|v| v.as_usize())
+        .unwrap_or(32);
+    let data_start = align_to(cursor.position() as usize, alignment);
+    let tensors = raw
+        .into_iter()
+        .map(|(name, ne, ggml_type, offset)| GgufTensorInfo { name, ne, ggml_type, start: data_start + offset })
+        .collect();
+    Ok(GgufIndex { metadata, tensors, mmap })
+}
+
+pub fn load(path: &Path) -> Result<GgufFile, String> {
+    let index = index(path)?;
+    let mmap = &index.mmap;
+    let metadata = index.metadata.clone();
     struct TensorInfo {
         name:   String,
         shape:  Vec<usize>,
         ggml_type: u32,
-        offset: u64,
+        start: usize,
     }
-
-    let mut tensor_infos = Vec::with_capacity(tensor_count);
-    for _ in 0..tensor_count {
-        let name = read_gguf_string(&mut cursor)?;
-        let n_dims = cursor.read_u32::<LE>().map_err(|e| format!("read n_dims: {e}"))? as usize;
-        // GGUF stores dimensions in reverse order (innermost first)
-        let mut shape_rev = vec![0u64; n_dims];
-        for d in &mut shape_rev {
-            *d = cursor.read_u64::<LE>().map_err(|e| format!("read dim: {e}"))?;
-        }
-        // Reverse to get standard row-major [outer, ..., inner]
-        let shape: Vec<usize> = shape_rev.iter().rev().map(|&d| d as usize).collect();
-        let ggml_type = cursor.read_u32::<LE>().map_err(|e| format!("read ggml_type: {e}"))?;
-        let offset    = cursor.read_u64::<LE>().map_err(|e| format!("read offset: {e}"))?;
-        tensor_infos.push(TensorInfo { name, shape, ggml_type, offset });
-    }
-
-    // ── Data section ─────────────────────────────────────────────────
-    // Data starts at the next alignment boundary after the header.
-    let alignment: usize = metadata.get("general.alignment")
-        .and_then(|v| v.as_usize())
-        .unwrap_or(32);
-
-    let header_end = cursor.position() as usize;
-    let data_start = align_to(header_end, alignment);
+    let tensor_infos: Vec<TensorInfo> = index
+        .tensors
+        .iter()
+        .map(|t| TensorInfo {
+            name: t.name.clone(),
+            // Row-major [outer, ..., inner]
+            shape: t.ne.iter().rev().copied().collect(),
+            ggml_type: t.ggml_type,
+            start: t.start,
+        })
+        .collect();
 
     // ── Build tensors ────────────────────────────────────────────────
     let mut tensors = HashMap::new();
@@ -148,7 +194,7 @@ pub fn load(path: &Path) -> Result<GgufFile, String> {
             GGML_TYPE_F16  => {
                 // F16 → convert to F32 on load (simple path for now)
                 let numel: usize = info.shape.iter().product();
-                let byte_start = data_start + info.offset as usize;
+                let byte_start = info.start;
                 let byte_end   = byte_start + numel * 2;
                 if byte_end > mmap.len() {
                     return Err(format!("tensor '{}' f16 data out of bounds", info.name));
@@ -173,7 +219,7 @@ pub fn load(path: &Path) -> Result<GgufFile, String> {
 
         let numel: usize = info.shape.iter().product();
         let elem_size = dtype.size_in_bytes();
-        let byte_start = data_start + info.offset as usize;
+        let byte_start = info.start;
         let byte_end   = byte_start + numel * elem_size;
 
         if byte_end > mmap.len() {

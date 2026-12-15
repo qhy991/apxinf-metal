@@ -185,6 +185,98 @@ fn hf_tojson(
     ))
 }
 
+/// Rewrite Hugging Face's `{% generation %}` / `{% endgeneration %}` markers as comments.
+///
+/// Those two statements are not Jinja: transformers registers them to record which span of
+/// the rendered prompt is the assistant's, so that a trainer can mask the loss. They emit
+/// nothing, and minijinja 2.24 has neither them nor an unknown-statement hook, so a template
+/// that uses them fails to parse with "unknown statement generation" (measured on
+/// LiquidAI/LFM3-1.7B's `chat_template.jinja`, line 198).
+///
+/// A comment is the faithful stand-in because minijinja gives comments the same whitespace
+/// control as block tags: it reads the byte after `{#` and the byte before `#}` exactly as it
+/// reads the ones after `{%` and before `%}` (`Whitespace::from_byte` in the lexer), and
+/// applies the same lstrip, trim and `handle_tail_ws` rules. So `{#- generation -#}` removes
+/// the same whitespace `{%- generation -%}` would have, and renders nothing either way.
+///
+/// Only the two keywords, as a whole statement tag, are rewritten. The scan is textual and
+/// walks tag by tag, so the word `generation` in template data, inside an expression
+/// (`{{ '{% generation %}' }}`) or inside a comment is left alone, and an unknown statement
+/// of any other name still fails to parse. It finds tag starts the way minijinja's own lexer
+/// does (`find_start_marker_memchr`: the first `{` followed by `{`, `%` or `#`); it does not
+/// parse expression strings, so a marker written inside a string that itself contains its
+/// tag's closing delimiter is the one shape it would still rewrite.
+///
+/// A marker with no partner is not detected, because the rewrite makes each one a comment on
+/// its own. What transformers does with an unbalanced marker was not checked here.
+fn neutralize_generation_markers(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((open, kind)) = next_tag_start(rest) {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        match kind {
+            b'%' => match generation_marker_span(tail) {
+                // `{%` -> `{#` and `%}` -> `#}`, leaving the whitespace control in place.
+                Some(len) => {
+                    out.push_str("{#");
+                    out.push_str(&tail[2..len - 2]);
+                    out.push_str("#}");
+                    rest = &tail[len..];
+                }
+                None => rest = copy_tag(&mut out, tail, "%}"),
+            },
+            b'{' => rest = copy_tag(&mut out, tail, "}}"),
+            _ => rest = copy_tag(&mut out, tail, "#}"),
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Offset and delimiter byte of the first tag opener in `source`: `{` then `%`, `{` or `#`.
+fn next_tag_start(source: &str) -> Option<(usize, u8)> {
+    let bytes = source.as_bytes();
+    let mut offset = 0;
+    while let Some(found) = source[offset..].find('{') {
+        let open = offset + found;
+        match bytes.get(open + 1) {
+            Some(kind @ (b'%' | b'{' | b'#')) => return Some((open, *kind)),
+            _ => offset = open + 1,
+        }
+    }
+    None
+}
+
+/// Copy `tag` through its closing delimiter and return what follows. A tag with no closing
+/// delimiter is copied whole; the parser reports that.
+fn copy_tag<'a>(out: &mut String, tag: &'a str, close: &str) -> &'a str {
+    match tag[2..].find(close) {
+        Some(offset) => {
+            let end = 2 + offset + close.len();
+            out.push_str(&tag[..end]);
+            &tag[end..]
+        }
+        None => {
+            out.push_str(tag);
+            ""
+        }
+    }
+}
+
+/// Length of the `{% ... %}` tag at the start of `tag` when it is a generation marker.
+fn generation_marker_span(tag: &str) -> Option<usize> {
+    let inner = tag.strip_prefix("{%")?;
+    let close = inner.find("%}")?;
+    let body = &inner[..close];
+    let body = body.trim_matches(|c: char| c.is_ascii_whitespace() || c == '-' || c == '+');
+    if body == "generation" || body == "endgeneration" {
+        Some(2 + close + 2)
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "sentencepiece")]
 use sentencepiece::SentencePieceProcessor;
 
@@ -635,7 +727,7 @@ impl Tokenizer {
         // HF chat templates are written for Jinja2 and freely use Python
         // methods (str.startswith etc.); enable minijinja's pycompat shims.
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.add_template("chat", template_str)
+        env.add_template_owned("chat", neutralize_generation_markers(template_str))
             .map_err(|e| Error::Other(format!("template error: {e}")))?;
 
         let tmpl = env
@@ -934,6 +1026,116 @@ mod tests {
         assert_eq!(
             tokenizer.apply_chat_template(&[]).unwrap(),
             "before\n   \nafter\n   \nend\n"
+        );
+    }
+
+    fn template_tokenizer(template: &str) -> Tokenizer {
+        Tokenizer {
+            inner: HfTokenizer::new(WordLevel::default()),
+            config: TokenizerConfig::default(),
+            chat_template: Some(template.into()),
+        }
+    }
+
+    /// A checkpoint whose template carries Hugging Face's loss-mask markers renders the same
+    /// prompt a marker-free template does, byte for byte. The fixture is the shape LFM3-1.7B
+    /// ships: a marker wrapping the whole assistant turn, with `-` whitespace control on both
+    /// sides of each tag.
+    #[test]
+    fn generation_markers_render_the_same_prompt_as_a_template_without_them() {
+        let messages = [ChatMessage::user("hello"), ChatMessage::assistant("hi")];
+        let marked = "{%- for message in messages -%}\n\
+             {{- '<|im_start|>' + message.role + '\\n' -}}\n\
+             {%- if message.role == 'assistant' -%}\n\
+             {%- generation -%}\n\
+             {{- message.content -}}\n\
+             {{- '<|im_end|>\\n' -}}\n\
+             {%- endgeneration -%}\n\
+             {%- else -%}\n\
+             {{- message.content + '<|im_end|>\\n' -}}\n\
+             {%- endif -%}\n\
+             {%- endfor -%}\n\
+             {{- '<|im_start|>assistant\\n' -}}";
+        let plain = marked
+            .replace("{%- generation -%}", "")
+            .replace("{%- endgeneration -%}", "");
+        for options in [serde_json::Map::new(), {
+            let mut map = serde_json::Map::new();
+            map.insert("enable_thinking".into(), false.into());
+            map
+        }] {
+            assert_eq!(
+                template_tokenizer(marked)
+                    .apply_chat_template_with_options(&messages, &options)
+                    .unwrap(),
+                template_tokenizer(&plain)
+                    .apply_chat_template_with_options(&messages, &options)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            template_tokenizer(marked)
+                .apply_chat_template_with_options(&messages, &serde_json::Map::new())
+                .unwrap(),
+            "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\nhi<|im_end|>\n\
+             <|im_start|>assistant\n",
+        );
+    }
+
+    /// The rewrite is what makes a marker template render: minijinja alone rejects it. An
+    /// unknown statement of any other name is left alone and still fails to parse.
+    #[test]
+    fn generation_markers_parse_while_other_unknown_statements_still_fail() {
+        let messages = [ChatMessage::user("hello")];
+        let tagged = "{% generation %}{{ messages[0].content }}{% endgeneration %}";
+        let upstream = Environment::new()
+            .render_str(tagged, serde_json::json!({"messages": messages}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            upstream.contains("unknown statement generation"),
+            "minijinja 2.24 is expected to reject the marker itself, got: {upstream}"
+        );
+        assert_eq!(
+            template_tokenizer(tagged)
+                .apply_chat_template_with_options(&messages, &serde_json::Map::new())
+                .unwrap(),
+            "hello",
+        );
+        for unknown in [
+            "{% generations %}{{ messages[0].content }}",
+            "{% generation_index %}{{ messages[0].content }}",
+            "{% generation_ %}{{ messages[0].content }}",
+        ] {
+            let error = template_tokenizer(unknown)
+                .apply_chat_template_with_options(&messages, &serde_json::Map::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("unknown statement"),
+                "{unknown} should still be a parse error, got: {error}"
+            );
+        }
+    }
+
+    /// The keyword is rewritten only in tag position, and only as a whole word.
+    #[test]
+    fn generation_marker_rewrite_leaves_everything_else_untouched() {
+        let untouched = [
+            "generation",
+            "{{ generation }}",
+            "{{ '{% generation %}' }}",
+            "{% set generation = 1 %}{{ generation }}",
+            "{%- if generation -%}x{%- endif -%}",
+            "{# generation #}",
+            "{% for generation in items %}{% endfor %}",
+        ];
+        for template in untouched {
+            assert_eq!(neutralize_generation_markers(template), template, "{template}");
+        }
+        assert_eq!(
+            neutralize_generation_markers("a{% generation %}b{%- endgeneration -%}c"),
+            "a{# generation #}b{#- endgeneration -#}c",
         );
     }
 

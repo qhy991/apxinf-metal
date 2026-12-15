@@ -1,6 +1,7 @@
 //! LLM model architectures and abstractions.
 
 mod accelerator;
+pub mod asr_trait;
 pub mod auto;
 pub mod builtin;
 pub mod cuda_cosmos_policy;
@@ -24,21 +25,27 @@ pub mod image;
 pub mod vision_preprocess;
 pub mod llama;
 pub mod llm_trait;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
 pub mod metal_clef;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
 pub mod metal_d3;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
 pub mod metal_minicpm5;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+pub mod metal_lfm3;
+#[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+pub mod metal_minicpm5_moe;
+#[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
 pub mod metal_qwen3;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen4;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen_image;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
 pub mod metal_qwen3_tts;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+pub mod metal_whisper;
+#[cfg(all(feature = "mlx", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
 mod mlx_decode;
 pub mod pi05;
 pub mod pi0fast;
@@ -67,6 +74,7 @@ pub use decision::{
     SchemaDecisionRuntime, SchemaDecisionScore,
 };
 pub use debug::{DebugCapture, DebugConfig};
+pub use asr_trait::{AsrContract, AsrRequest, AsrTrait, Transcript};
 pub use image::{GeneratedImage, ImageRequest, ImageRuntime};
 pub use video::{GeneratedVideo, VideoRequest, VideoRuntime};
 pub use tts_trait::{
