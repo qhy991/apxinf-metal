@@ -14,6 +14,10 @@ use apxinf_mlx::fusions::PackedResidualRmsNorm;
 use apxinf_mlx::{Array, Compiled, MlxBackend, MlxDType};
 use std::{collections::HashMap, rc::Rc};
 
+#[path = "prefill_rolling.rs"]
+mod prefill_rolling;
+use prefill_rolling::PrefillMode;
+
 struct LocalMath {
     norm: Compiled,
     rope: Compiled,
@@ -140,6 +144,7 @@ pub struct MiniCpm5 {
     swiglu: Compiled,
     step: Option<Compiled>,
     attention_policy: DecodeAttentionPolicy,
+    prefill_mode: PrefillMode,
     prepared: Option<PreparedRequest>,
     retained_preparation: bool,
     states: Vec<Array>,
@@ -237,6 +242,8 @@ impl MiniCpm5 {
     ) -> Result<Self> {
         config.validate()?;
         let prefill_chunk = PrefillChunk::from_env()?;
+        let prefill_mode = PrefillMode::from_env()?;
+        prefill_mode.validate_static(variant, prefill_chunk)?;
         let stream = backend.stream();
         let epsilon = Array::scalar(stream, config.rms_norm_eps, MlxDType::F32)?;
         let (cos, sin) = math::tables(stream, 256)?;
@@ -247,7 +254,15 @@ impl MiniCpm5 {
             std::env::var_os("APXINF_MINICPM5_EXACT_ATTN").as_deref(),
         );
         #[cfg(feature = "coreml")]
-        let ane = ane_programs(stream, &weights.layers)?;
+        let ane = if prefill_mode == PrefillMode::Gpu {
+            (0..weights.layers.len()).map(|_| None).collect()
+        } else {
+            ane_programs(stream, &weights.layers)?
+        };
+        #[cfg(feature = "coreml")]
+        prefill_mode.validate_ane_programs(&ane)?;
+        #[cfg(not(feature = "coreml"))]
+        prefill_mode.validate_without_coreml()?;
         Ok(Self {
             backend,
             weights: Rc::new(weights),
@@ -261,6 +276,7 @@ impl MiniCpm5 {
             swiglu,
             step: None,
             attention_policy,
+            prefill_mode,
             prepared: None,
             retained_preparation: false,
             states: Vec::new(),
@@ -341,6 +357,7 @@ impl MiniCpm5 {
                     PrefillChunk::Tokens512
                 }),
         )?;
+        self.prefill_mode.validate_plan(prefill)?;
         let lengths = prefill.required_rows();
         for &rows in &lengths {
             if let Some(local) = &self.local {
@@ -619,7 +636,10 @@ impl MiniCpm5 {
             // Prefill only: a single-token decode stays on the GPU because the
             // Neural Engine is a batch device and the host round trip dominates.
             #[cfg(feature = "coreml")]
-            let mlp = match (rows > 1, self.ane.get(i).and_then(Option::as_ref)) {
+            let mlp = match (
+                rows > 1 && self.prefill_mode.allows_ane_serial(),
+                self.ane.get(i).and_then(Option::as_ref),
+            ) {
                 (true, Some(ane)) => {
                     let packed = super::ane::AneMlp::tiles(&n)?;
                     ane.predict(self.backend.stream(), &packed, rows)?
@@ -999,6 +1019,25 @@ impl LlmTrait for MiniCpm5 {
         }
         if !boundary(GenerationBoundary::PrefillStart)? { return Ok(None); }
         let plan = self.prepared.as_ref().unwrap().prefill;
+        if self.prefill_mode == PrefillMode::RollingK2 {
+            if let Some(failure) = &self.failure {
+                return Err(Error::Other(format!(
+                    "MiniCPM state invalid: {failure}; reset and prepare again"
+                )));
+            }
+            let result = prefill_rolling::run(self, input.token_ids, plan, boundary);
+            if let Err(error) = &result {
+                self.failure = Some(error.to_string());
+            }
+            return result.and_then(|logits| {
+                logits
+                    .map(|logits| {
+                        self.backend
+                            .from_array(logits.reshape(&[1, self.vocab_size()])?)
+                    })
+                    .transpose()
+            });
+        }
         let mut logits = None;
         for range in plan.chunks() {
             let end = range.end;
