@@ -40,13 +40,14 @@ fn admit(options: &LoadOptions) -> Result<Option<Composition>> {
     let requested = match options.model_variant.as_deref() {
         None | Some("auto") => None,
         Some("reference") => Some(Composition::Reference),
+        Some("reference-prefix") => Some(Composition::ReferencePrefix),
         #[cfg(feature = "coreml")]
         Some("gpu-ane-columns") => Some(Composition::GpuAneColumns),
         #[cfg(feature = "coreml")]
         Some("gpu-ane-neurons") => Some(Composition::GpuAneNeurons),
         Some(_) => {
             return Err(Error::Contract(
-                "Clef MLX supports the auto and reference variants",
+                "Clef MLX supports auto, reference and reference-prefix",
             ))
         }
     };
@@ -115,6 +116,15 @@ pub fn load(
         .metal_caps()
         .map_or("", |caps| caps.architecture.as_str());
     let composition = select(requested, architecture);
+    if composition == Composition::ReferencePrefix
+        && !stream.metal_caps().is_some_and(|caps| {
+            caps.architecture == "applegpu_g16g" && caps.device_name == "Apple M4"
+        })
+    {
+        return Err(Error::Contract(
+            "Clef reference-prefix requires Apple M4 (applegpu_g16g)",
+        ));
+    }
     if requested.is_none() && composition == Composition::Reference {
         eprintln!(
             "Clef: no optimized composition is qualified on {architecture:?}; using the reference composition"
@@ -131,7 +141,7 @@ pub fn load(
 }
 
 impl ClefRunner {
-    fn score_schema(&self, schema: &DecisionSchema) -> Result<SchemaDecisionOutput> {
+    fn score_schema(&mut self, schema: &DecisionSchema) -> Result<SchemaDecisionOutput> {
         let encoded = encode::encode(&self.tokenizer, schema)?;
         let logits = self.network.logits(&encoded)?;
         self.network.stream().eval(&logits)?;
@@ -190,8 +200,11 @@ mod tests {
     #[test]
     fn admission_needs_no_device_or_checkpoint() {
         assert_eq!(admit(&LoadOptions::default()).unwrap(), None);
-        for (variant, composition) in [("auto", None), ("reference", Some(Composition::Reference))]
-        {
+        for (variant, composition) in [
+            ("auto", None),
+            ("reference", Some(Composition::Reference)),
+            ("reference-prefix", Some(Composition::ReferencePrefix)),
+        ] {
             let options = LoadOptions {
                 model_variant: Some(variant.into()),
                 ..LoadOptions::default()

@@ -1,9 +1,12 @@
 //! Checkpoint loading and canonical weight geometry, independent of session state.
 
 use super::config::{Qwen3Config, Variant};
-use apxinf_core::{DType, Device, Error, Result, Tensor};
+use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
+use apxinf_loader::safetensors::MappedTensor;
+use apxinf_mlx::fusions::{LosslessLinear, LosslessSwiGlu};
 use apxinf_mlx::{Array, MlxDType, Stream};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Private MLX affine packing, derived once from the canonical weight.
 struct Quantized {
@@ -22,9 +25,6 @@ impl Quantized {
             _ => 8,
         };
         let [packed, scales, biases] = hf_weight.quantize(64, bits)?;
-        hf_weight
-            .stream()
-            .eval(&[packed.clone(), scales.clone(), biases.clone()])?;
         Ok(Self {
             packed,
             scales,
@@ -115,18 +115,59 @@ pub(crate) struct LayerWeights {
 }
 
 enum Table {
-    Bf16 { embedding: Array, output: Array },
+    Bf16 {
+        embedding: Array,
+        output: Array,
+        packed: Option<Box<LosslessLinear>>,
+    },
     Quantized(Quantized),
+}
+
+pub(super) struct DenseProjections {
+    pub qkv: LosslessLinear,
+    pub output: LosslessLinear,
+    pub down: LosslessLinear,
+}
+
+pub(super) struct PackedBlock {
+    pub gate_up: LosslessSwiGlu,
+    pub dense: Option<DenseProjections>,
 }
 
 pub(crate) struct Weights {
     table: Table,
+    pub(super) packed: Option<Rc<PackedBlock>>,
     pub final_norm: Array,
     pub layers: Vec<LayerWeights>,
 }
 
+/// Both checkpoint sources lend their bytes for a single owned MLX upload.
+pub(super) trait HostWeight {
+    fn view(&self) -> Result<(&Shape, DType, &[u8])>;
+}
+
+impl HostWeight for Tensor {
+    fn view(&self) -> Result<(&Shape, DType, &[u8])> {
+        if self.device() != Device::Cpu {
+            return Err(Error::UnsupportedDevice(self.device()));
+        }
+        let bytes = self
+            .storage()
+            .as_cpu()
+            .ok_or_else(|| Error::Other("weight has no CPU storage".into()))?;
+        Ok((self.shape(), self.dtype(), bytes))
+    }
+}
+
+impl HostWeight for MappedTensor {
+    fn view(&self) -> Result<(&Shape, DType, &[u8])> {
+        let bytes = self.bytes().map_err(|e| Error::Other(e.to_string()))?;
+        Ok((self.shape(), self.dtype(), bytes))
+    }
+}
+
 fn take(
-    map: &mut HashMap<String, Tensor>,
+    map: &mut HashMap<String, impl HostWeight>,
     name: &str,
     shape: &[usize],
     stream: &Stream,
@@ -134,30 +175,24 @@ fn take(
     let tensor = map
         .remove(name)
         .ok_or_else(|| Error::Other(format!("Qwen3 missing weight `{name}`")))?;
-    if tensor.shape().dims() != shape {
+    let (actual, dtype, bytes) = tensor.view()?;
+    if actual.dims() != shape {
         return Err(Error::ShapeMismatch {
             expected: format!("{name} {shape:?}"),
-            got: format!("{:?}", tensor.shape()),
+            got: format!("{actual:?}"),
         });
     }
-    if tensor.device() != Device::Cpu {
-        return Err(Error::UnsupportedDevice(tensor.device()));
-    }
-    if tensor.dtype() != DType::BF16 {
+    if dtype != DType::BF16 {
         return Err(Error::UnsupportedDType {
-            got: tensor.dtype(),
+            got: dtype,
             allowed: "Qwen3 checkpoint BF16",
         });
     }
-    let bytes = tensor
-        .storage()
-        .as_cpu()
-        .ok_or_else(|| Error::Other("weight has no CPU storage".into()))?;
     Array::from_bytes(stream, shape, MlxDType::BF16, bytes)
 }
 
 fn linear(
-    map: &mut HashMap<String, Tensor>,
+    map: &mut HashMap<String, impl HostWeight>,
     name: &str,
     input: usize,
     output: usize,
@@ -169,9 +204,9 @@ fn linear(
 }
 
 impl Weights {
-    pub fn load(
+    pub(super) fn load(
         config: &Qwen3Config,
-        mut map: HashMap<String, Tensor>,
+        mut map: HashMap<String, impl HostWeight>,
         stream: &Stream,
         variant: Variant,
     ) -> Result<Self> {
@@ -179,11 +214,17 @@ impl Weights {
         let q = config.num_attention_heads * config.head_dim;
         let kv = config.num_key_value_heads * config.head_dim;
         let mixed = variant == Variant::MixedW8;
-        let norm_dtype = if variant == Variant::Bf16Compiled {
+        let norm_dtype = if variant.compiled_block() {
             MlxDType::BF16
         } else {
             MlxDType::F32
         };
+        let lossless = variant.lossless();
+        let full = variant == Variant::Bf16LosslessFull;
+        let mut qkv = Vec::new();
+        let mut output = Vec::new();
+        let mut down = Vec::new();
+        let mut pairs = Vec::new();
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
             let p = format!("model.layers.{i}");
@@ -209,15 +250,14 @@ impl Weights {
                 let fused =
                     Array::concat(&[&gate.transpose(&[1, 0])?, &up.transpose(&[1, 0])?], 0)?
                         .transpose(&[1, 0])?;
-                // Quantized and BF16 fused weights own their storage; the two
-                // original halves can be released after materialization.
-                let linear = Linear::new(fused, true)?;
-                stream.eval(&linear.arrays())?;
-                GateUp::Fused(linear)
+                GateUp::Fused(Linear::new(fused, true)?)
             } else {
+                if lossless {
+                    pairs.push((gate.transpose(&[1, 0])?, up.transpose(&[1, 0])?));
+                }
                 GateUp::Separate { gate, up }
             };
-            let layer = LayerWeights {
+            let mut layer = LayerWeights {
                 input_norm,
                 q_norm,
                 k_norm,
@@ -229,6 +269,26 @@ impl Weights {
                 gate_up,
                 down: Linear::new(proj("mlp.down_proj", config.intermediate_size, h)?, mixed)?,
             };
+            if full {
+                // Materialize one [Q+K+V, H] buffer. Prefill keeps three
+                // transposed views and the packed fallback sees the same rows.
+                let joined = Array::concat(
+                    &[
+                        &layer.q.canonical.transpose(&[1, 0])?,
+                        &layer.k.canonical.transpose(&[1, 0])?,
+                        &layer.v.canonical.transpose(&[1, 0])?,
+                    ],
+                    0,
+                )?;
+                let view = |a, b| joined.slice_axis(0, a, b)?.transpose(&[1, 0]);
+                layer.q.canonical = view(0, q)?;
+                layer.k.canonical = view(q, q + kv)?;
+                layer.v.canonical = view(q + kv, q + 2 * kv)?;
+                qkv.push(joined);
+                output.push(layer.o.canonical.transpose(&[1, 0])?);
+                down.push(layer.down.canonical.transpose(&[1, 0])?);
+            }
+            // Materialize all projection packs together before loading the next layer.
             stream.eval(&layer.arrays())?;
             layers.push(layer);
         }
@@ -238,10 +298,7 @@ impl Weights {
                 let embed = map
                     .get("model.embed_tokens.weight")
                     .ok_or_else(|| Error::Other("missing tied embedding".into()))?;
-                if head.shape() != embed.shape()
-                    || head.dtype() != embed.dtype()
-                    || head.storage().as_cpu() != embed.storage().as_cpu()
-                {
+                if head.view()? != embed.view()? {
                     return Err(Error::Other(
                         "Qwen3 tied lm_head differs from embedding checkpoint bytes".into(),
                     ));
@@ -260,8 +317,10 @@ impl Weights {
                     "mixed-w8 requires the tied embedding/head table".into(),
                 ));
             }
-            // No BF16 table remains resident: both consumers use this same pack.
-            Table::Quantized(Quantized::new(&embedding)?)
+            let table = Quantized::new(&embedding)?;
+            stream.eval(&table.arrays())?;
+            drop(embedding);
+            Table::Quantized(table)
         } else {
             let output = if config.tie_word_embeddings {
                 embedding.transpose(&[1, 0])?
@@ -269,7 +328,16 @@ impl Weights {
                 linear(&mut map, "lm_head.weight", h, config.vocab_size, stream)?
             };
             stream.eval(&[embedding.clone(), output.clone()])?;
-            Table::Bf16 { embedding, output }
+            let packed = if lossless {
+                Some(Box::new(LosslessLinear::prepare(stream, &embedding)?))
+            } else {
+                None
+            };
+            Table::Bf16 {
+                embedding,
+                output,
+                packed,
+            }
         };
         let final_norm = take(&mut map, "model.norm.weight", &[h], stream)?.cast(norm_dtype)?;
         // An unexpected tensor can indicate a biased, hybrid or quantized model.
@@ -283,11 +351,61 @@ impl Weights {
             )));
         }
         stream.eval(&[final_norm.clone()])?;
+        let packed = if lossless {
+            let dense = if full {
+                Some(DenseProjections {
+                    qkv: LosslessLinear::prepare_many(stream, &qkv)?,
+                    output: LosslessLinear::prepare_many(stream, &output)?,
+                    down: LosslessLinear::prepare_many(stream, &down)?,
+                })
+            } else {
+                None
+            };
+            Some(Rc::new(PackedBlock {
+                gate_up: LosslessSwiGlu::prepare(stream, &pairs)?,
+                dense,
+            }))
+        } else {
+            None
+        };
         Ok(Self {
             table,
+            packed,
             final_norm,
             layers,
         })
+    }
+
+    pub fn block_arrays(&self, index: usize) -> Result<Vec<Array>> {
+        let layer = &self.layers[index];
+        let mut args = vec![
+            layer.input_norm.clone(),
+            layer.q_norm.clone(),
+            layer.k_norm.clone(),
+            layer.post_norm.clone(),
+        ];
+        let dense = self.packed.as_ref().and_then(|p| p.dense.as_ref());
+        if let Some(p) = dense {
+            args.extend_from_slice(p.qkv.operands(index)?);
+            args.extend_from_slice(p.output.operands(index)?);
+        } else {
+            args.extend([&layer.q, &layer.k, &layer.v, &layer.o].map(|m| m.canonical.clone()));
+        }
+        match (&self.packed, &layer.gate_up) {
+            (Some(p), _) => args.extend_from_slice(p.gate_up.operands(index)?),
+            (None, GateUp::Separate { gate, up }) => args.extend([gate.clone(), up.clone()]),
+            _ => {
+                return Err(Error::Contract(
+                    "W8 has no inherited compiled decoder block",
+                ))
+            }
+        }
+        if let Some(p) = dense {
+            args.extend_from_slice(p.down.operands(index)?);
+        } else {
+            args.push(layer.down.canonical.clone());
+        }
+        Ok(args)
     }
 
     pub fn embed(&self, ids: &Array) -> Result<Array> {
@@ -299,6 +417,9 @@ impl Weights {
 
     pub fn project(&self, x: &Array) -> Result<Array> {
         match &self.table {
+            Table::Bf16 {
+                packed: Some(head), ..
+            } if matches!(x.shape(), [1, 1, _]) => head.call(x),
             Table::Bf16 { output, .. } => x.matmul(output),
             Table::Quantized(table) => table.project(x),
         }
@@ -321,27 +442,6 @@ impl LayerWeights {
             GateUp::Fused(projection) => arrays.extend(projection.arrays()),
         }
         arrays
-    }
-
-    pub fn block_arrays(&self) -> Result<Vec<Array>> {
-        let GateUp::Separate { gate, up } = &self.gate_up else {
-            return Err(Error::Other(
-                "W8 has no inherited compiled decoder block".into(),
-            ));
-        };
-        Ok(vec![
-            self.input_norm.clone(),
-            self.q_norm.clone(),
-            self.k_norm.clone(),
-            self.post_norm.clone(),
-            self.q.canonical.clone(),
-            self.k.canonical.clone(),
-            self.v.canonical.clone(),
-            self.o.canonical.clone(),
-            gate.clone(),
-            up.clone(),
-            self.down.canonical.clone(),
-        ])
     }
 
     pub fn gate_up(&self, x: &Array) -> Result<(Array, Array)> {

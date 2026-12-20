@@ -120,8 +120,10 @@ Metal; Qwen3 checkpoint detection still works.
 | Family selection | Profile admitted by current code | Actual prepared execution |
 | --- | --- | --- |
 | Qwen3 `bf16-public` | Qwen3-0.6B BF16, B1, up to 40960 total positions | Ordered device composition; source public SwiGLU remains locally compiled |
-| Qwen3 `bf16-compiled` (default) | Same profile | Local norm/RoPE compilation plus explicit-state B1/L1 decoder blocks after prefix state exists; no whole-step callable |
-| Qwen3 `mixed-w8` | Same profile; affine W8/group 64 | Transformer projections use W8 at M1 and BF16 for larger M; fused gate/up; the tied input/output table is packed at every M; local norm/RoPE and fixed Q/K norm-to-RoPE Metal fusion; no BF16 decoder-block callable |
+| Qwen3 `bf16-compiled` | Same profile | Local norm/RoPE compilation plus explicit-state B1/L1 decoder blocks after prefix state exists; no whole-step callable |
+| Qwen3 [`bf16-lossless`](../crates/apxinf-model/src/metal_qwen3/README.md#packed-bf16-decode-on-apple-m4) | Same BF16 checkpoint on Apple M4 (`applegpu_g16g`) | Compiled BF16 block with packed gate/up and single-row output projections |
+| Qwen3 [`bf16-lossless-full`](../crates/apxinf-model/src/metal_qwen3/README.md#packed-bf16-decode-on-apple-m4) | Same BF16 checkpoint on Apple M4 (`applegpu_g16g`) | Extends `bf16-lossless` to joined QKV, attention output and FFN down for 379.97 MiB more packed storage |
+| Qwen3 `mixed-w8` (default) | Same profile; affine W8/group 64 | Transformer projections use W8 at M1 and BF16 for larger M; fused gate/up; the tied input/output table is packed at every M; local norm/RoPE and fixed Q/K norm-to-RoPE Metal fusion; no BF16 decoder-block callable |
 | MiniCPM5 `bf16-public` | Official 2B BF16 geometry, B1, up to 65792 total positions, including 65536 prompt + 256 output | Ordered device composition; source public SwiGLU remains locally compiled |
 | MiniCPM5 `bf16-compiled` (default) | Same profile | Local norm/RoPE and complete decode-step compilation, including the packed residual/RMSNorm kernel |
 | MiniCPM5 `dspark` | Same target plus the pinned official BF16 drafter; 1–256 output tokens within a separate 4096-total-position limit | Compiled five-layer draft and sequential Markov-head proposal chain, plus compiled target verification for up to eight rows; explicit accept/trim/pending-token schedule |
@@ -255,6 +257,38 @@ The decision CLI sets its process allocator cache limit before loading.
 Library callers retain ownership of their process policy through
 `apxinf_mlx::set_cache_limit`; loading Clef does not change that limit.
 
+### Reuse Clef state on Apple M4
+
+For a series of different questions about the same material, request
+`LoadOptions.model_variant = Some("reference-prefix".into())` when loading
+Clef and call `decide_schema` on the same model instance. This variant requires
+Apple M4 (`applegpu_g16g`). The default and `reference` retain no prior input.
+For the Decision Index runner, choose a fresh result path for each variant.
+An existing file resumes by run ID and skips completed requests.
+
+```sh
+cargo run --locked --release --features mlx -p apxinf-model \
+  --example clef_decision_index -- "$MODEL" rows.jsonl results-prefix.jsonl reference-prefix
+```
+
+Only enable reuse for requests allowed to share state. The model retains one
+snapshot through the last complete 512-token block preceding the questions.
+Short states or tails below 65 tokens use the full forward pass. A hit requires
+identical prefix IDs, prefix length and the same reduction order for the narrow
+Q4 projections. The remaining state, questions and full joint head run each time.
+Dropping the model releases the snapshot. It retains 49.125 MiB of convolution
+history and recurrent state, plus 40 KiB per prefix token for attention and
+hidden rows (69.125 MiB total at 512 tokens, excluding host IDs).
+
+The pinned MLX 0.32.3 Metal affine GEMM partitions K using the number of
+32-by-32 output tiles. Splitting a prompt can therefore change the logits.
+The two 32-column gates use the full prompt's row bucket. The 1024-column
+K/V projections use at least 257 rows on a hit. Padding applies only to these
+projections and is removed before any sequence operation. Recheck raw logits
+on the target checkpoint after changing MLX or the projection geometry.
+
+### Core ML and callable preparation
+
 With `coreml`, Clef checks its selected fixed input/output profile before
 compilation and matches the inspected expected plan to the generated source
 graph. Typed literals and bounded weight blobs establish static dependencies;
@@ -329,10 +363,18 @@ covers the latter property on supported CI hosts.
 The existing Python `ModelRunner` stays `#[pyclass(unsendable)]`; no wrapper
 introduces an unsafe thread-transfer guarantee.
 
-Because `Backend` also implements `SamplingBackend`, the MLX backend must
-provide the supported categorical sampler on device. A greedy initial profile
-may read back only the selected token scalar; unsupported penalties, random
-sampling or normal generation must fail rather than run a hidden CPU path.
+`SamplingBackend::create_token_sampler` on MLX provides device greedy
+selection. It reads back one scalar. Unsupported penalties, random draws and
+normal generation still fail on this interface.
+
+For [Qwen3](../crates/apxinf-model/src/metal_qwen3/README.md), `--sample` or
+`LoadedModel::generate_streaming_with_host_sampling` requests explicit CPU
+sampling. The model supplies a sampler through `LlmTrait::create_host_sampler`.
+Models without this capability reject random draws before prefill. Temperature
+zero uses the model's usual generation schedule. `MlxBackend::host_sampler`
+reads just the requested row. Core ranks finite adjusted logits, retaining at
+most 2k candidates for bounded top-k and sorting them before nucleus sampling.
+Without a top-k limit the CPU sampler still orders the full vocabulary.
 
 Ordinary same-process Rust calls may construct a lazy MLX expression. They must
 not convert intermediate arrays to host values or evaluate each primitive.

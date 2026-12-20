@@ -110,12 +110,13 @@ pub enum MlxDType {
     I32 = 3,
     U32 = 4,
     Bool = 5,
+    U8 = 6,
 }
 impl MlxDType {
     pub fn size_in_bytes(self) -> usize {
         match self {
             Self::F16 | Self::BF16 => 2,
-            Self::Bool => 1,
+            Self::Bool | Self::U8 => 1,
             _ => 4,
         }
     }
@@ -127,6 +128,7 @@ impl MlxDType {
             3 => Ok(Self::I32),
             4 => Ok(Self::U32),
             5 => Ok(Self::Bool),
+            6 => Ok(Self::U8),
             _ => Err(error("invalid native dtype")),
         }
     }

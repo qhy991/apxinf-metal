@@ -7,6 +7,7 @@ pub use crate::gdn_fused_prep::GdnFusedPrep;
 pub use crate::half_split_rope::HalfSplitRope;
 pub use crate::interleaved_qk_norm_rope::InterleavedQkNormRope;
 pub use crate::layer_norm_modulate::{GatedResidualLayerNormModulate, LayerNormModulate};
+pub use crate::lossless_swiglu::{LosslessLinear, LosslessSwiGlu};
 pub use crate::mpp_epilogues::{
     MppGemmDecodeQ4Rows, MppGemmGatedResidual, MppGemmHeadRmsRope, MppGemmHeadsWithPrefix,
     MppGemmSwigluPairs,

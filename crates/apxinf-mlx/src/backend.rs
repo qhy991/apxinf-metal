@@ -66,6 +66,22 @@ impl MlxBackend {
     pub fn stream(&self) -> &Stream {
         &self.stream
     }
+    /// Adapt a caller-selected CPU sampler to MLX logits. Each draw reads one
+    /// row in its original precision. Device-only sampling stays independent.
+    pub fn host_sampler<'a>(&self, cpu: Box<dyn TokenSampler + 'a>) -> impl TokenSampler + 'a {
+        HostSampler {
+            backend: self.clone(),
+            cpu,
+        }
+    }
+
+    fn logits_row(&self, logits: NextTokenLogits<'_>) -> Result<Array> {
+        let vocab = logits.vocab_size();
+        self.array(logits.tensor())?
+            .reshape(&[logits.tensor().numel() / vocab, vocab])?
+            .slice_axis(0, logits.row_index(), logits.row_index() + 1)
+    }
+
     pub fn from_array(&self, array: Array) -> Result<Tensor> {
         if !self.stream.same(array.stream()) {
             return Err(err("MLX result belongs to another backend stream"));
@@ -479,6 +495,36 @@ impl SamplingBackend for MlxBackend {
         Err(Error::UnsupportedOp("MLX normal generator"))
     }
 }
+struct HostSampler<'a> {
+    backend: MlxBackend,
+    cpu: Box<dyn TokenSampler + 'a>,
+}
+
+impl TokenSampler for HostSampler<'_> {
+    fn spec(&self) -> TokenSamplingSpec {
+        self.cpu.spec()
+    }
+
+    fn begin(&mut self, init: TokenSamplingInit<'_>) -> Result<()> {
+        self.cpu.begin(init)
+    }
+
+    fn sample(&mut self, logits: NextTokenLogits<'_>) -> Result<TokenSample> {
+        let vocab = self.spec().vocab_size;
+        if logits.vocab_size() != vocab {
+            return Err(err("sampler vocabulary mismatch"));
+        }
+        let row = self.backend.logits_row(logits)?;
+        let host = Tensor::from_raw(
+            Shape::new(vec![vocab]),
+            logits.tensor().dtype(),
+            Device::Cpu,
+            row.to_bytes()?,
+        )?;
+        self.cpu.sample(NextTokenLogits::last(&host, vocab)?)
+    }
+}
+
 struct Greedy {
     backend: MlxBackend,
     spec: TokenSamplingSpec,
@@ -522,15 +568,7 @@ impl TokenSampler for Greedy {
         if logits.vocab_size() != self.spec.vocab_size {
             return Err(err("sampler vocabulary mismatch"));
         }
-        let a = self
-            .backend
-            .array(logits.tensor())?
-            .reshape(&[
-                logits.tensor().numel() / self.spec.vocab_size,
-                self.spec.vocab_size,
-            ])?
-            .slice_axis(0, logits.row_index(), logits.row_index() + 1)?
-            .cast(MlxDType::F32)?;
+        let a = self.backend.logits_row(logits)?.cast(MlxDType::F32)?;
         // Match core NaN/+inf/-inf normalization; argmax resolves ties to first.
         let token = greedy_token(&a)?;
         self.remaining = Some(remaining - 1);

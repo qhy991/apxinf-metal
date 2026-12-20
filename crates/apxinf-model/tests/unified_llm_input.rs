@@ -69,6 +69,26 @@ impl LlmTrait for TextOnlyModel {
     }
 }
 
+#[test]
+fn host_sampling_requires_family_support_and_keeps_zero_temperature_greedy() {
+    let mut model = LoadedModel::text(Box::new(TextOnlyModel::default()));
+    let input = LlmInput::text(&[0, 1]);
+    let mut options = GenerationOptions {
+        max_new_tokens: Some(2),
+        sampling_mode: Some(SamplingMode::Random),
+        ..Default::default()
+    };
+    assert!(matches!(
+        model.generate_streaming_with_host_sampling(input, &options, |_| panic!("unexpected token")),
+        Err(Error::UnsupportedOp(_))
+    ));
+    options.temperature = Some(0.0);
+    let generated = model
+        .generate_streaming_with_host_sampling(input, &options, |_| {})
+        .unwrap();
+    assert_eq!(generated.token_ids(), vec![2, 3]);
+}
+
 struct SuppliedSampler {
     spec: TokenSamplingSpec,
     tokens: Vec<u32>,

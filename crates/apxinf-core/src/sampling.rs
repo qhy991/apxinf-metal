@@ -300,6 +300,63 @@ pub(crate) fn adjusted_logit(mut value: f32, occurrences: u32, penalties: TokenP
     value
 }
 
+// Retain only the best k from each batch of 2k. The kth score can only
+// improve. A later equal score also loses the token-ID tie break.
+fn ranked_logits(logits: &[f32], top_k: Option<usize>) -> Vec<(u32, f32)> {
+    let k = top_k.unwrap_or(logits.len());
+    let order = |(i, x): &(u32, f32), (j, y): &(u32, f32)| y.total_cmp(x).then_with(|| i.cmp(j));
+    let batch = k.saturating_mul(2);
+    let mut ranked = Vec::with_capacity(batch.min(logits.len()));
+    let mut cutoff = f32::NEG_INFINITY;
+    for (id, &value) in logits.iter().enumerate() {
+        if !value.is_finite() || !value.total_cmp(&cutoff).is_gt() {
+            continue;
+        }
+        ranked.push((id as u32, value));
+        if ranked.len() == batch {
+            let (_, kth, _) = ranked.select_nth_unstable_by(k - 1, order);
+            cutoff = kth.1;
+            ranked.truncate(k);
+        }
+    }
+    ranked.sort_unstable_by(order);
+    ranked.truncate(k);
+    ranked
+}
+
+const BF16_BINS: usize = u16::MAX as usize + 1;
+
+fn ranked_bf16(logits: &[bf16]) -> Vec<(u32, f32)> {
+    let mut offsets = vec![0u32; BF16_BINS];
+    for value in logits {
+        offsets[value.to_bits() as usize] += 1;
+    }
+
+    // Descending total_cmp order visits +0 before -0. Include +inf, which
+    // adjusted_logit maps to f32::MAX, but leave out NaNs and -inf.
+    let positive = (0..=bf16::INFINITY.to_bits()).rev();
+    let negative = bf16::NEG_ZERO.to_bits()..bf16::NEG_INFINITY.to_bits();
+    let mut total = 0;
+    for bits in positive.chain(negative) {
+        let count = &mut offsets[bits as usize];
+        let start = total;
+        total += *count;
+        *count = start;
+    }
+
+    // Scatter in ascending token ID order to preserve ties at the top-p cutoff.
+    let mut ranked = vec![(0, 0.0); total as usize];
+    for (id, value) in logits.iter().enumerate() {
+        let score = adjusted_logit(value.to_f32(), 0, TokenPenalties::default());
+        if score.is_finite() {
+            let next = &mut offsets[value.to_bits() as usize];
+            ranked[*next as usize] = (id as u32, score);
+            *next += 1;
+        }
+    }
+    ranked
+}
+
 pub(crate) struct CpuTokenSampler {
     spec: TokenSamplingSpec,
     counts: Vec<u32>,
@@ -321,19 +378,6 @@ impl CpuTokenSampler {
     }
 
     fn adjusted_row(&self, logits: NextTokenLogits<'_>) -> Result<Vec<f32>> {
-        if logits.vocab_size() != self.spec.vocab_size {
-            return Err(Error::Other(format!(
-                "sampler vocabulary is {}, logits vocabulary is {}",
-                self.spec.vocab_size,
-                logits.vocab_size()
-            )));
-        }
-        if logits.tensor().device() != Device::Cpu {
-            return Err(Error::DeviceMismatch {
-                expected: Device::Cpu,
-                got: logits.tensor().device(),
-            });
-        }
         let data = logits.tensor().to_f32_vec()?;
         let start = logits.row_offset();
         let penalties = self.params.as_ref().expect("sampler initialized").penalties;
@@ -371,23 +415,26 @@ impl CpuTokenSampler {
 
     fn random(
         &self,
-        logits: &[f32],
+        logits: NextTokenLogits<'_>,
         temperature: f32,
         top_k: Option<usize>,
         top_p: f32,
         return_logprob: bool,
     ) -> Result<TokenSample> {
-        let mut ranked = logits
-            .iter()
-            .enumerate()
-            .filter_map(|(token_id, &value)| value.is_finite().then_some((token_id as u32, value)))
-            .collect::<Vec<_>>();
-        ranked.sort_by(|(left_id, left), (right_id, right)| {
-            right.total_cmp(left).then_with(|| left_id.cmp(right_id))
-        });
-        if let Some(top_k) = top_k {
-            ranked.truncate(top_k);
-        }
+        let penalties = self.params.as_ref().expect("sampler initialized").penalties;
+        // A negative-zero penalty can change the rank of a seen -0.0.
+        let ranked = if top_k.is_none()
+            && logits.tensor().dtype() == DType::BF16
+            && logits.vocab_size() >= BF16_BINS
+            && penalties.repetition == 1.0
+            && penalties.frequency.to_bits() == 0
+            && penalties.presence.to_bits() == 0
+        {
+            let start = logits.row_offset();
+            ranked_bf16(&logits.tensor().as_bf16()?[start..start + logits.vocab_size()])
+        } else {
+            ranked_logits(&self.adjusted_row(logits)?, top_k)
+        };
         let max = ranked
             .first()
             .map(|(_, value)| *value)
@@ -479,15 +526,29 @@ impl TokenSampler for CpuTokenSampler {
         }
         let mut next_rng = self.rng;
         next_rng.advance()?;
-        let row = self.adjusted_row(logits)?;
+        if logits.vocab_size() != self.spec.vocab_size {
+            return Err(Error::Other(format!(
+                "sampler vocabulary is {}, logits vocabulary is {}",
+                self.spec.vocab_size,
+                logits.vocab_size()
+            )));
+        }
+        if logits.tensor().device() != Device::Cpu {
+            return Err(Error::DeviceMismatch {
+                expected: Device::Cpu,
+                got: logits.tensor().device(),
+            });
+        }
         let params = self.params.as_ref().expect("sampler initialized");
         let sample = match params.selection {
-            TokenSelection::Greedy => self.greedy(&row, params.return_logprob)?,
+            TokenSelection::Greedy => {
+                self.greedy(&self.adjusted_row(logits)?, params.return_logprob)?
+            }
             TokenSelection::Random {
                 temperature,
                 top_k,
                 top_p,
-            } => self.random(&row, temperature, top_k, top_p, params.return_logprob)?,
+            } => self.random(logits, temperature, top_k, top_p, params.return_logprob)?,
         };
         self.counts[sample.token_id as usize] = self.counts[sample.token_id as usize]
             .checked_add(1)
@@ -856,6 +917,122 @@ mod tests {
             .unwrap();
         assert_eq!(sample.token_id, 0);
         assert_eq!(sample.logprob, Some(0.0));
+    }
+
+    #[test]
+    fn bounded_ranking_matches_full_sort_across_cutoffs() {
+        let mut row = (0..257)
+            .map(|i| ((i * 71) % 37) as f32 - 18.0)
+            .collect::<Vec<_>>();
+        row.extend([f32::NAN, f32::NEG_INFINITY, f32::MAX, -0.0, 0.0]);
+        for xs in [row.as_slice(), &[-0.0, -0.0, 0.0, 0.0], &[f32::NAN]] {
+            let mut expected = xs
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, x)| x.is_finite())
+                .map(|(id, x)| (id as u32, x))
+                .collect::<Vec<_>>();
+            // Stable sort preserves ascending ID for ties.
+            expected.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for k in 1..=xs.len() {
+                assert_eq!(
+                    ranked_logits(xs, Some(k)),
+                    expected[..k.min(expected.len())]
+                );
+            }
+            assert_eq!(ranked_logits(xs, None), expected);
+        }
+    }
+
+    #[test]
+    fn bf16_ranking_matches_full_sort_for_every_bit_pattern() {
+        let mut row: Vec<_> = (0..=u16::MAX).map(bf16::from_bits).collect();
+        row.extend([
+            bf16::INFINITY,
+            bf16::MAX,
+            bf16::ONE,
+            bf16::NEG_ZERO,
+            bf16::ZERO,
+        ]);
+        let adjusted: Vec<_> = row
+            .iter()
+            .map(|x| adjusted_logit(x.to_f32(), 0, TokenPenalties::default()))
+            .collect();
+        assert_eq!(ranked_bf16(&row), ranked_logits(&adjusted, None));
+    }
+
+    #[test]
+    fn bf16_nucleus_matches_seeded_f32_draws_on_selected_row() {
+        let n = BF16_BINS + 17;
+        let mut data = vec![bf16::NAN; n];
+        data.extend((0..n).map(|i| bf16::from_f32(((i * 13) % 251) as f32 / 16.0 - 8.0)));
+        let half = Tensor::from_bf16(vec![2, n], &data).unwrap();
+        let full = Tensor::from_f32(vec![2, n], &half.to_f32_vec().unwrap()).unwrap();
+        let draws = |tensor: &Tensor, top_p| {
+            let params = TokenSamplingParams {
+                selection: TokenSelection::Random {
+                    temperature: 0.6,
+                    top_k: None,
+                    top_p,
+                },
+                return_logprob: true,
+                ..Default::default()
+            };
+            let mut sampler = sampler(n, 5);
+            sampler
+                .begin(TokenSamplingInit {
+                    prompt_token_ids: &[4],
+                    params: &params,
+                    rng: RngKey::new(42, 1, 0),
+                })
+                .unwrap();
+            assert!(sampler
+                .sample(NextTokenLogits::row(tensor, 0, n).unwrap())
+                .is_err());
+            let logits = NextTokenLogits::row(tensor, 1, n).unwrap();
+            (0..4)
+                .map(|_| {
+                    let draw = sampler.sample(logits).unwrap();
+                    (draw.token_id, draw.logprob.unwrap().to_bits())
+                })
+                .collect::<Vec<_>>()
+        };
+        for top_p in [0.95, 1.0] {
+            assert_eq!(draws(&half, top_p), draws(&full, top_p));
+        }
+    }
+
+    #[test]
+    fn bf16_nucleus_respects_seen_token_penalties_and_signed_zero() {
+        let mut row = vec![bf16::NEG_INFINITY; BF16_BINS];
+        row[0] = bf16::NEG_ZERO;
+        row[1] = bf16::ZERO;
+        let tensor = Tensor::from_bf16(vec![BF16_BINS], &row).unwrap();
+        let mut sampler = sampler(BF16_BINS, 2);
+        for (frequency, expected_id) in [(0.0, 1), (-0.0, 0), (-1.0, 0)] {
+            let params = TokenSamplingParams {
+                selection: TokenSelection::Random {
+                    temperature: 1.0,
+                    top_k: None,
+                    top_p: 0.25,
+                },
+                penalties: TokenPenalties {
+                    frequency,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            sampler
+                .begin(TokenSamplingInit {
+                    prompt_token_ids: &[0],
+                    params: &params,
+                    rng: RngKey::default(),
+                })
+                .unwrap();
+            let logits = NextTokenLogits::last(&tensor, BF16_BINS).unwrap();
+            assert_eq!(sampler.sample(logits).unwrap().token_id, expected_id);
+        }
     }
 
     #[test]

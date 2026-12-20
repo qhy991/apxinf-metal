@@ -49,6 +49,12 @@ impl FileStorageBackend {
         })
     }
 
+    /// Borrow a range from this read-only mapping without copying its contents.
+    pub fn bytes(&self, offset: u64, len: usize) -> Result<&[u8], StorageError> {
+        let start = self.validate_range(offset, len)?;
+        Ok(&self.mmap[start..start + len])
+    }
+
     /// Best-effort OS page-cache advise for a byte range.
     #[cfg(unix)]
     fn advise_willneed(&self, start: usize, len: usize) {
@@ -114,8 +120,7 @@ impl StorageBackend for FileStorageBackend {
         if buffer.is_empty() {
             return Ok(0);
         }
-        let start = self.validate_range(offset, buffer.len())?;
-        buffer.copy_from_slice(&self.mmap[start..start + buffer.len()]);
+        buffer.copy_from_slice(self.bytes(offset, buffer.len())?);
         Ok(buffer.len())
     }
 

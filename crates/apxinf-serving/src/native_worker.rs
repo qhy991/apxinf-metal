@@ -1,8 +1,5 @@
 //! One native model owner with bounded command and control queues.
-use apxinf_core::{
-    CpuBackend, DType, Device, Error, NextTokenLogits, SamplingBackend, Tensor, TokenSample,
-    TokenSampler, TokenSamplingInit, TokenSamplingSpec,
-};
+use apxinf_core::{CpuBackend, DType, Device, Error, SamplingBackend, Tensor, TokenSamplingSpec};
 use apxinf_model::{
     generate_streaming_controlled_with_sampler, AutoModel, GenerationBoundary, GenerationOptions,
     GenerationRequest, LlmInput, LoadOptions, SamplingMode,
@@ -999,52 +996,6 @@ fn argmax_of(backend: &apxinf_mlx::MlxBackend, logits: &Tensor) -> Result<u32> {
     Ok(reduced.to_u32_scalar()?)
 }
 
-struct NativeSampler<'a> {
-    backend: apxinf_mlx::MlxBackend,
-    cpu: Box<dyn TokenSampler + 'a>,
-}
-
-impl NativeSampler<'_> {
-    fn new(backend: apxinf_mlx::MlxBackend, spec: TokenSamplingSpec) -> apxinf_core::Result<Self> {
-        Ok(Self {
-            backend,
-            cpu: CpuBackend.create_token_sampler(spec)?,
-        })
-    }
-}
-
-impl TokenSampler for NativeSampler<'_> {
-    fn spec(&self) -> TokenSamplingSpec {
-        self.cpu.spec()
-    }
-
-    fn begin(&mut self, init: TokenSamplingInit<'_>) -> apxinf_core::Result<()> {
-        self.cpu.begin(init)
-    }
-
-    fn sample(&mut self, logits: NextTokenLogits<'_>) -> apxinf_core::Result<TokenSample> {
-        let array = self.backend.array(logits.tensor())?;
-        let row = selected_logits_row(&array, logits.row_index(), logits.vocab_size())?;
-        self.cpu
-            .sample(NextTokenLogits::last(&row, logits.vocab_size())?)
-    }
-}
-
-fn selected_logits_row(
-    logits: &apxinf_mlx::Array,
-    row: usize,
-    vocab_size: usize,
-) -> apxinf_core::Result<Tensor> {
-    let selected = logits
-        .reshape(&[
-            logits.shape().iter().product::<usize>() / vocab_size,
-            vocab_size,
-        ])?
-        .slice_axis(0, row, row + 1)?
-        .cast(apxinf_mlx::MlxDType::F32)?;
-    Tensor::from_f32(vec![vocab_size], &selected.to_f32_vec()?)
-}
-
 fn generation_options(command: &Value, maximum: usize, eos: &[u32]) -> GenerationOptions {
     let mut options = GenerationOptions::greedy(maximum, None);
     options.eos_token_ids = Some(eos.to_vec());
@@ -1175,14 +1126,11 @@ fn submit(
                         vocab_size: tokenizer.vocab_size(),
                         max_sequence_len: args.max_context,
                     };
-                    let mut sampler = if bounded {
-                        NativeSampler {
-                            backend,
-                            cpu: Box::new(BoundedThinkingSampler::new(spec, tokenizer, eos)?),
-                        }
+                    let mut sampler = backend.host_sampler(if bounded {
+                        Box::new(BoundedThinkingSampler::new(spec, tokenizer, eos)?)
                     } else {
-                        NativeSampler::new(backend, spec)?
-                    };
+                        CpuBackend.create_token_sampler(spec)?
+                    });
                     generate_streaming_controlled_with_sampler(
                         text_model,
                         request,
@@ -1526,53 +1474,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn row_transfer_and_cpu_selection_use_only_the_selected_row() {
-        use apxinf_core::{RngKey, TokenSamplingParams, TokenSelection};
-        let stream = apxinf_mlx::Stream::cpu().unwrap();
-        let logits = apxinf_mlx::Array::from_f32(
-            &stream,
-            &[1, 2, 3],
-            &[1000.0, 0.0, 0.0, f32::NEG_INFINITY, 0.0, f32::NEG_INFINITY],
-        )
-        .unwrap();
-        let row = selected_logits_row(&logits, 1, 3).unwrap();
-        assert_eq!(row.device(), Device::Cpu);
-        assert_eq!(row.shape().dims(), &[3]);
-        assert_eq!(
-            row.as_f32().unwrap(),
-            &[f32::NEG_INFINITY, 0.0, f32::NEG_INFINITY]
-        );
-        let mut cpu = CpuBackend
-            .create_token_sampler(TokenSamplingSpec {
-                vocab_size: 3,
-                max_sequence_len: 3,
-            })
-            .unwrap();
-        let params = TokenSamplingParams {
-            selection: TokenSelection::Random {
-                temperature: 0.7,
-                top_k: None,
-                top_p: 0.95,
-            },
-            ..Default::default()
-        };
-        for _ in 0..2 {
-            cpu.begin(TokenSamplingInit {
-                prompt_token_ids: &[0, 2],
-                params: &params,
-                rng: RngKey::new(17, 0, 0),
-            })
-            .unwrap();
-            assert_eq!(
-                cpu.sample(NextTokenLogits::last(&row, 3).unwrap())
-                    .unwrap()
-                    .token_id,
-                1
-            );
-            assert!(cpu.sample(NextTokenLogits::last(&row, 3).unwrap()).is_err());
-        }
-    }
     #[test]
     fn invalid_submit_rejects_then_settles_without_execution() {
         let (mut state, _controls, capture) = state();

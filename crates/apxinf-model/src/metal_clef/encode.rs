@@ -33,6 +33,7 @@ pub struct EncodedQuestion {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Encoded {
     pub input_ids: Vec<u32>,
+    pub state_end: usize,
     pub questions: Vec<EncodedQuestion>,
 }
 
@@ -280,6 +281,7 @@ pub fn encode(tokenizer: &Tokenizer, schema: &DecisionSchema) -> Result<Encoded>
     input_ids.extend(suffix);
     Ok(Encoded {
         input_ids,
+        state_end: offset,
         questions,
     })
 }

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -62,11 +63,20 @@ pub fn load_native(
 pub fn load_native_path(
     path: &Path,
 ) -> Result<(HashMap<String, Tensor>, HashMap<String, String>), String> {
+    load_path(path, load_native)
+}
+
+type Checkpoint<T> = (HashMap<String, T>, HashMap<String, String>);
+
+fn load_path<T>(
+    path: &Path,
+    mut load_shard: impl FnMut(&Path) -> Result<Checkpoint<T>, String>,
+) -> Result<Checkpoint<T>, String> {
     let resolved = resolve_checkpoint(path)?;
     if is_index(&resolved) {
-        load_native_sharded(&resolved)
+        load_shards(&resolved, load_shard)
     } else {
-        load_native(&resolved)
+        load_shard(&resolved)
     }
 }
 
@@ -160,13 +170,20 @@ fn read_index(index_path: &Path) -> Result<(SafetensorsIndex, BTreeSet<String>),
 pub fn load_native_sharded(
     index_path: &Path,
 ) -> Result<(HashMap<String, Tensor>, HashMap<String, String>), String> {
+    load_shards(index_path, load_native)
+}
+
+fn load_shards<T>(
+    index_path: &Path,
+    mut load_shard: impl FnMut(&Path) -> Result<Checkpoint<T>, String>,
+) -> Result<Checkpoint<T>, String> {
     let (index, shards) = read_index(index_path)?;
     let parent = index_path.parent().unwrap_or_else(|| Path::new("."));
     let mut tensors = HashMap::with_capacity(index.weight_map.len());
     let mut metadata = HashMap::new();
 
     for shard in shards {
-        let (shard_tensors, shard_metadata) = load_native(&parent.join(&shard))?;
+        let (shard_tensors, shard_metadata) = load_shard(&parent.join(&shard))?;
         metadata.extend(shard_metadata);
         for (name, tensor) in shard_tensors {
             let Some(expected_shard) = index.weight_map.get(&name) else {
@@ -404,53 +421,63 @@ where
     F: FnMut(&Path) -> Result<B, StorageError>,
     B: std::ops::Deref<Target = dyn StorageBackend>,
 {
-    let resolved = resolve_checkpoint(path)?;
-    if !is_index(&resolved) {
-        let backend = open_shard(&resolved)
-            .map_err(|e| format!("failed to open storage for {}: {e}", resolved.display()))?;
-        return load_native_from_storage(&*backend);
+    load_path(path, |shard| {
+        let backend = open_shard(shard)
+            .map_err(|e| format!("failed to open storage for {}: {e}", shard.display()))?;
+        load_native_from_storage(&*backend)
+    })
+}
+
+/// One validated tensor view. The last view of a shard releases its mapping.
+pub struct MappedTensor {
+    file: Arc<FileStorageBackend>,
+    span: TensorSpan,
+}
+
+impl MappedTensor {
+    pub fn shape(&self) -> &Shape {
+        &self.span.shape
     }
 
-    let (index, shards) = read_index(&resolved)?;
-    let parent = resolved.parent().unwrap_or_else(|| Path::new("."));
-    let mut tensors = HashMap::with_capacity(index.weight_map.len());
-    let mut metadata = HashMap::new();
+    pub fn dtype(&self) -> DType {
+        self.span.dtype
+    }
 
-    for shard in shards {
-        let shard_path = parent.join(&shard);
-        let backend = open_shard(&shard_path)
-            .map_err(|e| format!("failed to open storage for {}: {e}", shard_path.display()))?;
-        let (shard_tensors, shard_metadata) = load_native_from_storage(&*backend)?;
-        metadata.extend(shard_metadata);
-        for (name, tensor) in shard_tensors {
-            let Some(expected_shard) = index.weight_map.get(&name) else {
-                continue;
-            };
-            if expected_shard != &shard {
+    pub fn bytes(&self) -> Result<&[u8], StorageError> {
+        self.file.bytes(self.span.file_offset, self.span.byte_len)
+    }
+}
+
+/// Open the same checkpoints as [`load_native_path`] without copying payloads.
+/// Keep the files unchanged until all views have been dropped.
+pub fn load_mapped_path(path: &Path) -> Result<Checkpoint<MappedTensor>, String> {
+    load_path(path, |shard| {
+        let file = Arc::new(FileStorageBackend::open(shard).map_err(|e| e.to_string())?);
+        let store = SafeTensorsStore::open(file.as_ref())?;
+        let mut tensors = HashMap::with_capacity(store.tensors.len());
+        for (name, span) in store.tensors {
+            let expected = span
+                .shape
+                .dims()
+                .iter()
+                .try_fold(span.dtype.size_in_bytes(), |n, &dim| n.checked_mul(dim))
+                .ok_or_else(|| format!("tensor '{name}': byte length overflow"))?;
+            if expected != span.byte_len {
                 return Err(format!(
-                    "tensor `{name}` was found in `{shard}`, index assigns it to `{expected_shard}`"
+                    "tensor '{name}': expected {expected} bytes, got {}",
+                    span.byte_len
                 ));
             }
-            if tensors.insert(name.clone(), tensor).is_some() {
-                return Err(format!("duplicate indexed tensor `{name}`"));
-            }
+            tensors.insert(
+                name,
+                MappedTensor {
+                    file: Arc::clone(&file),
+                    span,
+                },
+            );
         }
-    }
-
-    let missing = index
-        .weight_map
-        .keys()
-        .filter(|name| !tensors.contains_key(*name))
-        .take(8)
-        .cloned()
-        .collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return Err(format!(
-            "SafeTensors shards are missing indexed tensors: {}",
-            missing.join(", ")
-        ));
-    }
-    Ok((tensors, metadata))
+        Ok((tensors, store.metadata))
+    })
 }
 
 fn load_impl(
@@ -655,6 +682,43 @@ mod tests {
     }
 
     #[test]
+    fn mapped_bf16_view_outlives_the_tensor_map() {
+        let bytes = [0x80, 0x3f, 0x00, 0xc0];
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(&make_safetensors(&[
+            ("a", DType::F32, &[], &[0; 4]),
+            ("b", DType::BF16, &[1, 2], &bytes),
+        ]))
+        .unwrap();
+        let (mut mapped, _) = load_mapped_path(tmp.path()).unwrap();
+        let tensor = mapped.remove("b").unwrap();
+        drop(mapped);
+        assert_eq!(tensor.dtype(), DType::BF16);
+        assert_eq!(tensor.shape().dims(), &[1, 2]);
+        assert_eq!(tensor.bytes().unwrap(), &bytes);
+    }
+
+    #[test]
+    fn mapped_rejects_invalid_tensor_spans_before_upload() {
+        for (dim, expected) in [
+            (2, "expected 4 bytes"),
+            (usize::MAX, "byte length overflow"),
+        ] {
+            let mut tmp = NamedTempFile::new().unwrap();
+            tmp.write_all(&make_safetensors(&[("w", DType::BF16, &[dim], &[0, 0])]))
+                .unwrap();
+            let error = load_mapped_path(tmp.path()).err().unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+        let mut truncated = make_safetensors(&[("w", DType::BF16, &[1], &[0, 0])]);
+        truncated.pop();
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(&truncated).unwrap();
+        let error = load_mapped_path(tmp.path()).err().unwrap();
+        assert!(error.contains("exceed file size"), "{error}");
+    }
+
+    #[test]
     fn test_unsupported_dtype_skipped() {
         // Build a header with an INT8 tensor — should fail gracefully
         let header_json = r#"{"x": {"dtype": "I8", "shape": [4], "data_offsets": [0, 4]}}"#;
@@ -716,6 +780,16 @@ mod tests {
         .unwrap();
 
         let (tensors, _) = load_native_path(directory.path()).unwrap();
+        let (mapped, _) = load_mapped_path(directory.path()).unwrap();
+        assert_eq!(mapped.len(), tensors.len());
+        for (name, tensor) in &tensors {
+            assert_eq!(mapped[name].dtype(), tensor.dtype());
+            assert_eq!(mapped[name].shape(), tensor.shape());
+            assert_eq!(
+                mapped[name].bytes().unwrap(),
+                tensor.storage().as_cpu().unwrap()
+            );
+        }
         assert_eq!(tensors.len(), 2);
         assert_eq!(tensors["a"].dtype(), DType::F16);
         assert_eq!(tensors["b"].as_f16().unwrap()[0].to_f32(), -2.0);
@@ -725,6 +799,27 @@ mod tests {
                 directory.path().join("model-00001-of-00002.safetensors"),
                 directory.path().join("model-00002-of-00002.safetensors"),
             ]
+        );
+    }
+
+    #[test]
+    fn mapped_rejects_misassigned_shard() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("model.safetensors.index.json");
+        std::fs::write(
+            &index,
+            r#"{"weight_map":{"x":"b.safetensors","y":"a.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("a.safetensors"),
+            make_safetensors(&[("x", DType::BF16, &[1], &[0, 0])]),
+        )
+        .unwrap();
+        let error = load_mapped_path(&index).err().unwrap();
+        assert!(
+            error.contains("index assigns it to `b.safetensors`"),
+            "{error}"
         );
     }
 

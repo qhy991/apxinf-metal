@@ -291,6 +291,12 @@ pub trait LlmTrait {
     /// Backend that owns model tensors and creates the model-neutral sampler.
     fn backend(&self) -> &dyn Backend;
 
+    /// Opt in to explicit host sampling. A model with its own generation
+    /// schedule must not silently switch to the synchronous target loop.
+    fn create_host_sampler(&self, _spec: TokenSamplingSpec) -> Result<Box<dyn TokenSampler>> {
+        Err(Error::UnsupportedOp("explicit host sampling for this model"))
+    }
+
     /// Modalities accepted by [`Self::prefill`]. Text is always supported.
     fn capabilities(&self) -> LlmCapabilities {
         LlmCapabilities::TEXT_ONLY
@@ -510,13 +516,25 @@ where
     M: LlmTrait + ?Sized,
     F: FnMut(GenerationBoundary) -> Result<bool>,
 {
+    generate_with_sampler_factory(model, input, options, boundary, |m, spec| {
+        m.backend().create_token_sampler(spec)
+    })
+}
+
+pub(crate) fn generate_with_sampler_factory<M: LlmTrait + ?Sized>(
+    model: &mut M,
+    input: LlmInput<'_>,
+    options: &ResolvedGenerationOptions,
+    boundary: impl FnMut(GenerationBoundary) -> Result<bool>,
+    create: impl FnOnce(&M, TokenSamplingSpec) -> Result<Box<dyn TokenSampler>>,
+) -> Result<GenerationOutput> {
     validate_generation_input(model, input)?;
     let profile = GenerationProfile::new();
     if options.max_new_tokens == 0 {
         return Ok(empty_generation_output(input.token_ids.len(), profile));
     }
     let spec = generation_sampling_spec(model, input, options)?;
-    let sampler = model.backend().create_token_sampler(spec)?;
+    let sampler = create(model, spec)?;
     generate_streaming_with_resolved_sampler(
         model,
         input,

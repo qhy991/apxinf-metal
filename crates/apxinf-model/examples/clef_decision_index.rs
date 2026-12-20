@@ -2,7 +2,7 @@
 //! result format.
 //!
 //! Usage:
-//! `clef_decision_index MODEL_DIR ROWS_JSONL RESULTS_JSONL`
+//! `clef_decision_index MODEL_DIR ROWS_JSONL RESULTS_JSONL [MODEL_VARIANT]`
 //!
 //! `ROWS_JSONL` holds suite rows (`state`, `questions`, `_evaluation`), for
 //! example from `python -m decision_index suite sample` or an export of
@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_dir = PathBuf::from(args.next().ok_or("missing model directory")?);
     let rows_path = PathBuf::from(args.next().ok_or("missing rows JSONL")?);
     let results_path = PathBuf::from(args.next().ok_or("missing results JSONL")?);
+    let model_variant = args.next();
     if let Some(extra) = args.next() {
         return Err(format!("unknown argument {extra:?}").into());
     }
@@ -74,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_started = Instant::now();
     let options = LoadOptions {
         model_name: Some("clef".into()),
+        model_variant,
         ..LoadOptions::default()
     };
     let mut model = AutoModel::load_model(Device::Metal(0), model_dir, &options)?;

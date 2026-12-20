@@ -23,12 +23,11 @@ using F = std::function<std::vector<A>(const std::vector<A>&)>;
 using K = mx::fast::CustomKernelFunction;
 #define TRY try {
 #define CATCH } catch (const std::exception& e) { last_error = e.what(); return -1; } catch (...) { last_error = "unknown MLX exception"; return -1; } return 0;
-mx::Dtype dtype(int32_t d) { switch(d) {case 0:return mx::float32;case 1:return mx::float16;case 2:return mx::bfloat16;case 3:return mx::int32;case 4:return mx::uint32;case 5:return mx::bool_;default:throw std::invalid_argument("unsupported MLX ABI dtype");} }
-int32_t dtype_code(mx::Dtype d) {for(int32_t i=0;i<6;++i)if(dtype(i)==d)return i;throw std::invalid_argument("MLX dtype outside bridge contract");}
+mx::Dtype dtype(int32_t d) { switch(d) {case 0:return mx::float32;case 1:return mx::float16;case 2:return mx::bfloat16;case 3:return mx::int32;case 4:return mx::uint32;case 5:return mx::bool_;case 6:return mx::uint8;default:throw std::invalid_argument("unsupported MLX ABI dtype");} }
+int32_t dtype_code(mx::Dtype d) {for(int32_t i=0;i<7;++i)if(dtype(i)==d)return i;throw std::invalid_argument("MLX dtype outside bridge contract");}
 mx::Shape shape(const int32_t* values,size_t n) {mx::Shape out;for(size_t i=0;i<n;++i){if(values[i]<0)throw std::invalid_argument("negative shape extent");out.push_back(values[i]);}return out;}
 std::vector<A> arrays(const void* const* handles,size_t n) {std::vector<A> out;out.reserve(n);for(size_t i=0;i<n;++i){if(!handles[i])throw std::invalid_argument("null array");out.push_back(*static_cast<const A*>(handles[i]));}return out;}
 void publish(const std::vector<A>& values,void** out,size_t count) {if(values.size()!=count)throw std::invalid_argument("output count differs from contract");std::vector<std::unique_ptr<A>> owned;for(const auto& v:values)owned.emplace_back(std::make_unique<A>(v));for(size_t i=0;i<count;++i)out[i]=owned[i].release();}
-template<class T>A upload(const uint8_t* bytes,size_t len,mx::Shape sh,mx::Dtype dt){std::vector<T> owned(len/sizeof(T));if(len)std::memcpy(owned.data(),bytes,len);return A(owned.begin(),sh,dt);}
 }
 extern "C" {
 const char* apx_mlx_error(void){return last_error.c_str();}
@@ -64,8 +63,15 @@ int apx_mlx_device_info(int32_t index,const char** name,const char** architectur
 int apx_mlx_set_memory_limit(size_t limit,size_t* previous){TRY *previous=mx::set_memory_limit(limit);CATCH}
 int apx_mlx_array_new(void*,const int32_t* dims,size_t rank,int32_t dt,const uint8_t* bytes,size_t len,void** out){TRY
  auto sh=shape(dims,rank);size_t count=1;for(auto d:sh){if(d&&count>SIZE_MAX/size_t(d))throw std::overflow_error("shape overflow");count*=d;}
- if(count>SIZE_MAX/mx::size_of(dtype(dt))||count*mx::size_of(dtype(dt))!=len)throw std::invalid_argument("upload byte length mismatch");
- A result=[&](){switch(dt){case 0:return upload<float>(bytes,len,sh,dtype(dt));case 1:return upload<mx::float16_t>(bytes,len,sh,dtype(dt));case 2:return upload<mx::bfloat16_t>(bytes,len,sh,dtype(dt));case 3:return upload<int32_t>(bytes,len,sh,dtype(dt));case 4:return upload<uint32_t>(bytes,len,sh,dtype(dt));default:throw std::invalid_argument("bool host upload unsupported");}}();*out=new A(std::move(result));CATCH}
+ const auto type=dtype(dt);
+ if(count>SIZE_MAX/mx::size_of(type)||count*mx::size_of(type)!=len)throw std::invalid_argument("upload byte length mismatch");
+ if(type==mx::bool_)throw std::invalid_argument("bool host upload unsupported");
+ auto buffer=mx::allocator::malloc(len);
+ // Keep one owner across array construction, including its exception paths.
+ std::shared_ptr<void> owner(buffer.ptr(),[buffer](void*){mx::allocator::free(buffer);});
+ if(len)std::memcpy(buffer.raw_ptr(),bytes,len);
+ *out=new A(buffer,std::move(sh),type,[owner](mx::allocator::Buffer){});
+ CATCH}
 int apx_mlx_array_clone(const void* p,void** out){TRY *out=new A(*static_cast<const A*>(p));CATCH}
 void apx_mlx_array_free(void* p){delete static_cast<A*>(p);}
 int apx_mlx_array_info(const void* p,int32_t* dims,size_t capacity,size_t* rank,int32_t* dt){TRY

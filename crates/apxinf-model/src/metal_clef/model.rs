@@ -6,8 +6,8 @@
 //! compiled functions. The gated-delta recurrence is a Metal kernel with the
 //! MLX-VLM kernel's arithmetic. The GPU composition replaces the MLP, the
 //! gated-delta projections, convolution and recurrence, and the attention
-//! projections with its own kernels. One request is one lazy
-//! graph evaluated once; no state survives between requests.
+//! projections with its own kernels. The reference-prefix variant can retain one
+//! model-local snapshot. All other compositions evaluate each request independently.
 use super::config::{Config, MAX_INPUT_TOKENS};
 use super::encode::{Encoded, EncodedQuestion};
 use super::weights::{
@@ -60,6 +60,8 @@ struct Kernels {
 pub enum Composition {
     /// MLX-VLM: Q4 matmuls, MLX convolution, the four-value recurrence.
     Reference,
+    /// Reference arithmetic with reuse of complete state blocks on M4.
+    ReferencePrefix,
     /// Optimized GPU kernels: gate GEMM with SwiGLU epilogue, wm1/wn2 split
     /// projections for the gated delta and attention q/o, one-pass k/v, the
     /// causal convolution kernel and the eight-lane recurrence. Its GDN
@@ -294,7 +296,33 @@ fn prepared_g_beta(stream: &Stream, value_heads: usize) -> Result<Compiled> {
     Ok(callable)
 }
 
+/// The schema head reads the entire normalized sequence, including prefix rows.
+struct Prefix {
+    ids: Vec<u32>,
+    gate_rows: usize,
+    hidden: Array,
+    layers: Vec<LayerState>,
+}
+
+enum LayerState {
+    Delta { tail: Array, recurrent: Array },
+    Attention { keys: Array, values: Array },
+}
+
+enum PrefixCache {
+    Disabled,
+    Empty,
+    Ready(Prefix),
+}
+
+enum Pass<'a> {
+    Whole,
+    Capture(&'a mut Vec<LayerState>, usize),
+    Suffix(&'a Prefix),
+}
+
 pub struct Network {
+    prefix: PrefixCache,
     config: Config,
     stream: Stream,
     backbone: Backbone,
@@ -393,7 +421,7 @@ impl Network {
             Composition::GpuAneColumns => Some(GpuKernels::new(&stream)?),
             #[cfg(feature = "coreml")]
             Composition::GpuAneNeurons => Some(GpuKernels::new(&stream)?),
-            Composition::Reference => None,
+            Composition::Reference | Composition::ReferencePrefix => None,
         };
         // Column split: build each layer's program from the full MLP, then
         // keep only the GPU share's weights.
@@ -447,6 +475,11 @@ impl Network {
             }
         }
         Ok(Self {
+            prefix: if composition == Composition::ReferencePrefix {
+                PrefixCache::Empty
+            } else {
+                PrefixCache::Disabled
+            },
             config,
             stream,
             backbone,
@@ -467,12 +500,13 @@ impl Network {
         &self.stream
     }
 
-    /// Per-question logits, lazily; the caller evaluates them once.
-    pub fn logits(&self, encoded: &Encoded) -> Result<Vec<Array>> {
+    /// Validate even the IDs that a hit would otherwise skip. Question spans
+    /// and lexical lookups always index the full prompt.
+    pub fn logits(&mut self, encoded: &Encoded) -> Result<Vec<Array>> {
         let tokens = encoded.input_ids.len();
         let ids = embedding_ids(&encoded.input_ids, self.config.text.vocab_size)?;
         let ids = Array::from_i32(&self.stream, &[tokens], &ids)?;
-        let hidden = self.backbone_forward(&ids.reshape(&[1, tokens])?, tokens)?;
+        let hidden = self.hidden(&ids, encoded)?;
         self.head_forward(
             &hidden.reshape(&[tokens, self.config.text.hidden_size])?,
             &ids,
@@ -480,7 +514,66 @@ impl Network {
         )
     }
 
-    fn backbone_forward(&self, ids: &Array, tokens: usize) -> Result<Array> {
+    fn hidden(&mut self, ids: &Array, encoded: &Encoded) -> Result<Array> {
+        // Split only complete blocks before the questions. A partial block
+        // stays with the suffix, preserving the alignment of attention tiles.
+        const BLOCK: usize = 512;
+        let n = encoded.state_end / BLOCK * BLOCK;
+        // At 65 or more rows the wide projections (N >= 4096) do not
+        // split K. Keep shorter tails on the original full pass.
+        if n == 0
+            || encoded.input_ids.len() - n < 65
+            || matches!(self.prefix, PrefixCache::Disabled)
+        {
+            return self.backbone_forward(ids, Pass::Whole);
+        }
+        // MLX 0.32.3 affine Q4 on M4 splits K for the two 32-column
+        // projections. Above 512 rows its reduction changes just after
+        // powers of two. Both segments need the full prompt's reduction.
+        let gate_rows = encoded.input_ids.len().next_power_of_two() / 2 + 1;
+        let key = &encoded.input_ids[..n];
+        if !matches!(&self.prefix, PrefixCache::Ready(p) if p.gate_rows == gate_rows && p.ids == key)
+        {
+            self.prefix = PrefixCache::Empty;
+            let mut layers = Vec::with_capacity(self.backbone.layers.len());
+            let hidden = self.backbone_forward(
+                &ids.slice_axis(0, 0, n)?,
+                Pass::Capture(&mut layers, gate_rows),
+            )?;
+            let mut arrays = vec![hidden.clone()];
+            for layer in &layers {
+                let (a, b) = match layer {
+                    LayerState::Delta { tail, recurrent } => (tail, recurrent),
+                    LayerState::Attention { keys, values } => (keys, values),
+                };
+                arrays.extend([a.clone(), b.clone()]);
+            }
+            self.stream.eval(&arrays)?;
+            self.prefix = PrefixCache::Ready(Prefix {
+                ids: key.to_vec(),
+                gate_rows,
+                hidden,
+                layers,
+            });
+        } else {
+            eprintln!("Clef reused {n} state tokens");
+        }
+        let PrefixCache::Ready(prefix) = &self.prefix else {
+            unreachable!()
+        };
+        let rest = ids.slice_axis(0, n, encoded.input_ids.len())?;
+        let suffix = self.backbone_forward(&rest, Pass::Suffix(prefix))?;
+        Array::concat(&[&prefix.hidden, &suffix], 1)
+    }
+
+    fn backbone_forward(&self, ids: &Array, mut pass: Pass<'_>) -> Result<Array> {
+        let tokens = ids.shape()[0];
+        let ids = &ids.reshape(&[1, tokens])?;
+        let (start, gate_rows) = match &pass {
+            Pass::Suffix(prefix) => (prefix.ids.len(), prefix.gate_rows),
+            Pass::Capture(_, rows) => (0, *rows),
+            Pass::Whole => (0, tokens),
+        };
         let e = &self.backbone.embedding;
         let mut h = e.weight.take(ids, 0)?.dequantize(
             &e.scales.take(ids, 0)?,
@@ -488,13 +581,29 @@ impl Network {
             64,
             4,
         )?;
-        let positions = Array::arange(&self.stream, 0.0, tokens as f32, 1.0, MlxDType::I32)?
-            .reshape(&[1, tokens])?;
+        let positions = Array::arange(
+            &self.stream,
+            start as f32,
+            (start + tokens) as f32,
+            1.0,
+            MlxDType::I32,
+        )?
+        .reshape(&[1, tokens])?;
         for (index, layer) in self.backbone.layers.iter().enumerate() {
             let x = h.fast_rms_norm(&layer.input_norm, EPS)?;
+            let previous = match &pass {
+                Pass::Suffix(prefix) => Some(&prefix.layers[index]),
+                _ => None,
+            };
+            let capture = match &mut pass {
+                Pass::Capture(layers, _) => Some(&mut **layers),
+                _ => None,
+            };
             let r = match &layer.mixer {
-                Mixer::GatedDelta(g) => self.gated_delta(&x, g, tokens)?,
-                Mixer::Attention(a) => self.attention(&x, a, &positions, tokens)?,
+                Mixer::GatedDelta(g) => self.gated_delta(&x, g, gate_rows, previous, capture)?,
+                Mixer::Attention(a) => {
+                    self.attention(&x, a, &positions, tokens, previous, capture)?
+                }
             };
             let h1 = h.add(&r)?;
             let m = self.mlp(&h1.fast_rms_norm(&layer.post_norm, EPS)?, &layer.mlp, index)?;
@@ -564,8 +673,16 @@ impl Network {
         }
     }
 
-    fn gated_delta(&self, x: &Array, g: &GatedDelta, tokens: usize) -> Result<Array> {
+    fn gated_delta(
+        &self,
+        x: &Array,
+        g: &GatedDelta,
+        gate_rows: usize,
+        previous: Option<&LayerState>,
+        capture: Option<&mut Vec<LayerState>>,
+    ) -> Result<Array> {
         let t = &self.config.text;
+        let tokens = x.shape()[1];
         let (hk, hv) = (t.linear_num_key_heads, t.linear_num_value_heads);
         let (dk, dv) = (t.linear_key_head_dim, t.linear_value_head_dim);
         let (key_dim, value_dim) = (hk * dk, hv * dv);
@@ -574,15 +691,31 @@ impl Network {
         let z = self
             .split_projection(x, &g.z)?
             .reshape(&[1, tokens, hv, dv])?;
-        let (b, a) = (qmm(x, &g.b)?, qmm(x, &g.a)?);
+        let (b, a) = if tokens < gate_rows {
+            let padded = x.pad(&[0; 3], &[0, gate_rows - tokens, 0])?;
+            (
+                qmm(&padded, &g.b)?.slice_axis(1, 0, tokens)?,
+                qmm(&padded, &g.a)?.slice_axis(1, 0, tokens)?,
+            )
+        } else {
+            (qmm(x, &g.b)?, qmm(x, &g.a)?)
+        };
+        let history = t.linear_conv_kernel_dim - 1;
+        let (tail, state) = match previous {
+            Some(LayerState::Delta { tail, recurrent }) => (Some(tail), recurrent.clone()),
+            None => (
+                None,
+                Array::zeros(&self.stream, &[1, hv, dv, dk], MlxDType::F32)?,
+            ),
+            _ => return Err(Error::Contract("Clef prefix requires a gated delta state")),
+        };
         let conv = match &self.gpu {
             Some(c) => silu(&c.conv.call(&mixed, &g.conv)?)?,
             None => {
-                let state = Array::zeros(
-                    &self.stream,
-                    &[1, t.linear_conv_kernel_dim - 1, conv_dim],
-                    MlxDType::BF16,
-                )?;
+                let state = match tail {
+                    Some(tail) => tail.clone(),
+                    None => Array::zeros(&self.stream, &[1, history, conv_dim], MlxDType::BF16)?,
+                };
                 silu(&Array::concat(&[&state, &mixed], 1)?.conv1d(&g.conv, 1, 0, 1, conv_dim)?)?
             }
         };
@@ -609,12 +742,23 @@ impl Network {
             g.dt_bias.clone(),
         ])?)
         .unwrap();
-        let state = Array::zeros(&self.stream, &[1, hv, dv, dk], MlxDType::F32)?;
         let recurrence = match &self.gpu {
             Some(c) => &c.recurrence,
             None => &self.kernels.recurrence,
         };
-        let (y, _) = recurrence.call(&q, &k, &v, &decay, &beta, &state)?;
+        let (y, recurrent) = recurrence.call(&q, &k, &v, &decay, &beta, &state)?;
+        if let Some(layers) = capture {
+            // A slice alone would pin the full QKV projection for each layer.
+            let rows = Array::arange(
+                &self.stream,
+                (tokens - history) as f32,
+                tokens as f32,
+                1.0,
+                MlxDType::I32,
+            )?;
+            let tail = mixed.take(&rows, 1)?;
+            layers.push(LayerState::Delta { tail, recurrent });
+        }
         // Gated RMSNorm: (silu(z) in FP32) * norm(y) in FP32, rounded to BF16.
         let normed = y.fast_rms_norm(&g.norm, EPS)?;
         let gated = silu(&z.cast(MlxDType::F32)?)?
@@ -629,16 +773,28 @@ impl Network {
         a: &Attention,
         positions: &Array,
         tokens: usize,
+        previous: Option<&LayerState>,
+        capture: Option<&mut Vec<LayerState>>,
     ) -> Result<Array> {
         let t = &self.config.text;
         let (heads, kv, d) = (t.num_attention_heads, t.num_key_value_heads, t.head_dim);
         let projected = self
             .split_projection(x, &a.q)?
             .reshape(&[1, tokens, heads, 2 * d])?;
-        let (keys, values) = (
-            self.single_projection(x, &a.k)?,
-            self.single_projection(x, &a.v)?,
-        );
+        // Full requests eligible for reuse never split K for 1024
+        // columns. The first row count with this property is 257.
+        let (keys, values) = if previous.is_some() && tokens < 257 {
+            let padded = x.pad(&[0; 3], &[0, 257 - tokens, 0])?;
+            (
+                qmm(&padded, &a.k)?.slice_axis(1, 0, tokens)?,
+                qmm(&padded, &a.v)?.slice_axis(1, 0, tokens)?,
+            )
+        } else {
+            (
+                self.single_projection(x, &a.k)?,
+                self.single_projection(x, &a.v)?,
+            )
+        };
         let queries = projected.slice_axis(3, 0, d)?;
         let gate = projected
             .slice_axis(3, d, 2 * d)?
@@ -656,6 +812,24 @@ impl Network {
         let rope = &self.kernels.rope;
         let queries = rope.call(&queries, positions, &self.inv_freq)?;
         let keys = rope.call(&keys, positions, &self.inv_freq)?;
+        let (keys, values) = match previous {
+            Some(LayerState::Attention { keys: k, values: v }) => (
+                Array::concat(&[k, &keys], 2)?,
+                Array::concat(&[v, &values], 2)?,
+            ),
+            None => (keys, values),
+            _ => {
+                return Err(Error::Contract(
+                    "Clef prefix requires attention keys and values",
+                ))
+            }
+        };
+        if let Some(layers) = capture {
+            layers.push(LayerState::Attention {
+                keys: keys.clone(),
+                values: values.clone(),
+            });
+        }
         let out = queries
             .sdpa(&keys, &values, (d as f32).powf(-0.5), tokens > 1, None)?
             .transpose(&[0, 2, 1, 3])?
@@ -858,6 +1032,71 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run with a real checkpoint and Decision Index JSONL. Include at least
+    /// two different questions sharing a state and one changed state.
+    #[test]
+    #[ignore = "requires M4, exclusive Metal access, APXINF_CLEF_CHECKPOINT and APXINF_CLEF_PREFIX_CASES"]
+    fn prefix_reuse_matches_full_logits() -> Result<()> {
+        use crate::{metal_clef::encode::encode, DecisionSchema};
+        use apxinf_tokenizer::Tokenizer;
+        use std::{env, fs, path::PathBuf};
+
+        let dir = PathBuf::from(env::var_os("APXINF_CLEF_CHECKPOINT").unwrap());
+        let cases = fs::read_to_string(env::var_os("APXINF_CLEF_PREFIX_CASES").unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        let config = Config::from_json(
+            &fs::read_to_string(dir.join("config.json")).unwrap(),
+            &fs::read_to_string(dir.join("joint_head_config.json")).unwrap(),
+        )?;
+        let stream = Stream::metal(0)?;
+        let backbone = Backbone::load(&config, &stream, &dir)?;
+        let head = Head::load(&config, &stream, &dir.join("joint_head.safetensors"))?;
+        let mut model = Network::new(config, stream, backbone, head, Composition::ReferencePrefix)?;
+        let run = |model: &mut Network, input: &Encoded| -> Result<Vec<Vec<u8>>> {
+            let scores = model.logits(input)?;
+            model.stream.eval(&scores)?;
+            scores.iter().map(Array::to_bytes).collect()
+        };
+        let mut last = Vec::new();
+        let mut last_shape = None;
+        let mut changed_suffix = false;
+        let mut replaced = false;
+        for (i, line) in cases.lines().enumerate() {
+            let mut request: serde_json::Value = serde_json::from_str(line).unwrap();
+            request.as_object_mut().unwrap().remove("_evaluation");
+            let schema = DecisionSchema::from_json(&request.to_string())?;
+            let input = encode(&tokenizer, &schema)?;
+            let saved = std::mem::replace(&mut model.prefix, PrefixCache::Disabled);
+            let start = model.stream.counters().eval_calls;
+            let expected = run(&mut model, &input)?;
+            let baseline_calls = model.stream.counters().eval_calls - start;
+            model.prefix = saved;
+            let before = model.stream.counters().eval_calls;
+            let actual = run(&mut model, &input)?;
+            assert_eq!(actual, expected, "logits for request {i}");
+            let evaluations = model.stream.counters().eval_calls - before;
+            if let PrefixCache::Ready(p) = &model.prefix {
+                if input.state_end >= p.ids.len() {
+                    assert!(input.input_ids.starts_with(&p.ids));
+                    let shape = Some((p.ids.len(), p.gate_rows));
+                    let hit = last.starts_with(&p.ids) && last_shape == shape;
+                    assert_eq!(evaluations, baseline_calls + usize::from(!hit));
+                    changed_suffix |= hit && last != input.input_ids;
+                    replaced |= !hit && !last.is_empty();
+                    last = input.input_ids.clone();
+                    last_shape = shape;
+                }
+            }
+            println!(
+                "row={i} state={} tokens={} logits={actual:?}",
+                input.state_end,
+                input.input_ids.len()
+            );
+        }
+        assert!(changed_suffix && replaced);
+        Ok(())
+    }
 
     #[test]
     fn embedding_ids_preserve_valid_ids_and_reject_invalid_suffixes() {
