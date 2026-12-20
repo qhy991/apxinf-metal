@@ -555,7 +555,7 @@ impl AneMlp {
                 "Clef Core ML input needs its fixed column or neuron profile",
             ));
         };
-        let admission = super::ane_admission::Admission::new(package, [1, HIDDEN, 1, tile])?;
+        let admission = crate::ane_admission::Admission::new(package, [1, HIDDEN, 1, tile])?;
         Ok(Self {
             model: cache.load_with_placement(
                 package,

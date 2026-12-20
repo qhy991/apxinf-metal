@@ -22,7 +22,6 @@ jobs:
 
   architecture:
     name: model-family boundaries (advisory)
-    # MiniCPM5 still imports metal_clef::ane_admission (14c9cfff).
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
