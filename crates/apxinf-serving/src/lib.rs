@@ -14,3 +14,18 @@ pub mod owned_media;
 pub mod sampling;
 pub mod supervisor;
 mod vision_identity;
+
+pub mod anthropic;
+mod api;
+mod engine;
+mod error;
+mod media;
+pub mod protocol;
+pub mod tool_calling;
+mod worker;
+
+pub use api::{router, router_with_limits, serve, serve_blocking, ApiConfig, ServeConfig};
+pub use engine::{ApxInfEngineConfig, ChatEngine, EngineOutput, EngineRequest};
+pub use error::ApiError;
+pub use media::MediaLimits;
+pub use worker::{EngineStreamEvent, WorkerClient};
