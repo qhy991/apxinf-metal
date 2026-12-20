@@ -72,6 +72,10 @@ The backend owns array operations and greedy selection, not the request schedule
 `GenerationCancellation` handle. Cancellation is cooperative at token boundaries;
 DSpark's specialized schedule rejects this new entry explicitly.
 
+With `coreml`, Clef and MiniCPM5 use [ane_admission.rs](../crates/apxinf-model/src/ane_admission.rs)
+to check the shared MLP program signature and runtime placement. Each
+family owns its program, tile shape and scheduling.
+
 `decision.rs` defines the non-generative Decision category and two request
 protocols. A family implements the one it supports, and loading wraps it in
 `DecisionModel`, so `LoadedModel::Decision` states the protocol at load time.
@@ -354,10 +358,6 @@ Paths are independent of user-facing names: moving or adding a port never
 changes a registry name or CLI option. Existing CUDA families (`pi05/`,
 `gr00t/`, `walloss/`, …) predate the rule and keep their paths; they are not
 renamed as part of unrelated work.
-
-With `coreml`, Clef and MiniCPM5 use [ane_admission.rs](../crates/apxinf-model/src/ane_admission.rs)
-to check the shared MLP program signature and runtime placement. Each
-family owns its program, tile shape and scheduling.
 
 ### Current coverage and port decisions
 

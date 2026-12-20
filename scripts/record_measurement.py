@@ -1,36 +1,11 @@
 #!/usr/bin/env python3
-"""Run one measurement arm and record the conditions it was taken under.
-
-Motivation (2026-11 retro): the most expensive wrong verdict of the week was a
-"clean KEEP, 100 % code agreement" measured by a binary built from a checkout
-that did not contain the feature under test -- the `APXINF_TTS_W8_*` variables
-were no-ops, so both arms were BF16 (`docs/mario-opt/QWEN3-TTS-BASELINE.md`,
-correction in commit `861acdad`). The same week decided a default on a load-cost
-number taken while another campaign held the machine. Neither mistake is
-statistical; both are missing provenance.
-
-This wrapper does the mechanical part of `skills/perf-verdict-gate`:
-
-  * records artifact identity -- git commit, dirty tree, binary hash, features
-    and every `APXINF_*` variable in the environment;
-  * records host state -- top CPU consumers and (on macOS) `vm_stat` swapouts,
-    so a contaminated window is visible after the fact;
-  * requires an actuation marker when asked (`--expect-log`), and fails the run
-    when it is absent, so "the treatment did not engage" cannot be recorded as a
-    result;
-  * writes one JSON manifest per arm next to the run output, which is what a
-    verdict block cites instead of an unsourced number.
-
-It deliberately does not judge the numbers. Pairing, ordering and the verdict
-itself stay human decisions (see the skill).
+"""Run one measurement arm and write its command, artifact and host details to JSON.
 
 Usage:
   scripts/record_measurement.py --out devlocal/<feat>/results --label bf16 \\
       --expect-log "W8 decode copies" -- ./target/release/qwen3_tts_probe
-  scripts/record_measurement.py --out /tmp/run --label smoke -- /bin/echo engaged
 
-Exit status: 0 recorded, 3 actuation marker missing, other = the command's own
-prioritised over the marker check only when the command failed.
+A missing --expect-log marker returns 3. Otherwise the command sets the exit code.
 """
 
 from __future__ import annotations

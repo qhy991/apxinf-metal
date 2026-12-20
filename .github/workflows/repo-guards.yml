@@ -1,21 +1,5 @@
 name: repo-guards
 
-# Cheap structural guards that need no Apple SDK, no GPU and no build.
-#
-# Why this workflow exists (2026-11 retro): both Nov-10 breakages were present
-# in the PR head tree (`ff4a4afe`: duplicate `[[example]]` key at
-# crates/apxinf-model/Cargo.toml:138, and an ungated `mod rms_norm_add` at
-# crates/apxinf-mlx/src/lib.rs:50-51). The existing `cargo check` job would have
-# failed on either, but every workflow here is pull_request/workflow_dispatch
-# triggered and no hooks were installed, so the merge tree was never verified:
-# `651131b4` landed the broken manifest two minutes before the hotfix
-# (`4d246a43`), and `73a60edf` followed three minutes later.
-#
-# This job runs in seconds on every pull request AND every push, including the
-# direct pushes that bypass review. The guards themselves live in
-# `scripts/check_repo_guards.sh --structure-only` so a pre-push hook runs the
-# exact same set.
-
 on:
   pull_request:
   push:
