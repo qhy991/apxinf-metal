@@ -16,6 +16,17 @@ pub const NATIVE_PROTOCOL: &str = "apxinf-worker/2.1";
 pub const NATIVE_SAMPLED_PROTOCOL: &str = "apxinf-worker/2.2";
 pub const NATIVE_THINKING_PROTOCOL: &str = "apxinf-worker/2.3";
 pub const NATIVE_BOUNDED_THINKING_PROTOCOL: &str = "apxinf-worker/2.4";
+/// Greedy text generation for a native MLX family whose prompt protocol is
+/// rendered by the family itself (`apxinf-worker/2.1`'s frame set, different
+/// model/adaptor identity). MiniCPM5 keeps its own entries above unchanged.
+pub const NATIVE_TEXT_PROTOCOL: &str = "apxinf-worker/2.8";
+/// Adapter revision reported and verified for [`NATIVE_TEXT_PROTOCOL`].
+pub const NATIVE_TEXT_ADAPTER: &str = "apxinf-native-text-v1";
+/// Prompt protocol the family renders for [`NATIVE_TEXT_PROTOCOL`]. `lane-chatml`
+/// is the protocol the LFM3 corpus and gate were frozen with: the assistant
+/// prefix ends after `<|im_start|>assistant\n` and the checkpoint's own
+/// `chat_template.jinja` is never used (it injects the thinking prefix).
+pub const NATIVE_TEXT_PROMPT_PROTOCOL: &str = "lane-chatml";
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 pub const MAX_DEPTH: usize = 16;
 pub const MAX_COMMANDS: u64 = 10_000;
@@ -437,6 +448,13 @@ fn capabilities(value: &Value, native: bool, sampled: bool) -> Result<()> {
     integer(&value["max_output_tokens"], 0, MAX_OUTPUT_TOKENS)?;
     choice(&value["state_schema"], &["none"])
 }
+fn duration(value: &Value) -> Result<()> {
+    require(
+        value.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0),
+        "duration must be a finite nonnegative number",
+    )
+}
+
 fn is_event(kind: &str) -> bool {
     [
         "accepted",
@@ -468,6 +486,7 @@ pub fn validate_command_envelope(frame: &Value) -> Result<()> {
             || frame["protocol"] == NATIVE_SAMPLED_PROTOCOL
             || frame["protocol"] == NATIVE_THINKING_PROTOCOL
             || frame["protocol"] == NATIVE_BOUNDED_THINKING_PROTOCOL
+            || frame["protocol"] == NATIVE_TEXT_PROTOCOL
             || frame["protocol"] == VISION_PROTOCOL,
         "unsupported protocol",
     )?;
@@ -488,6 +507,13 @@ pub fn validate_command_envelope(frame: &Value) -> Result<()> {
             REQUEST,
             &["cause", "output_token_count", "text_byte_cutoff"],
             &[],
+        )?,
+        // Forced-decode replay command (family-parameterized native text only).
+        "replay" => fields(
+            frame,
+            COMMAND,
+            &["prompt_token_ids", "target_token_ids"],
+            &["steps"],
         )?,
         "query_stats" | "drain" | "shutdown" => fields(frame, COMMAND, &[], &[])?,
         _ => return Err(ContractError("unknown command kind".into())),
@@ -516,6 +542,7 @@ pub fn validate_frame(frame: &Value) -> Result<()> {
             || frame["protocol"] == NATIVE_SAMPLED_PROTOCOL
             || frame["protocol"] == NATIVE_THINKING_PROTOCOL
             || frame["protocol"] == NATIVE_BOUNDED_THINKING_PROTOCOL
+            || frame["protocol"] == NATIVE_TEXT_PROTOCOL
             || frame["protocol"] == VISION_PROTOCOL,
         "unsupported protocol",
     )?;
@@ -524,7 +551,10 @@ pub fn validate_frame(frame: &Value) -> Result<()> {
     let thinking = frame["protocol"] == NATIVE_THINKING_PROTOCOL || bounded;
     let sampled = frame["protocol"] == NATIVE_SAMPLED_PROTOCOL || thinking;
     let prepared = frame["protocol"] == NATIVE_PREPARED_PROTOCOL;
-    let native = frame["protocol"] == NATIVE_PROTOCOL || prepared || sampled;
+    let native = frame["protocol"] == NATIVE_PROTOCOL
+        || frame["protocol"] == NATIVE_TEXT_PROTOCOL
+        || prepared
+        || sampled;
     uuid(&frame["worker_epoch"])?;
     let kind = string(&frame["kind"])?;
     if let Some(id) = frame.get("command_id") {
@@ -605,8 +635,15 @@ pub fn validate_frame(frame: &Value) -> Result<()> {
                     ],
                     &[],
                 )?;
+                // The family-parameterized text protocol reports its own runtime
+                // kind; every MiniCPM5 protocol keeps the original one.
+                let expected_kind = if frame["protocol"] == NATIVE_TEXT_PROTOCOL {
+                    "native_text"
+                } else {
+                    "native_minicpm5"
+                };
                 require(
-                    frame["runtime"]["kind"] == "native_minicpm5"
+                    frame["runtime"]["kind"] == expected_kind
                         && frame["runtime"]["apxinf"] == "0.1.0"
                         && matches!(frame["runtime"]["mlx"].as_str(), Some("0.31.2" | "0.32.3")),
                     "unsupported native runtime",
@@ -999,6 +1036,64 @@ pub fn validate_frame(frame: &Value) -> Result<()> {
                 leases(&frame["retained_lease_ids"])?.is_empty(),
                 "stateless profile cannot retain leases",
             )?;
+        }
+        "replay" => {
+            fields(
+                frame,
+                COMMAND,
+                &["prompt_token_ids", "target_token_ids"],
+                &["steps"],
+            )?;
+            tokens(&frame["prompt_token_ids"], 1, MAX_PROMPT_TOKENS as usize)?;
+            tokens(&frame["target_token_ids"], 0, MAX_OUTPUT_TOKENS as usize)?;
+            if let Some(steps) = frame.get("steps") {
+                integer(steps, 1, MAX_OUTPUT_TOKENS)?;
+            }
+        }
+        "replay_result" => {
+            fields(
+                frame,
+                COMMAND,
+                &[
+                    "prompt_tokens",
+                    "target_tokens",
+                    "tokens_emitted",
+                    "emitted_token_ids",
+                    "prefill_ms",
+                    "decode_ms_total",
+                    "decode_ms_per_token",
+                    "match_rate",
+                    "matches",
+                    "comparisons",
+                    "prefill_argmax",
+                    "config_echo",
+                    "thermal",
+                    "memory",
+                ],
+                &[],
+            )?;
+            integer(&frame["prompt_tokens"], 1, MAX_PROMPT_TOKENS)?;
+            integer(&frame["target_tokens"], 0, MAX_OUTPUT_TOKENS)?;
+            integer(&frame["tokens_emitted"], 0, MAX_OUTPUT_TOKENS)?;
+            tokens(
+                &frame["emitted_token_ids"],
+                0,
+                MAX_OUTPUT_TOKENS as usize,
+            )?;
+            integer(&frame["matches"], 0, MAX_OUTPUT_TOKENS)?;
+            integer(&frame["comparisons"], 0, MAX_OUTPUT_TOKENS)?;
+            duration(&frame["prefill_ms"])?;
+            duration(&frame["decode_ms_total"])?;
+            object(&frame["decode_ms_per_token"])?;
+            require(
+                frame["match_rate"]
+                    .as_f64()
+                    .is_some_and(|v| (0.0..=1.0).contains(&v)),
+                "replay match_rate must be a fraction",
+            )?;
+            object(&frame["config_echo"])?;
+            object(&frame["thermal"])?;
+            object(&frame["memory"])?;
         }
         "command_result" => {
             fields(frame, COMMAND, &["status"], &["error"])?;

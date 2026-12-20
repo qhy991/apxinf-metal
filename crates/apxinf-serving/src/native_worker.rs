@@ -37,6 +37,8 @@ enum NativeProfile {
     Sampled,
     Thinking,
     BoundedThinking,
+    /// Family-parameterized native text generation (`apxinf-worker/2.8`).
+    Text,
 }
 
 impl NativeProfile {
@@ -47,6 +49,7 @@ impl NativeProfile {
             contracts::NATIVE_SAMPLED_PROTOCOL => Some(Self::Sampled),
             contracts::NATIVE_THINKING_PROTOCOL => Some(Self::Thinking),
             contracts::NATIVE_BOUNDED_THINKING_PROTOCOL => Some(Self::BoundedThinking),
+            contracts::NATIVE_TEXT_PROTOCOL => Some(Self::Text),
             _ => None,
         }
     }
@@ -59,6 +62,16 @@ impl NativeProfile {
             Self::BoundedThinking => {
                 native_identity::bounded_thinking_execution(context, output, memory)
             }
+            // The text provider's identity binds the registry name, variant and
+            // prompt protocol, so `run` builds it at the call site.
+            Self::Text => native_identity::text_execution(
+                context,
+                output,
+                memory,
+                "auto",
+                "auto",
+                contracts::NATIVE_TEXT_PROMPT_PROTOCOL,
+            ),
         }
     }
 
@@ -67,14 +80,42 @@ impl NativeProfile {
     }
 
     fn sampling(self) -> bool {
-        !matches!(self, Self::Greedy | Self::Prepared)
+        !matches!(self, Self::Greedy | Self::Prepared | Self::Text)
     }
+
+    /// Prompt protocol rendered by this launch. Only the text provider renders
+    /// its prompt in the family; every MiniCPM5 profile keeps the checkpoint
+    /// chat template.
+    fn prompt_protocol(self) -> PromptProtocol {
+        match self {
+            Self::Text => PromptProtocol::LaneChatml,
+            _ => PromptProtocol::CheckpointTemplate,
+        }
+    }
+}
+
+/// How the prompt text is produced for a `prepare_input` command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptProtocol {
+    /// The checkpoint's own `chat_template.jinja` (every MiniCPM5 profile).
+    CheckpointTemplate,
+    /// The family's frozen lane ChatML, rendered by the model family itself.
+    LaneChatml,
 }
 
 #[derive(Parser)]
 struct Args {
     #[arg(long)]
     protocol: String,
+    /// Registry name override for the family-parameterized text provider.
+    #[arg(long)]
+    model_name: Option<String>,
+    /// Family-local variant override for the text provider.
+    #[arg(long)]
+    model_variant: Option<String>,
+    /// Prompt protocol label; `lane-chatml` selects family-rendered prompts.
+    #[arg(long)]
+    prompt_protocol: Option<String>,
     #[arg(long)]
     worker_epoch: String,
     #[arg(long)]
@@ -443,7 +484,12 @@ fn read_commands(
             }
             let valid = contracts::validate_frame(&command).is_ok();
             let shutdown = valid && command["kind"] == "shutdown";
-            if !valid || matches!(command["kind"].as_str(), Some("submit" | "prepare_input")) {
+            if !valid
+                || matches!(
+                    command["kind"].as_str(),
+                    Some("submit" | "prepare_input" | "replay")
+                )
+            {
                 commands.try_send(Incoming {
                     value: command,
                     valid,
@@ -485,15 +531,52 @@ fn run(args: Args) -> Result<()> {
     if loaded_library != std::fs::canonicalize(&args.metal_library)? {
         return Err("Loaded MLX library differs from the selected runtime.".into());
     }
-    let runtime = native_identity::runtime(&std::env::current_exe()?, &loaded_library)?;
-    let manifest = native_identity::manifest(
-        &args.model,
-        runtime.clone(),
-        if prepared {
-            native_identity::prepared_execution(args.max_context, args.max_output_tokens, args.memory_limit_bytes,
-                args.cache_limit_bytes.unwrap(), args.retained_memory_limit_bytes.unwrap())
-        } else { profile.execution(args.max_context, args.max_output_tokens, args.memory_limit_bytes) },
-    )?;
+    let text_mode = profile == NativeProfile::Text;
+    let prompt_protocol = match args.prompt_protocol.as_deref() {
+        None | Some("lane-chatml") if text_mode => PromptProtocol::LaneChatml,
+        None => profile.prompt_protocol(),
+        Some("checkpoint-template") if !text_mode => PromptProtocol::CheckpointTemplate,
+        Some(other) => return Err(format!("Unsupported prompt protocol `{other}`").into()),
+    };
+    let model_name = args
+        .model_name
+        .clone()
+        .unwrap_or_else(|| "auto".to_string());
+    let model_variant = args
+        .model_variant
+        .clone()
+        .unwrap_or_else(|| "auto".to_string());
+    let runtime = if text_mode {
+        native_identity::text_runtime(&std::env::current_exe()?, &loaded_library)?
+    } else {
+        native_identity::runtime(&std::env::current_exe()?, &loaded_library)?
+    };
+    let execution = if prepared {
+        native_identity::prepared_execution(
+            args.max_context,
+            args.max_output_tokens,
+            args.memory_limit_bytes,
+            args.cache_limit_bytes.unwrap(),
+            args.retained_memory_limit_bytes.unwrap(),
+        )
+    } else if text_mode {
+        native_identity::text_execution(
+            args.max_context,
+            args.max_output_tokens,
+            args.memory_limit_bytes,
+            &model_name,
+            &model_variant,
+            contracts::NATIVE_TEXT_PROMPT_PROTOCOL,
+        )
+    } else {
+        profile.execution(
+            args.max_context,
+            args.max_output_tokens,
+            args.memory_limit_bytes,
+        )
+    };
+    let execution_echo = execution.clone();
+    let manifest = native_identity::manifest(&args.model, runtime.clone(), execution)?;
     let model_revision =
         contracts::canonical_identity_digest("apxinf-model-identity-v1", &manifest)?;
     let capabilities = json!({"text":true,"image":false,"greedy":true,"sampling":profile.sampling(),"token_events":true,
@@ -501,15 +584,29 @@ fn run(args: Args) -> Result<()> {
         "max_output_tokens":args.max_output_tokens,"exact_append":false,"state_schema":"none"});
     let capability_revision =
         contracts::canonical_identity_digest("apxinf-capability-v1", &capabilities)?;
-    std::env::set_var("APXINF_MINICPM5_PREFILL_CHUNK", "256");
+    if !text_mode {
+        std::env::set_var("APXINF_MINICPM5_PREFILL_CHUNK", "256");
+    }
     apxinf_mlx::set_memory_limit(usize::try_from(args.memory_limit_bytes)?)?;
-    if let Some(limit) = args.cache_limit_bytes { apxinf_mlx::set_cache_limit(usize::try_from(limit)?)?; }
+    if let Some(limit) = args.cache_limit_bytes {
+        apxinf_mlx::set_cache_limit(usize::try_from(limit)?)?;
+    }
+    let load_name = if text_mode {
+        (model_name != "auto").then(|| model_name.clone())
+    } else {
+        Some("metal_minicpm5".to_string())
+    };
+    let load_variant = if text_mode {
+        (model_variant != "auto").then(|| model_variant.clone())
+    } else {
+        Some("bf16-compiled".to_string())
+    };
     let mut model = AutoModel::load_model(
         Device::Metal(0),
         &args.model,
         &LoadOptions {
-            model_name: Some("metal_minicpm5".into()),
-            model_variant: Some("bf16-compiled".into()),
+            model_name: load_name,
+            model_variant: load_variant,
             text_weight_dtype: Some(DType::BF16),
             ..Default::default()
         },
@@ -520,7 +617,11 @@ fn run(args: Args) -> Result<()> {
         .eos_token_ids
         .clone()
         .ok_or("Checkpoint has no EOS IDs")?;
-    if !eos.contains(&1) || !eos.contains(&130073) {
+    if text_mode {
+        if eos.is_empty() {
+            return Err("Checkpoint has no EOS IDs".into());
+        }
+    } else if !eos.contains(&1) || !eos.contains(&130073) {
         return Err("Unexpected MiniCPM EOS identity".into());
     }
     if profile == NativeProfile::BoundedThinking {
@@ -585,13 +686,24 @@ fn run(args: Args) -> Result<()> {
                     reject_invalid(&mut state, command)?;
                     continue;
                 }
-                if command["kind"] == "prepare_input" {
-                    let prepared = prepare(
+                if command["kind"] == "replay" {
+                    if let Err(failure) =
+                        replay(&mut state, &mut model, &args, &command, &execution_echo, &eos)
+                    {
+                        state.reply(
+                            &command,
+                            "error",
+                            Some(error("invalid_request", &failure.to_string())),
+                        )?;
+                    }
+                } else if command["kind"] == "prepare_input" {
+                    let prepared = prepare_with_prompt(
                         &tokenizer,
                         &command,
                         &model_revision,
                         args.max_context,
                         profile.enable_thinking(),
+                        prompt_protocol,
                     );
                     match prepared {
                         Ok(tokens) => {
@@ -678,12 +790,35 @@ fn reject_invalid(state: &mut State, command: Value) -> Result<()> {
     Ok(())
 }
 
+/// Checkpoint-template prompt path (every MiniCPM5 profile, and the default for
+/// any caller that does not select a family-rendered prompt). The installed
+/// worker call site uses `prepare_with_prompt`; the unit tests exercise this
+/// wrapper, so it is test-only in the binary.
+#[cfg(test)]
 fn prepare(
     tokenizer: &Tokenizer,
     command: &Value,
     revision: &str,
     limit: usize,
     enable_thinking: bool,
+) -> std::result::Result<Vec<u32>, Value> {
+    prepare_with_prompt(
+        tokenizer,
+        command,
+        revision,
+        limit,
+        enable_thinking,
+        PromptProtocol::CheckpointTemplate,
+    )
+}
+
+fn prepare_with_prompt(
+    tokenizer: &Tokenizer,
+    command: &Value,
+    revision: &str,
+    limit: usize,
+    enable_thinking: bool,
+    prompt_protocol: PromptProtocol,
 ) -> std::result::Result<Vec<u32>, Value> {
     if command["model_revision"] != revision
         || command["template_options"]["enable_thinking"] != enable_thinking
@@ -707,10 +842,19 @@ fn prepare(
             }
         }
     }
-    let options = json!({"enable_thinking":enable_thinking,"tools":command["tools"]});
-    let prompt = tokenizer
-        .apply_rich_chat_template(&messages, options.as_object().unwrap())
-        .map_err(|e| error("invalid_request", &e.to_string()))?;
+    let prompt = match prompt_protocol {
+        // The family renders the frozen lane ChatML. The checkpoint template is
+        // never consulted here: even with `enable_thinking=false` it injects the
+        // `<think>` prefix, which is a different (unvalidated) protocol.
+        PromptProtocol::LaneChatml => apxinf_model::metal_lfm3::lane_chat_prompt(&messages)
+            .map_err(|e| error("invalid_request", &e.to_string()))?,
+        PromptProtocol::CheckpointTemplate => {
+            let options = json!({"enable_thinking":enable_thinking,"tools":command["tools"]});
+            tokenizer
+                .apply_rich_chat_template(&messages, options.as_object().unwrap())
+                .map_err(|e| error("invalid_request", &e.to_string()))?
+        }
+    };
     if enable_thinking && !prompt.ends_with("<think>\n") {
         return Err(error(
             "invalid_request",
@@ -727,6 +871,143 @@ fn prepare(
         ));
     }
     Ok(tokens)
+}
+
+/// One `replay` command: prefill the given prompt, then feed the caller's tokens
+/// through the engine without sampling and report per-step cost and agreement.
+///
+/// Every replay starts from a clean request state, so consecutive replays in one
+/// worker process cannot contaminate each other.
+fn replay(
+    state: &mut State,
+    model: &mut apxinf_model::LoadedModel,
+    args: &Args,
+    command: &Value,
+    execution: &Value,
+    eos: &[u32],
+) -> Result<()> {
+    let prompt: Vec<u32> = command["prompt_token_ids"]
+        .as_array()
+        .map(|values| values.iter().filter_map(Value::as_u64).map(|v| v as u32).collect())
+        .unwrap_or_default();
+    let target: Vec<u32> = command["target_token_ids"]
+        .as_array()
+        .map(|values| values.iter().filter_map(Value::as_u64).map(|v| v as u32).collect())
+        .unwrap_or_default();
+    let requested_steps = command.get("steps").and_then(Value::as_u64).map(|v| v as usize);
+    if prompt.is_empty() {
+        return state.reply(
+            command,
+            "error",
+            Some(error("invalid_request", "replay needs at least one prompt token")),
+        );
+    }
+    let steps = requested_steps
+        .unwrap_or_else(|| target.len().saturating_sub(1).max(1))
+        .min(args.max_output_tokens);
+    let text = model.text_mut()?;
+    let backend = text
+        .backend()
+        .as_any()
+        .downcast_ref::<apxinf_mlx::MlxBackend>()
+        .ok_or("replay requires the native MLX backend")?
+        .clone();
+    // Clean slate: drop any state left by a previous request or replay.
+    text.release_request_state()?;
+    text.reset();
+    text.prewarm_decode(prompt.len(), steps + 1);
+    let started = Instant::now();
+    let first = text.prefill(LlmInput::text(&prompt))?;
+    let prefill_ms = started.elapsed().as_secs_f64() * 1e3;
+    let first_argmax = argmax_of(&backend, &first)?;
+    let mut matches = 0usize;
+    let mut comparisons = 0usize;
+    if let Some(expected) = target.first() {
+        comparisons += 1;
+        if first_argmax == *expected {
+            matches += 1;
+        }
+    }
+    let mut position = prompt.len();
+    let mut previous = first_argmax;
+    let mut per_step = Vec::with_capacity(steps);
+    let mut emitted = 0usize;
+    let mut emitted_ids: Vec<u32> = Vec::with_capacity(steps);
+    for step in 0..steps {
+        // Teacher forcing: the next input is the caller's token when supplied,
+        // otherwise the engine's own argmax (a plain autoregressive smoke run).
+        let next = target.get(step).copied().unwrap_or(previous);
+        let started = Instant::now();
+        let logits = text.forward(&[next], position as u32)?;
+        let argmax = argmax_of(&backend, &logits)?;
+        per_step.push(started.elapsed().as_secs_f64() * 1e3);
+        position += 1;
+        emitted += 1;
+        emitted_ids.push(argmax);
+        if let Some(expected) = target.get(step + 1) {
+            comparisons += 1;
+            if argmax == *expected {
+                matches += 1;
+            }
+        }
+        previous = argmax;
+    }
+    text.release_request_state()?;
+    text.reset();
+    let mut sorted = per_step.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pick = |fraction: f64| -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
+        sorted[index]
+    };
+    let total: f64 = per_step.iter().sum();
+    let mut frame = state.frame("replay_result");
+    frame.as_object_mut().unwrap().extend(
+        json!({
+            "command_id": command["command_id"],
+            "prompt_tokens": prompt.len(),
+            "target_tokens": target.len(),
+            "tokens_emitted": emitted,
+            "emitted_token_ids": emitted_ids,
+            "prefill_ms": prefill_ms,
+            "decode_ms_total": total,
+            "decode_ms_per_token": {
+                "per_step_ms": per_step,
+                "mean_ms": if emitted == 0 { 0.0 } else { total / emitted as f64 },
+                "median_ms": pick(0.5),
+                "p10_ms": pick(0.1),
+                "p90_ms": pick(0.9),
+            },
+            "match_rate": if comparisons == 0 { 0.0 } else { matches as f64 / comparisons as f64 },
+            "matches": matches,
+            "comparisons": comparisons,
+            "prefill_argmax": first_argmax,
+            "config_echo": {
+                "quant": execution["precision"],
+                "ane": "off",
+                "prompt_protocol": contracts::NATIVE_TEXT_PROMPT_PROTOCOL,
+                "eos": eos,
+                "provider": execution["provider"],
+                "variant": execution["variant"],
+            },
+            "thermal": apxinf_serving::thermal::state(),
+            "memory": memory()?,
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    state.send(frame)
+}
+
+/// Greedy argmax of the last row, read back as one scalar.
+fn argmax_of(backend: &apxinf_mlx::MlxBackend, logits: &Tensor) -> Result<u32> {
+    let array = backend.array(logits)?;
+    let reduced = array.argmax(-1)?;
+    Ok(reduced.to_u32_scalar()?)
 }
 
 struct NativeSampler<'a> {

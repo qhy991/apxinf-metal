@@ -25,8 +25,16 @@ struct Args {
     model: PathBuf,
     #[arg(long, default_value = "apxinf-local")]
     model_id: String,
-    #[arg(long, default_value = "python-mlx-lm", value_parser = ["python-mlx-lm", "mlx-vlm-minicpmv47", "python-clef", "native-minicpm5", "native-minicpm5-prepared", "native-minicpm5-sampled", "native-minicpm5-thinking", "native-minicpm5-thinking-bounded"])]
+    #[arg(long, default_value = "python-mlx-lm", value_parser = ["python-mlx-lm", "mlx-vlm-minicpmv47", "python-clef", "native-minicpm5", "native-minicpm5-prepared", "native-minicpm5-sampled", "native-minicpm5-thinking", "native-minicpm5-thinking-bounded", "native"])]
     provider: String,
+    /// Registry name for `--provider native`; unset lets the checkpoint's own
+    /// metadata select the family (`model_type: lfm3` resolves to `metal_lfm3`).
+    #[arg(long)]
+    model_name: Option<String>,
+    /// Family-local variant for `--provider native`; unset selects the family's
+    /// own default variant.
+    #[arg(long)]
+    model_variant: Option<String>,
     #[arg(long)]
     native_worker: Option<PathBuf>,
     #[arg(long)]
@@ -77,6 +85,13 @@ struct Args {
     /// Append the diagnostic records to this file in addition to stderr.
     #[arg(long)]
     diagnostics_file: Option<PathBuf>,
+    /// Append one JSON line per settled request (chat and replay) to this file.
+    #[arg(long)]
+    request_log: Option<PathBuf>,
+    /// Prefill backend for the native text provider. Only `off` is implemented
+    /// today; `on` (Neural Engine composed prefill) is a separate task.
+    #[arg(long, default_value = "off", value_parser = ["off", "on"])]
+    ane: String,
 }
 
 #[tokio::main]
@@ -195,7 +210,32 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if args.allocator_cache_limit_bytes.is_some() && args.provider != "native-minicpm5-prepared" {
         return Err("Allocator cache limit requires native-minicpm5-prepared.".into());
     }
-    let runtime = if matches!(
+    if args.provider != "native" && (args.model_name.is_some() || args.model_variant.is_some()) {
+        return Err("--model-name and --model-variant require --provider native.".into());
+    }
+    if args.ane == "on" && args.provider != "native" {
+        return Err("--ane on requires --provider native.".into());
+    }
+    if args.ane == "on" {
+        return Err(
+            "ANE prefill is not implemented for this family yet; use --ane off (see AG6 Part 2)."
+                .into(),
+        );
+    }
+    let runtime = if args.provider == "native" {
+        WorkerRuntime::NativeText {
+            executable: std::fs::canonicalize(
+                args.native_worker
+                    .ok_or("Native provider requires --native-worker.")?,
+            )?,
+            metal_library: std::fs::canonicalize(
+                args.metal_library
+                    .ok_or("Native provider requires --metal-library.")?,
+            )?,
+            model_name: args.model_name.clone(),
+            model_variant: args.model_variant.clone(),
+        }
+    } else if matches!(
         args.provider.as_str(),
         "native-minicpm5"
             | "native-minicpm5-prepared"
@@ -286,6 +326,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         memory_budget: args.memory_budget_bytes,
         sequence_reservation: args.sequence_reservation_bytes,
         host_pressure_policy: args.host_pressure_policy,
+        request_log: args.request_log.clone(),
     };
     let shutdown = shutdown.shared();
     // Bind and serve before loading so a client can observe the loading phase

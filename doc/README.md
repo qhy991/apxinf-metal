@@ -51,6 +51,8 @@ run against the official eager backend.
 - [analyze-model-impl](../skills/analyze-model-impl/SKILL.md): trace the selected implementation from model/runner through actual backend calls; source inspection alone is not a benchmark.
 - [l3-reference-testing](../skills/l3-reference-testing/SKILL.md): independent numerical tests for `apxinf-cuda-new` L3 semantics/candidates; these are separate from current PI0.5 backend and model-level acceptance.
 - [finish-work-session](../skills/finish-work-session/SKILL.md): report recorded token usage (input cache hits, input cache misses, output, per-model breakdown) for the current Codex or Claude Code session and all descendant agents; missing usage stays visible instead of counting as zero.
+- [perf-verdict-gate](../skills/perf-verdict-gate/SKILL.md): pre-declared gates, arm-actuation and artifact identity, attribution arithmetic, and dated supersession for performance/quality verdicts and default changes (see also [when an optimization transfers](optimization-transfer-rules.md)).
+- [rework-retro](../skills/rework-retro/SKILL.md): reconstruct a period of bugs, reverts and repeated edits into shared root causes, then give each prevention exactly one owner; `scripts/retro_scan.py` collects the git evidence it starts from.
 
 To install finish-work-session, run from the repository root:
 
