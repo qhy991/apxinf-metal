@@ -1,15 +1,5 @@
-//! Native LFM3 forward and request-owned state (prefill, decode and KV/conv caches).
-//!
-//! The execution recipe is a line-by-line reproduction of the verified reference
-//! path, because that path is the acceptance oracle: sandwiched BF16 weighted
-//! RMSNorm, explicit FP32 zero-tail rotary tables, FP32 depthwise convolution
-//! with a six-column input history, per-head sigmoid output gate, and a dense KV
-//! row for full-attention layers with a 256-token read window for sliding ones.
-//! The one deliberate exception is the single-token convolve: its seven-tap
-//! window is convolved by one fused causal-depthwise kernel (the same primitive
-//! `metal_clef` and `metal_d3_lite` use), and the reference's per-tap host-side
-//! accumulation is kept only as the test-only parity reference. Every other
-//! operation names the backend primitive the reference itself calls.
+//! LFM3 prefill, decode and per-request KV and convolution state.
+//! Prefill uses FP32 conv1d. Decode fuses the seven-tap window in one kernel.
 
 use super::{
     config::{LayerKind, Lfm3Config},
@@ -25,10 +15,7 @@ fn err(message: impl Into<String>) -> Error {
     Error::Other(message.into())
 }
 
-// Platform C math library, used only to generate the fixed rotary tables on the
-// host. Declared here instead of relying on Rust's `f32::sin`/`f32::cos`, which
-// are correctly rounded and therefore not bit-identical to the reference lane's
-// float32 numpy path (see `rope_table`).
+// Use the same single-precision host functions as the reference rotary tables.
 extern "C" {
     #[link_name = "cosf"]
     fn libm_cosf(x: f32) -> f32;
@@ -70,14 +57,8 @@ fn silu_mul(gate: &Array, up: &Array) -> Result<Array> {
     gate.mul(&gate.sigmoid()?)?.mul(up)
 }
 
-/// Fused one-token depthwise convolution over a seven-column window.
-///
-/// `window` is `[1, kernel, hidden]` BF16 in tap order (oldest first) and
-/// `taps_bf16` is `[hidden, kernel]` BF16. One kernel launch writes every row;
-/// row `kernel - 1` is the current token's convolution (already in the
-/// `[1, 1, hidden]` layout the gate multiplies it in) and rows `0..kernel - 1`
-/// are the six columns the next step reads. Returns
-/// `([1, 1, hidden], [1, hidden, kernel - 1])`.
+/// The last output row is the current token. Keep the newest six input rows
+/// as history, transposed from `[1, length, hidden]` to `[1, hidden, length]`.
 fn fused_conv_window(
     conv: &CausalDepthwiseConv,
     window: &Array,
@@ -87,19 +68,12 @@ fn fused_conv_window(
         return Err(err("LFM3 conv window must be [1, kernel, hidden]"));
     };
     let out = conv.call(window, &taps_bf16.reshape(&[hidden, kernel, 1])?)?;
-    // The current row is already `[1, 1, hidden]`; the state is kept in the
-    // family's `[1, hidden, kernel - 1]` layout.
     let current = out.slice_axis(1, kernel - 1, kernel)?;
     let next = window.slice_axis(1, 1, kernel)?.transpose(&[0, 2, 1])?;
     Ok((current, next))
 }
 
-/// Pre-migration one-token convolution arithmetic: seven host-side tap
-/// accumulations, kept only as the test reference for `fused_conv_window`.
-///
-/// The decode path never calls it. Its operands are the FP32 tap table
-/// widened from the checkpoint's BF16 bytes, so the residual against the
-/// fused path is the accumulation form, not a precision class.
+/// FP32 tap-by-tap reference for the fused decode kernel.
 #[cfg(test)]
 fn legacy_window_conv(window: &Array, taps_f32: &Array) -> Result<(Array, Array)> {
     let [1, kernel, hidden] = *window.shape() else {
@@ -444,16 +418,6 @@ impl Lfm3Model {
         Ok((op, next))
     }
 
-    /// One-token short-conv step. The six retained input columns plus the new
-    /// column are one `[1, kernel, hidden]` window, and one fused
-    /// causal-depthwise kernel writes all of its rows; the last row is this
-    /// token's convolution and the leading `kernel - 1` rows are the next state.
-    ///
-    /// The pre-migration implementation accumulated the taps one at a time on
-    /// the host graph (7 slices + 7 multiplies + 6 adds per conv layer). It was
-    /// replaced by the single kernel launch; see `legacy_window_conv` for the
-    /// preserved reference and `crates/apxinf-mlx/native/causal_depthwise_conv.metal`
-    /// for the kernel's contract.
     fn conv_step(&self, n: &Array, layer: &LayerWeights, state: &Array) -> Result<(Array, Array)> {
         let Mixer::Conv {
             in_proj,
@@ -464,15 +428,12 @@ impl Lfm3Model {
         else {
             return Err(err("LFM3 conv layer has an attention weight plan"));
         };
-        let c = &self.config;
-        let h = c.hidden_size;
+        let h = self.config.hidden_size;
         let bcx = in_proj.call(n)?;
         let b = bcx.slice_axis(2, 0, h)?;
         let gate = bcx.slice_axis(2, h, 2 * h)?;
         let z = bcx.slice_axis(2, 2 * h, 3 * h)?;
         let z = b.mul(&z)?;
-        // Build the window in the kernel's `[1, L, C]` layout instead of
-        // concatenating `[1, hidden, kernel]` and transposing the copy.
         let window = Array::concat(&[&state.transpose(&[0, 2, 1])?, &z], 1)?;
         let (conv, next) = fused_conv_window(&self.causal_conv, &window, taps_bf16)?;
         let y = gate.mul(&conv)?;
@@ -970,27 +931,13 @@ mod tests {
             .collect()
     }
 
-    /// The decode short-conv arithmetic: one fused causal-depthwise kernel over
-    /// the seven-column window versus the pre-migration seven-tap host-side
-    /// accumulation, on the same window and the same checkpoint-shaped tap
-    /// table.
-    ///
-    /// The two arms issue different kernels, so this test does not *require*
-    /// bit-exactness; it measures the residual and the element-exact fraction
-    /// against the migration's 2e-3 numeric gate. Both operands are BF16, so
-    /// every tap product is exactly representable in F32 (8 + 8 mantissa bits
-    /// < 24), and both arms add those exact products in tap order and round once
-    /// to BF16; the expected residual is therefore zero, and the measured values
-    /// are reported below rather than asserted a priori.
     #[test]
     #[ignore = "requires shared Metal qualification lock"]
     fn fused_decode_conv_matches_the_per_tap_reference() -> Result<()> {
         let stream = Stream::metal(0)?;
         let conv = CausalDepthwiseConv::new(&stream)?;
         let (hidden, kernel) = (2048, 7);
-        // The tap table as `Weights::load` produces it: BF16 checkpoint bytes
-        // widened to F32, then handed to the fused kernel as BF16 again (an
-        // exact round trip, not a second quantization).
+        // Match the checkpoint's BF16 tap precision in both paths.
         let taps_f32 = Array::from_f32(
             &stream,
             &[hidden, kernel],
@@ -1027,8 +974,6 @@ mod tests {
             max_abs <= 2e-3,
             "decode-conv parity residual {max_abs:.3e} exceeds the 2e-3 numeric gate"
         );
-        // The next-step state is the leading rows of the same window: both
-        // implementations must hand the caller those identical columns.
         assert_eq!(next.shape(), reference_next.shape());
         assert_eq!(next.to_f32_vec()?, reference_next.to_f32_vec()?);
         Ok(())

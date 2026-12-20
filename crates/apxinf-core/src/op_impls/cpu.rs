@@ -84,6 +84,65 @@ impl SamplingBackend for CpuBackend {
 }
 
 impl Backend for CpuBackend {
+    fn layer_norm(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor> {
+        let dims = input.shape().dims();
+        let cols = *dims
+            .last()
+            .ok_or_else(|| Error::Other("CPU LayerNorm: scalar input".into()))?;
+        if cols == 0
+            || weight.shape().dims() != [cols]
+            || bias.shape().dims() != [cols]
+            || !eps.is_finite()
+            || eps <= 0.
+        {
+            return Err(Error::Other("CPU LayerNorm: invalid shape/epsilon".into()));
+        }
+        let (x, w, b) = (input.as_f32()?, weight.as_f32()?, bias.as_f32()?);
+        let mut out = vec![0.; x.len()];
+        for (row, dst) in x.chunks_exact(cols).zip(out.chunks_exact_mut(cols)) {
+            let mean = row.iter().sum::<f32>() / cols as f32;
+            let var = row.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / cols as f32;
+            let inv = (var + eps).sqrt().recip();
+            for c in 0..cols {
+                dst[c] = (row[c] - mean) * inv * w[c] + b[c];
+            }
+        }
+        Tensor::from_f32(dims.to_vec(), &out)
+    }
+
+    fn gelu_tanh(&self, input: &Tensor) -> Result<Tensor> {
+        let out: Vec<_> = input
+            .as_f32()?
+            .iter()
+            .map(|&x| {
+                0.5 * x
+                    * (1. + (std::f32::consts::FRAC_2_PI.sqrt() * (x + 0.044715 * x * x * x)).tanh())
+            })
+            .collect();
+        Tensor::from_f32(input.shape().clone(), &out)
+    }
+
+    fn add_bias(&self, input: &Tensor, bias: &Tensor) -> Result<Tensor> {
+        let cols = *input.shape().dims().last().unwrap_or(&0);
+        if cols == 0 || bias.shape().dims() != [cols] {
+            return Err(Error::Other("CPU bias: invalid shape".into()));
+        }
+        let b = bias.as_f32()?;
+        let out: Vec<_> = input
+            .as_f32()?
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x + b[i % cols])
+            .collect();
+        Tensor::from_f32(input.shape().clone(), &out)
+    }
+
     fn rms_norm(&self, input: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
         let data = input.as_f32()?;
         let w = weight.as_f32()?;
@@ -291,4 +350,24 @@ struct NoopGraph;
 
 impl Graph for NoopGraph {
     fn replay(&self) -> Result<()> { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_ops_validate_shapes_and_normalize_rows() {
+        let x = Tensor::from_f32(vec![2, 2], &[1., 3., 5., 7.]).unwrap();
+        let w = Tensor::from_f32(vec![2], &[2., 3.]).unwrap();
+        let b = Tensor::from_f32(vec![2], &[1., -1.]).unwrap();
+        let y = CpuBackend.layer_norm(&x, &w, &b, 1e-6).unwrap();
+        for (a, b) in y.as_f32().unwrap().iter().zip([-1., 2., -1., 2.]) {
+            assert!((a - b).abs() < 2e-6);
+        }
+        assert!(CpuBackend.layer_norm(&x, &x, &b, 1e-6).is_err());
+        let biased = CpuBackend.add_bias(&x, &b).unwrap();
+        assert_eq!(biased.as_f32().unwrap(), &[2., 2., 6., 6.]);
+        assert!(CpuBackend.add_bias(&x, &x).is_err());
+    }
 }

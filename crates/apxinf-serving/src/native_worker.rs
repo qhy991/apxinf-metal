@@ -873,11 +873,7 @@ fn prepare_with_prompt(
     Ok(tokens)
 }
 
-/// One `replay` command: prefill the given prompt, then feed the caller's tokens
-/// through the engine without sampling and report per-step cost and agreement.
-///
-/// Every replay starts from a clean request state, so consecutive replays in one
-/// worker process cannot contaminate each other.
+/// Force the caller's tokens after prefill and report agreement and step timings.
 fn replay(
     state: &mut State,
     model: &mut apxinf_model::LoadedModel,
@@ -886,14 +882,17 @@ fn replay(
     execution: &Value,
     eos: &[u32],
 ) -> Result<()> {
-    let prompt: Vec<u32> = command["prompt_token_ids"]
-        .as_array()
-        .map(|values| values.iter().filter_map(Value::as_u64).map(|v| v as u32).collect())
-        .unwrap_or_default();
-    let target: Vec<u32> = command["target_token_ids"]
-        .as_array()
-        .map(|values| values.iter().filter_map(Value::as_u64).map(|v| v as u32).collect())
-        .unwrap_or_default();
+    let token_ids = |field: &str| {
+        command[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .map(|id| id as u32)
+            .collect::<Vec<_>>()
+    };
+    let prompt = token_ids("prompt_token_ids");
+    let target = token_ids("target_token_ids");
     let requested_steps = command.get("steps").and_then(Value::as_u64).map(|v| v as usize);
     if prompt.is_empty() {
         return state.reply(
@@ -912,7 +911,6 @@ fn replay(
         .downcast_ref::<apxinf_mlx::MlxBackend>()
         .ok_or("replay requires the native MLX backend")?
         .clone();
-    // Clean slate: drop any state left by a previous request or replay.
     text.release_request_state()?;
     text.reset();
     text.prewarm_decode(prompt.len(), steps + 1);
@@ -920,40 +918,31 @@ fn replay(
     let first = text.prefill(LlmInput::text(&prompt))?;
     let prefill_ms = started.elapsed().as_secs_f64() * 1e3;
     let first_argmax = argmax_of(&backend, &first)?;
-    let mut matches = 0usize;
-    let mut comparisons = 0usize;
-    if let Some(expected) = target.first() {
-        comparisons += 1;
-        if first_argmax == *expected {
-            matches += 1;
-        }
-    }
-    let mut position = prompt.len();
     let mut previous = first_argmax;
     let mut per_step = Vec::with_capacity(steps);
-    let mut emitted = 0usize;
     let mut emitted_ids: Vec<u32> = Vec::with_capacity(steps);
     for step in 0..steps {
         // Teacher forcing: the next input is the caller's token when supplied,
         // otherwise the engine's own argmax (a plain autoregressive smoke run).
         let next = target.get(step).copied().unwrap_or(previous);
+        let position = (prompt.len() + step) as u32;
         let started = Instant::now();
-        let logits = text.forward(&[next], position as u32)?;
+        let logits = text.forward(&[next], position)?;
         let argmax = argmax_of(&backend, &logits)?;
         per_step.push(started.elapsed().as_secs_f64() * 1e3);
-        position += 1;
-        emitted += 1;
         emitted_ids.push(argmax);
-        if let Some(expected) = target.get(step + 1) {
-            comparisons += 1;
-            if argmax == *expected {
-                matches += 1;
-            }
-        }
         previous = argmax;
     }
     text.release_request_state()?;
     text.reset();
+    // Prefill predicts target[0]. Step i predicts target[i + 1].
+    let emitted = emitted_ids.len();
+    let comparisons = target.len().min(emitted + 1);
+    let matches = std::iter::once(&first_argmax)
+        .chain(&emitted_ids)
+        .zip(&target)
+        .filter(|(actual, expected)| actual == expected)
+        .count();
     let mut sorted = per_step.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let pick = |fraction: f64| -> f64 {

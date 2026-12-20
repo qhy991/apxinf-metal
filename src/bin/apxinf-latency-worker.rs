@@ -1,21 +1,8 @@
-//! Latency worker for the mlx-model-baselines comparison driver
-//! (protocol `mlx-baseline.worker.v1`).
-//!
-//! ```text
-//! apxinf-latency-worker JOB.json
-//! ```
-//!
-//! Loads one model once through `AutoModel`, runs the job's schedule in order
-//! and appends one JSON record per request to `records.jsonl` in the job's
-//! output directory. The driver holds the host locks and owns the receipts.
-//!
-//! This copy is trimmed to the `text` and `tts` job tasks. The classification
-//! and image families changed API after 952c49f5 (DecisionOutput fields,
-//! DecisionInput variants, ImageRequest.step_cache_ratio) and the baseline
-//! comparison driver does not use them, so those paths are absent rather than
-//! guessed at.
+//! Run text and TTS jobs for the mlx-model-baselines driver.
+//! `apxinf-latency-worker JOB.json` loads the model once and appends each
+//! scheduled result to `records.jsonl` (`mlx-baseline.worker.v1`).
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -76,10 +63,7 @@ fn check_speech_settings(snapshot: &Path, settings: &Value) -> Fallible<Value> {
 
 struct Request {
     payload: Value,
-    arrays: Vec<(&'static str, &'static str, Vec<usize>, Vec<u8>)>,
-    /// Diagnostics outside `payload`, so the baseline payload shape is untouched.
-    /// Only populated for `classification` with `APXINF_CLEF_DEBUG=1`.
-    debug: Option<Value>,
+    audio: Option<Vec<f32>>,
 }
 
 /// Exactly `fixed_output_tokens` greedy tokens: EOS does not stop generation,
@@ -156,8 +140,7 @@ fn generate_fixed(
         elapsed,
         Request {
             payload,
-            arrays: vec![],
-            debug: None,
+            audio: None,
         },
     ))
 }
@@ -199,7 +182,6 @@ fn run(
             }
             let samples = audio.samples.len();
             let peak = audio.samples.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let bytes = audio.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
             let payload = json!({
                 "sample_rate": audio.sample_rate, "samples": samples,
                 "audio_seconds": samples as f64 / audio.sample_rate as f64,
@@ -211,8 +193,7 @@ fn run(
                 elapsed,
                 Request {
                     payload,
-                    arrays: vec![("audio", "<f4", vec![samples], bytes)],
-                    debug: None,
+                    audio: Some(audio.samples),
                 },
             ))
         }
@@ -220,75 +201,7 @@ fn run(
     }
 }
 
-fn decode_base64(text: &str) -> Fallible<Vec<u8>> {
-    fn value(byte: u8) -> Fallible<u32> {
-        match byte {
-            b'A'..=b'Z' => Ok((byte - b'A') as u32),
-            b'a'..=b'z' => Ok((byte - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((byte - b'0' + 52) as u32),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            other => Err(format!("invalid base64 byte {other:?}")),
-        }
-    }
-    let bytes = text.trim().as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    let mut chunk = [0u8; 4];
-    let mut filled = 0;
-    let mut padding = 0;
-    for &byte in bytes {
-        if byte == b'=' {
-            padding += 1;
-            continue;
-        }
-        if padding > 0 {
-            return Err("base64 padding is not at the end".into());
-        }
-        chunk[filled] = byte;
-        filled += 1;
-        if filled == 4 {
-            let mut packed = 0u32;
-            for &part in &chunk {
-                packed = (packed << 6) | value(part)?;
-            }
-            out.extend_from_slice(&packed.to_be_bytes()[1..]);
-            filled = 0;
-        }
-    }
-    // Unpadded tails are legal base64 (`aGVsbG8` == `aGVsbG8=`); a padded
-    // alphabet must still end with the right number of `=`.
-    match (filled, padding) {
-        (0, 0) => {}
-        (2, 2) | (2, 0) => {
-            let packed = (value(chunk[0])? << 6) | value(chunk[1])?;
-            out.push((packed >> 4) as u8);
-        }
-        (3, 1) | (3, 0) => {
-            let mut packed = 0u32;
-            for &part in &chunk[..3] {
-                packed = (packed << 6) | value(part)?;
-            }
-            // Three sextets are 18 bits; align them as the top 18 of 24.
-            let bytes = (packed << 6).to_be_bytes();
-            out.extend_from_slice(&bytes[1..3]);
-        }
-        _ => return Err("base64 has a ragged tail".into()),
-    }
-    Ok(out)
-}
-
-fn dtype_name(descr: &str) -> &'static str {
-    match descr {
-        "<f4" => "float32",
-        _ => "uint8",
-    }
-}
-
-/// `(peak_bytes, active_bytes, cache_bytes)` of the resident MLX allocator.
-/// `apxinf_mlx::memory_stats` only exists on the native Apple target, which is
-/// the only place these numbers are meaningful; the Linux feature-isolation
-/// check compiles this binary without the MLX native exports, so it gets zeros
-/// instead of a link-time failure.
+/// MLX allocator bytes (peak, active, cached). Non-Apple builds report zeros.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn resident_memory() -> Fallible<(usize, usize, usize)> {
     let memory = apxinf_mlx::memory_stats().map_err(|e| e.to_string())?;
@@ -309,8 +222,8 @@ fn main_inner(job_path: &Path) -> Fallible<()> {
         return Err("expected an mlx-baseline.worker-job.v1 job".into());
     }
     let suite = field(&job, "suite")?;
-    let task = text(suite, "task")?.to_owned();
-    let settings = field(&job, "settings")?.clone();
+    let task = text(suite, "task")?;
+    let settings = field(&job, "settings")?;
     let snapshot = PathBuf::from(text(&job, "snapshot")?);
     let output = PathBuf::from(text(&job, "output")?);
     let cases: std::collections::HashMap<&str, &Value> = field(&job, "cases")?
@@ -339,23 +252,23 @@ fn main_inner(job_path: &Path) -> Fallible<()> {
         None
     };
     let checks = if task == "tts" {
-        check_speech_settings(&snapshot, &settings)?
+        check_speech_settings(&snapshot, settings)?
     } else {
         Value::Null
     };
-    let model_variant = std::env::var("APXINF_MODEL_VARIANT").ok();
-    // MiniCPM5 declares model_type llama, so its family must be named explicitly.
-    let model_name_override = std::env::var("APXINF_MODEL_NAME").ok();
     let options = LoadOptions {
-        model_name: model_name_override.clone(),
-        model_variant: model_variant.clone(),
+        // MiniCPM5 declares model_type llama, so its family must be named explicitly.
+        model_name: std::env::var("APXINF_MODEL_NAME").ok(),
+        model_variant: std::env::var("APXINF_MODEL_VARIANT").ok(),
         ..LoadOptions::default()
     };
     let started = Instant::now();
     let mut model = AutoModel::load_model(Device::Metal(0), &snapshot, &options)
         .map_err(|e| format!("load: {e}"))?;
     let load_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let model_name = model_name_override
+    let model_variant = options.model_variant;
+    let model_name = options
+        .model_name
         .unwrap_or_else(|| AutoModel::detect_model_name(&snapshot).unwrap_or_default());
     emit(json!({
         "type": "ready", "engine": "apxinf",
@@ -380,22 +293,16 @@ fn main_inner(job_path: &Path) -> Fallible<()> {
             .get(text(item, "case")?)
             .ok_or("schedule names an unknown case")?;
         let seed = unsigned(item, "seed")?;
-        let (latency_ms, request) =
-            run(&mut model, tokenizer.as_ref(), &task, case, &settings, seed)?;
-        let Request {
-            payload,
-            arrays: request_arrays,
-            debug,
-        } = request;
+        let (latency_ms, Request { payload, audio }) =
+            run(&mut model, tokenizer.as_ref(), task, case, settings, seed)?;
         let mut arrays = Map::new();
-        for (key, descr, shape, bytes) in request_arrays {
-            let name = format!("{index:05}-{key}.bin");
-            File::create(output.join(&name))
-                .and_then(|mut f| f.write_all(&bytes))
-                .map_err(|e| format!("write {name}: {e}"))?;
+        if let Some(samples) = audio {
+            let name = format!("{index:05}-audio.bin");
+            let bytes: Vec<_> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(output.join(&name), bytes).map_err(|e| format!("write {name}: {e}"))?;
             arrays.insert(
-                key.into(),
-                json!({"file": name, "dtype": dtype_name(descr), "shape": shape}),
+                "audio".into(),
+                json!({"file": name, "dtype": "float32", "shape": [samples.len()]}),
             );
         }
         let mut record = item
@@ -414,9 +321,6 @@ fn main_inner(job_path: &Path) -> Fallible<()> {
         record.insert("cache_bytes".into(), json!(cache_bytes));
         record.insert("payload".into(), payload);
         record.insert("arrays".into(), arrays.into());
-        if let Some(debug) = debug {
-            record.insert("debug".into(), debug);
-        }
         emit(record.into())?;
     }
     emit(json!({"type": "done"}))?;
@@ -433,24 +337,4 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base64_decodes_padded_and_unpadded_inputs() {
-        // PNG signature, and "hello" with and without padding.
-        assert_eq!(
-            decode_base64("iVBORw0KGgo=").unwrap(),
-            [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
-        );
-        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(decode_base64("aGVsbG8").unwrap(), b"hello");
-        assert_eq!(decode_base64("aGVsbA==").unwrap(), b"hell");
-        assert!(decode_base64("a").is_err());
-        assert!(decode_base64("!").is_err());
-    }
-
 }

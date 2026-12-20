@@ -1,9 +1,4 @@
 //! LFM3-1.7B checkpoint configuration, layer plan and rotary geometry.
-//!
-//! The checkpoint is not Llama-shaped: 24 layers alternate three operator types
-//! (width-7 gated short conv, full attention, 256-window sliding attention) and
-//! use two independent RoPE parameter sets. Everything the forward paths need is
-//! derived and validated here, once, so no execution path guesses a default.
 
 use apxinf_core::{Error, Result};
 use serde::Deserialize;
@@ -195,21 +190,17 @@ impl Lfm3Config {
 
     /// The pinned LFM3-1.7B geometry and layer composition of this port.
     pub fn validate_checkpoint_scope(&self) -> Result<()> {
-        let conv = self
-            .layer_types
-            .iter()
-            .filter(|spec| spec.as_str() == "conv")
-            .count();
-        let full = self
-            .layer_types
-            .iter()
-            .filter(|spec| spec.as_str() == "full_attention")
-            .count();
-        let sliding = self
-            .layer_types
-            .iter()
-            .filter(|spec| spec.as_str() == "sliding_attention")
-            .count();
+        let counts = [
+            LayerKind::Conv,
+            LayerKind::FullAttention,
+            LayerKind::SlidingAttention,
+        ]
+        .map(|kind| {
+            self.layer_types
+                .iter()
+                .filter(|spec| spec.as_str() == kind.name())
+                .count()
+        });
         if (
             self.hidden_size,
             self.intermediate_size,
@@ -221,7 +212,7 @@ impl Lfm3Config {
             self.sliding_window,
             self.conv_l_cache,
         ) != (2048, 7680, 24, 16, 4, 128, 128000, 256, 7)
-            || (conv, full, sliding) != (13, 6, 5)
+            || counts != [13, 6, 5]
             || self.norm_eps != 1e-5
         {
             return Err(Error::Other(

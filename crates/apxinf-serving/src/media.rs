@@ -1,6 +1,7 @@
 //! Transport-only image decoding. Checkpoint transforms belong to the model.
 use crate::{protocol::ChatCompletionMessage, ApiError};
 use apxinf_model::vision_preprocess::DecodedImage;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde_json::{json, Value};
 use std::io::Cursor;
@@ -144,7 +145,7 @@ fn decode_image(
             limits.image_bytes
         ));
     }
-    let bytes = base64::decode(data).map_err(|e| format!("invalid image base64: {e}"))?;
+    let bytes = STANDARD.decode(data).map_err(|e| format!("invalid image base64: {e}"))?;
     if bytes.is_empty() || bytes.len() > limits.image_bytes {
         return Err(format!(
             "encoded image must contain 1..={} bytes",

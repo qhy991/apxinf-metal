@@ -72,6 +72,9 @@ The backend owns array operations and greedy selection, not the request schedule
 `GenerationCancellation` handle. Cancellation is cooperative at token boundaries;
 DSpark's specialized schedule rejects this new entry explicitly.
 
+`ane_admission.rs` checks Core ML packages and ANE placement for Clef and
+MiniCPM5. Each family defines its own program and tile shape.
+
 `decision.rs` defines the non-generative Decision category and two request
 protocols. A family implements the one it supports, and loading wraps it in
 `DecisionModel`, so `LoadedModel::Decision` states the protocol at load time.

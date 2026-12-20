@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""Render the LFM3-1.7B engine comparison from the harness's raw JSON.
-
-The harness (scripts/bench_engines.sh) records one file per arm, stage and ABBA
-segment. This report does only what a report may do:
-
-  * prove the arms are comparable (corpus identity, token counts, A/A spread);
-  * summarise paired, repeated medians (never a single-order number);
-  * print the declared mixed factors next to the tables they qualify;
-  * apply the pre-registered gate wording, and refuse to print a verdict when
-    the data does not meet the gate (skills/perf-verdict-gate).
-
-It deliberately does not choose thresholds after seeing the data: the gate text
-is quoted from the campaign design and the script only compares numbers to it.
+"""Summarize paired LFM3 runs and check the pre-registered comparison gates.
 
 Usage:
   scripts/bench_engines_report.py                      # all stages in the raw dir
@@ -44,10 +32,8 @@ STAGE_TITLES = {
     "s4": "S4 end-to-end agent suite",
 }
 PRIMARY_METRIC = {"s1": "ttft_ms", "s2": "decode_ms_per_token", "s3": "wall_ms", "s4": "wall_ms"}
-PRIMARY_UNIT = {"s1": "ms", "s2": "ms/token", "s3": "ms", "s4": "ms"}
 
 
-# --------------------------------------------------------------------- load ---
 def load_runs(raw_dir: Path) -> tuple[list[dict], list[str]]:
     runs, problems = [], []
     for path in sorted(raw_dir.glob("*.json")):
@@ -75,7 +61,6 @@ def segment_of(run: dict) -> int:
         return 0
 
 
-# ------------------------------------------------------------------ metrics ---
 def request_metrics(request: dict) -> dict:
     """Client-first derived metrics for one request; None where unavailable."""
     prompt_tokens = request.get("prompt_tokens")
@@ -183,7 +168,6 @@ def ratio_label(ratio):
     return f"{ratio:.2f}x"
 
 
-# ------------------------------------------------------------------- report ---
 class Report:
     def __init__(self, args):
         self.args = args
@@ -191,19 +175,12 @@ class Report:
         if not self.raw_dir.is_absolute():
             self.raw_dir = Path(args.root) / self.raw_dir
         self.runs, self.problems = load_runs(self.raw_dir)
-        self.stages = [stage for stage in ("s1", "s2", "s3", "s4")
-                       if stage in self.stage_filter(args.stage)]
+        selected = {part.strip() for part in args.stage.split(",")}
+        self.stages = [stage for stage in STAGE_TITLES if args.stage == "all" or stage in selected]
         self.blockers: list[str] = []
         self.warnings: list[str] = []
         self.json_summary: dict = {"raw_dir": str(self.raw_dir), "stages": {}}
 
-    @staticmethod
-    def stage_filter(value: str) -> set[str]:
-        if value == "all":
-            return {"s1", "s2", "s3", "s4"}
-        return {part.strip() for part in value.split(",") if part.strip()}
-
-    # -- inventory ---------------------------------------------------------
     def inventory(self) -> dict:
         """arm -> stage -> summary of the runs that carry it."""
         inventory: dict = defaultdict(lambda: defaultdict(lambda: {
@@ -238,16 +215,12 @@ class Report:
                     entry["failed"] += 1
         return inventory
 
-    # -- A/A ---------------------------------------------------------------
     def aa_check(self, inventory) -> dict:
         """Same-arm repeatability: per group, spread of the segment medians."""
-        metric_by_stage = PRIMARY_METRIC
         results: dict = {}
         for arm, stages in inventory.items():
             for stage, entry in stages.items():
-                if stage not in metric_by_stage:
-                    continue
-                metric = metric_by_stage[stage]
+                metric = PRIMARY_METRIC[stage]
                 # (group, segment) -> list of metric values
                 buckets: dict = defaultdict(lambda: defaultdict(list))
                 for run in self.runs:
@@ -290,9 +263,7 @@ class Report:
             if not base or base not in arms:
                 continue
             for stage in self.stages:
-                metric = PRIMARY_METRIC.get(stage)
-                if not metric:
-                    continue
+                metric = PRIMARY_METRIC[stage]
                 buckets = {base: defaultdict(list), arm: defaultdict(list)}
                 for run in self.runs:
                     name = run.get("arm")
@@ -319,15 +290,8 @@ class Report:
                     }
         return results
 
-    # -- tables ------------------------------------------------------------
     def timing_primary(self) -> str:
-        """What decided the primary metric in this data set: client or engine.
-
-        A window measured with `--engine-timings` (buffered-SSE servers such as
-        apxinf-serve, where the first content delta arrives at completion and the
-        client decode window is degenerate) is engine-primary for both arms and
-        must not be described as client-observed.
-        """
+        """Buffered SSE streams require engine timings for both arms."""
         for run in self.runs:
             if run.get("timing_primary") == "engine" or (
                     run.get("params") or {}).get("timing_primary") == "engine":
@@ -406,7 +370,6 @@ class Report:
                 ratios[(group, arm)] = median(per_segment)
         return ratios
 
-    # -- corpus identity ---------------------------------------------------
     def corpus_table(self) -> dict:
         table: dict = defaultdict(dict)
         for run in self.runs:
@@ -422,7 +385,6 @@ class Report:
         return {key: {arm: median(values) for arm, values in arms.items()}
                 for key, arms in table.items()}
 
-    # -- mixed factors -----------------------------------------------------
     def mixed_factors(self, inventory) -> list[str]:
         lines = []
         quantization: dict = defaultdict(set)
@@ -501,7 +463,6 @@ class Report:
         )
         return lines
 
-    # -- gate --------------------------------------------------------------
     def gate(self, inventory, aa, stage_rows) -> list[str]:
         lines = []
         lines.append("**Gate (comparability):** A/A <= "
@@ -572,7 +533,6 @@ class Report:
                          "to the quantization tier, not to the engine implementation.")
         return lines
 
-    # -- main --------------------------------------------------------------
     def run(self):
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         print("# LFM3-1.7B engine comparison - paired report")
@@ -655,9 +615,8 @@ class Report:
                         f"across arms ({', '.join(f'{arm}={values[arm]:.0f}' for arm in bare_arms if values.get(arm) is not None)}); "
                         "the corpus is not token-identical across engines.")
 
-        # Stage tables.
-        for stage in self.stages:
-            rows = self.stage_rows(stage)
+        stage_rows = {stage: self.stage_rows(stage) for stage in self.stages}
+        for stage, rows in stage_rows.items():
             if not rows:
                 print(f"## {STAGE_TITLES[stage]}")
                 print()
@@ -763,7 +722,6 @@ class Report:
                 ],
             }
 
-        # Mixed factors are printed with the tables, not in an appendix.
         print("## Mixed factors (quote these with every table above)")
         print()
         for index, line in enumerate(self.mixed_factors(inventory), start=1):
@@ -772,19 +730,19 @@ class Report:
 
         print("## Pre-registered gate")
         print()
-        for line in self.gate(inventory, aa, {
-                stage: self.stage_rows(stage) for stage in self.stages
-                if stage in ("s2", "s4")}):
+        for line in self.gate(inventory, aa, stage_rows):
             print(line)
         print()
 
-        # Verdict blockers.
+        no_evidence = sparse = aa_failed = False
         for arm, stages in inventory.items():
             for stage, entry in stages.items():
                 if not entry["engaged"] or entry["generated"] == 0:
+                    no_evidence = True
                     self.blockers.append(f"`{arm}` {stage}: no evidence of generated tokens "
                                          "(no-op arm, not a result)")
                 if len(entry["segments"]) < self.args.min_segments and not self.args.allow_sparse:
+                    sparse = True
                     self.blockers.append(
                         f"`{arm}` {stage}: {len(entry['segments'])} segment(s), fewer than the "
                         f"pre-registered {self.args.min_segments}; a verdict cannot be claimed")
@@ -792,12 +750,13 @@ class Report:
                     self.warnings.append(f"`{arm}` {stage}: {entry['failed']} request(s) failed")
         for (arm, stage), result in aa.items():
             if result["status"] == "FAIL":
+                aa_failed = True
                 self.blockers.append(
                     f"`{arm}` {stage}: A/A spread {result['worst_spread']:.1%} exceeds "
                     f"{self.args.aa_tolerance:.0%}; the arm's data is void and must be re-measured")
-        for key, result in duplicates.items():
+        for (arm, stage), result in duplicates.items():
             if result["status"] == "FAIL":
-                arm, stage = key
+                aa_failed = True
                 self.blockers.append(
                     f"`{arm}` {stage}: A/A replicate deviates {result['worst_deviation']:.1%} from "
                     f"`{result['base']}`; the arm's data is void and must be re-measured")
@@ -836,10 +795,6 @@ class Report:
             path.write_text(json.dumps(self.json_summary, indent=2, default=str) + "\n")
             print(f"summary written to {path}")
 
-        no_evidence = any("no evidence" in blocker for blocker in self.blockers)
-        aa_failed = any(("A/A spread" in blocker) or ("A/A replicate" in blocker)
-                        for blocker in self.blockers)
-        sparse = any("fewer than" in blocker for blocker in self.blockers)
         if no_evidence:
             return 3
         if aa_failed:
@@ -868,9 +823,6 @@ def main() -> int:
     parser.add_argument("--json-out", help="write a machine-readable summary here")
     args = parser.parse_args()
     args.apxinf_arms = [part.strip() for part in args.apxinf_arms.split(",") if part.strip()]
-    # The tolerance is fractional (0.05 = 5%). Refuse to reinterpret a number like
-    # 5 as 500%: a gate that silently changes magnitude is how a 5% rule becomes an
-    # unenforceable one.
     if not 0.0 < args.aa_tolerance <= 1.0:
         parser.error("--aa-tolerance is fractional: 0.05 means 5%")
     return Report(args).run()

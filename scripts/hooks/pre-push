@@ -1,20 +1,5 @@
 #!/usr/bin/env bash
-# Pre-push hook: run the cheap structural guards before a branch leaves the
-# machine.
-#
-# Why (2026-11 retro): every workflow in this repository is pull_request or
-# workflow_dispatch triggered, so a direct push is never verified, and the two
-# Nov-10 breakages reached the merge tree because nothing ran between "commit"
-# and "merge". A red structural guard here costs a second; the same break costs
-# a hotfix chain (`4d246a43` -> `73a60edf`) later.
-#
-# Install (opt-in, once per clone):
-#   git config core.hooksPath scripts/hooks
-# Then this runs automatically on `git push`; bypass with `git push --no-verify`
-# (and say why in the commit message if you do).
-#
-# The slow architecture gates are deliberately not run here; use
-# `scripts/check_repo_guards.sh` (no flag) when you touched model families.
+# Install with git config core.hooksPath scripts/hooks.
 set -uo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"

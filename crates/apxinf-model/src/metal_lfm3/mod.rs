@@ -36,18 +36,8 @@ pub fn load(
     )?)))
 }
 
-/// Render the lane ChatML prompt the frozen corpus and the registered gate use.
-///
-/// The checkpoint's `chat_template.jinja` is deliberately **not** used here. Even
-/// with `enable_thinking=false` that template appends `<think>` and the
-/// end-of-thinking token to the assistant prefix, i.e. the Hugging Face
-/// thinking-prefill protocol. That is a different protocol: it was never frozen
-/// against our corpus and it needs its own reference capture and gate. The
-/// verified protocol ends the assistant prefix after `<|im_start|>assistant\n`
-/// and lets the checkpoint emit `<think>` itself as its first generated token.
-///
-/// The prompt starts with the snapshot's BOS text token, which the tokenizer
-/// resolves to id 124894, exactly like the reference lane's `load_tokens`.
+/// Render ChatML through the assistant newline. The checkpoint template adds
+/// a thinking prefix even with thinking disabled. Here the model emits `<think>`.
 pub fn lane_chat_prompt(messages: &[serde_json::Value]) -> Result<String> {
     const IM_START: &str = "<|im_start|>";
     const IM_END: &str = "<|im_end|>";
@@ -85,18 +75,12 @@ pub fn lane_chat_prompt(messages: &[serde_json::Value]) -> Result<String> {
             "LFM3 lane ChatML: the conversation needs a user turn".into(),
         ));
     }
-    // Generation prompt: nothing after the newline, so the model emits `<think>`
-    // itself. Do not add the Hugging Face thinking prefix.
     text.push_str(IM_START);
     text.push_str("assistant\n");
     Ok(text)
 }
 
-/// Device-independent option admission, checked before the checkpoint is read.
-///
-/// This port implements exactly one prepared representation: the original BF16
-/// checkpoint executed eagerly. Everything that would silently change numerics
-/// or claim an unprepared capability is rejected here instead.
+/// Reject options incompatible with eager BF16 before loading any weights.
 fn admit(options: &LoadOptions) -> Result<()> {
     if options.synthetic.is_some()
         || options.config.is_some()

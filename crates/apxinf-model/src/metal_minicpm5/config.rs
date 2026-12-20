@@ -242,6 +242,7 @@ impl Variant {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "coreml")]
     #[test]
     fn ane_mlp_plan_accepts_counts_ranges_and_off() {
         assert_eq!(AneMlpPlan::parse("off").unwrap(), None);

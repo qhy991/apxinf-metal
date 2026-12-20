@@ -1,25 +1,5 @@
 #!/usr/bin/env python3
-"""Collect the mechanical half of a rework retrospective from git.
-
-The 2026-11 retrospective (see `skills/rework-retro/SKILL.md`) found that the
-expensive part of reviewing a week is not judgement, it is assembling evidence:
-which commits were repairs, which files kept changing, which patches were landed
-twice, which artifacts never reached the integration branch, and whether a merge
-dropped a side change. This script answers those questions deterministically so
-the retrospective starts from a table instead of a blank page.
-
-It reports observations only. It does not classify intent, rank root causes, or
-propose prevention -- those stay with the reviewer, because a keyword cannot tell
-a deliberate reversal from a repair.
-
-Sections (same letters the skill refers to):
-
-  A. corrective commits     -- heuristic subject match, with the files they touched
-  B. patch-id duplicates    -- identical diffs landed more than once
-  C. churn ranking          -- commits per file, split into all/corrective/docs
-  D. fix-on-fix chains      -- the same file repaired twice inside a short window
-  E. unlanded work          -- commits and files not reachable from the integration ref
-  F. merge drops            -- a side branch's change missing from the merge result
+"""Report repairs, repeated patches, file churn and unmerged work from Git history.
 
 Usage:
   scripts/retro_scan.py --since 2026-11-10 --until 2026-11-18 \\
@@ -42,17 +22,8 @@ from datetime import datetime
 from pathlib import Path
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_INTEGRATION_CANDIDATES = ("HEAD",)
 
-# Subject or body words that mark a commit as repair-shaped. This is a recall
-# heuristic, not a classifier: a deliberate reversal ("becomes the default") and
-# a republished artifact are both corrective in effect and may carry none of
-# these words. The skill says to read the full commit list once as well.
-# A commit is "repair-shaped" when its subject opens with a repair verb, or when
-# a documentation subject says it corrects/supersedes something, or a bench
-# subject says it restores a tool. Bare nouns are excluded on purpose: the first
-# version matched "add ... correctness probe" and "test ... regression evidence"
-# (8 false positives in one window, found by an independent dry run).
+# Match repair verbs at the start of subjects to avoid counting new regression tests.
 CORRECTIVE_SUBJECT = re.compile(
     r"(?i)^(?:fix|hotfix|revert|restore|republish|reinstate|re-land)\b"
 )
@@ -133,12 +104,8 @@ def normalize_instant(value: str) -> str:
 
 
 def resolve_integration(root: Path, explicit: str | None) -> str:
-    candidates = (explicit,) if explicit else DEFAULT_INTEGRATION_CANDIDATES
-    for candidate in candidates:
-        if not candidate:
-            continue
-        if git(root, "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}").returncode == 0:
-            return candidate
+    if explicit and git(root, "rev-parse", "--verify", "--quiet", f"{explicit}^{{commit}}").returncode == 0:
+        return explicit
     return "HEAD"
 
 
@@ -166,7 +133,7 @@ def collect_commits(root: Path, since: str, until: str) -> list[Commit]:
                 author_date=datetime.fromisoformat(author_date),
                 author=author,
                 subject=subject,
-                parents=parents.split() if parents.strip() else [],
+                parents=parents.split(),
             )
         )
     commits.sort(key=lambda commit: commit.date)
@@ -482,14 +449,8 @@ def is_ancestor(root: Path, sha: str, integration: str) -> bool:
 
 def section_unlanded(root: Path, commits: list[Commit], integration: str, limit: int = 12) -> dict:
     unlanded = [commit for commit in commits if not is_ancestor(root, commit.sha, integration)]
-    files: collections.Counter[str] = collections.Counter()
-    last_touch: dict[str, Commit] = {}
-    for commit in commits:  # chronological, so the last write wins
-        for path in commit.paths:
-            last_touch[path] = commit
-    for path, commit in last_touch.items():
-        if not is_ancestor(root, commit.sha, integration):
-            files[path] += 1
+    # Commits are chronological, so the last writer owns the current file.
+    last_touch = {path: commit.sha for commit in commits for path in commit.paths}
     rows: list[dict] = []
     squashed: list[dict] = []
     stranded: list[Commit] = []
@@ -519,9 +480,8 @@ def section_unlanded(root: Path, commits: list[Commit], integration: str, limit:
                 "branches": [branch.strip().lstrip("* ").strip() for branch in branches][:4],
             }
         )
-    stranded_files = [
-        path for path in sorted(files) if last_touch[path] in stranded
-    ]
+    stranded_shas = {commit.sha for commit in stranded}
+    stranded_files = sorted(path for path, sha in last_touch.items() if sha in stranded_shas)
     return {
         "integration_ref": integration,
         "unlanded_commits": len(unlanded),
@@ -682,10 +642,8 @@ def missing_paths(root: Path, revision: str, paths: list[str]) -> set[str]:
         return set()
     stdin = "".join(f"{revision}:{path}\n" for path in candidates)
     result = git(root, "cat-file", "--batch-check", stdin=stdin)
-    if result.returncode != 0:
-        return {path for path in candidates if not exists_at(root, revision, path)}
     lines = result.stdout.splitlines()
-    if len(lines) != len(candidates):
+    if result.returncode != 0 or len(lines) != len(candidates):
         return {path for path in candidates if not exists_at(root, revision, path)}
     return {path for path, line in zip(candidates, lines) if line.endswith(" missing")}
 
