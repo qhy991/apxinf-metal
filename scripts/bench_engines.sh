@@ -44,6 +44,13 @@
 #       --evidence-pattern 'n_past|prompt eval time'
 #
 #   # apxinf-native: the gateway has no bare-completion route
+#   # engine-primary timing basis (buffered-SSE servers; apxinf-serve on the M4)
+#   scripts/bench_engines.sh --protocol openai-chat --engine-timings ...
+#
+#   # ollama with a pinned context (M4: avoids a runner reload per num_ctx)
+#   scripts/bench_engines.sh --arm ollama --stage s1 --protocol ollama-generate \
+#       --ollama-num-ctx 16384 ...
+#
 #   scripts/bench_engines.sh --arm apxinf-native --stage s1 --protocol openai-chat \
 #       --endpoint http://127.0.0.1:8099 --model LFM3-1.7B \
 #       --binary-hash ... --model-hash ... --request-log .../requests.jsonl
@@ -81,6 +88,8 @@ timeout_s="900"
 evidence_log=""
 evidence_pattern=""
 request_log=""
+ollama_num_ctx=""
+engine_timings=""
 stream=""
 quantization=""
 prompt_protocol=""
@@ -113,6 +122,18 @@ while [[ $# -gt 0 ]]; do
         --evidence-log) need_value "$@"; evidence_log="$2"; shift 2 ;;
         --evidence-pattern) need_value "$@"; evidence_pattern="$2"; shift 2 ;;
         --request-log) need_value "$@"; request_log="$2"; shift 2 ;;
+        # M4 adaptation: ollama restarts its llama-server child whenever the
+        # per-request num_ctx changes (observed 2026-11-18: one runner start per
+        # request), so a context ladder turns prefill into model reload. Pin one
+        # num_ctx for every request to keep the arm comparable to llama.cpp's
+        # fixed -c. 0/empty keeps the legacy per-case behaviour.
+        --ollama-num-ctx) need_value "$@"; ollama_num_ctx="$2"; shift 2 ;;
+        # Primary timing basis = the engine's own reported durations. Required when
+        # a server buffers its SSE until generation completes (observed on
+        # apxinf-serve 2026-11-18: first content delta at wall, decode window ~0),
+        # so a client-observed decode window would be degenerate. Applied to both
+        # arms of a pair so the table has one basis.
+        --engine-timings) engine_timings="1"; shift ;;
         --quantization) need_value "$@"; quantization="$2"; shift 2 ;;
         --prompt-protocol) need_value "$@"; prompt_protocol="$2"; shift 2 ;;
         --stream) stream="1"; shift ;;
@@ -207,6 +228,7 @@ export BENCH_CONTEXTS="$contexts" BENCH_GEN_LENGTHS="$gen_lengths" BENCH_COUNT="
 export BENCH_S3_LENGTH="$s3_length" BENCH_WARMUP="$warmup" BENCH_TIMEOUT="$timeout_s"
 export BENCH_EVIDENCE_LOG="$evidence_log" BENCH_EVIDENCE_PATTERN="$evidence_pattern"
 export BENCH_REQUEST_LOG="$request_log" BENCH_STREAM="$stream" BENCH_DRY_RUN="$dry_run"
+export BENCH_OLLAMA_NUM_CTX="$ollama_num_ctx" BENCH_ENGINE_TIMINGS="$engine_timings"
 export BENCH_QUANTIZATION="$quantization" BENCH_PROMPT_PROTOCOL="$prompt_protocol"
 
 # The request machinery lives in one embedded Python program: bash cannot time an
@@ -222,6 +244,12 @@ from statistics import median
 
 CFG = {key[len("BENCH_"):].lower(): value for key, value in os.environ.items() if key.startswith("BENCH_")}
 REPO = CFG["repo_root"]
+# The request-log correlation lives in scripts/bench_engines_request_log.py so it
+# can be exercised by a fixture test without a host or a model:
+#   python3 scripts/test_bench_engines_request_log.py
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+from bench_engines_request_log import attach_request_log  # noqa: E402
+
 STAGE = CFG["stage"]
 PROTOCOL = CFG["protocol"]
 STREAM = CFG["stream"] == "1"
@@ -477,7 +505,11 @@ def payload_for(case, prompt):
         "options": {
             "temperature": 0.0,
             "num_predict": case["max_tokens"],
-            "num_ctx": max(case.get("context", 0), case["target_tokens"] + case["max_tokens"] + 16),
+            # Pinned when --ollama-num-ctx is given: a changing num_ctx makes ollama
+            # reload its runner (and the reload lands inside TTFT), so the context
+            # ladder must not double as a model-reload ladder.
+            "num_ctx": int(CFG["ollama_num_ctx"]) if CFG.get("ollama_num_ctx")
+            else max(case.get("context", 0), case["target_tokens"] + case["max_tokens"] + 16),
         },
     }
     if SEED is not None:
@@ -654,60 +686,6 @@ def response_id(document, events):
         if event.get("id"):
             return event["id"]
     return None
-
-
-# --------------------------------------------------- apxinf request-log glue ---
-def request_log_entries(path):
-    entries = {}
-    if not path:
-        return entries
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if record.get("request_id"):
-                    entries[record["request_id"]] = record
-    except OSError:
-        return {}
-    return entries
-
-
-def attach_request_log(records, path):
-    entries = request_log_entries(path)
-    if not entries:
-        return 0
-    matched = 0
-    for record in records:
-        identifier = record.get("response_id") or ""
-        key = identifier.split("-", 1)[1] if identifier.startswith("chatcmpl-") else identifier
-        entry = entries.get(key)
-        if entry is None and record.get("prompt_tokens") and record.get("completion_tokens"):
-            candidates = [
-                candidate for candidate in entries.values()
-                if candidate.get("prompt_tokens") == record["prompt_tokens"]
-                and candidate.get("completion_tokens") == record["completion_tokens"]
-                and candidate.get("kind") in (None, "chat")
-            ]
-            entry = candidates[-1] if len(candidates) == 1 else None
-        if entry is None:
-            continue
-        # Engine-reported durations stay flat next to the client ones: the report
-        # reads one schema for every arm and never has to know which surface the
-        # number came from.
-        record["engine_prefill_ms"] = entry.get("prefill_ms")
-        record["engine_decode_ms"] = entry.get("decode_ms")
-        record["engine_decode_ms_per_token"] = entry.get("decode_ms_per_token")
-        record["engine_decode_tokens"] = entry.get("completion_tokens")
-        record["engine_ttft_ms"] = entry.get("ttft_ms")
-        record["engine_source"] = "apxinf.request_log"
-        matched += 1
-    return matched
 
 
 # ---------------------------------------------------------------- evidence ---
@@ -904,8 +882,42 @@ def main():
         records.append(record)
 
     samples = [record for record in records if not record.get("warmup")]
+    recorded_at = utc_now()
+    ledger_join = {"enabled": bool(CFG["request_log"]), "matched": 0,
+                   "by_request_id": 0, "by_order": 0}
     if CFG["request_log"]:
-        attach_request_log(samples, CFG["request_log"])
+        ledger_join["matched"] = attach_request_log(
+            samples, CFG["request_log"],
+            window=(started_at, recorded_at), n_warmup=int(CFG["warmup"]))
+        ledger_join["by_request_id"] = sum(1 for r in samples if r.get("engine_ledger_join") == "request_id")
+        ledger_join["by_order"] = sum(1 for r in samples if r.get("engine_ledger_join") == "ordered")
+
+    # Engine-primary timing basis (see --engine-timings). The client-observed
+    # values are kept under *_observed so the file still shows what the socket
+    # delivered, but they no longer decide the primary metric.
+    if CFG.get("engine_timings") == "1":
+        for record in samples:
+            engine_prefill = record.get("engine_prefill_ms")
+            engine_decode = record.get("engine_decode_ms")
+            if engine_prefill is None and engine_decode is None:
+                continue
+            record["client_ttft_ms_observed"] = record.get("client_ttft_ms")
+            record["client_decode_ms_observed"] = record.get("client_decode_ms")
+            record.pop("client_ttft_ms", None)
+            record.pop("client_decode_ms", None)
+            if engine_prefill is not None:
+                record["ttft_ms"] = engine_prefill
+                record["ttft_basis"] = "engine"
+                if record.get("prompt_tokens"):
+                    record["prefill_tok_s"] = record["prompt_tokens"] / (engine_prefill / 1000.0)
+            if engine_decode is not None:
+                tokens = record.get("completion_tokens") or record.get("engine_decode_tokens") or 1
+                tokens = max(tokens - 1, 1)
+                record["decode_ms"] = engine_decode
+                record["decode_tokens"] = tokens
+                record["decode_ms_per_token"] = engine_decode / tokens
+                record["decode_tok_s"] = 1000.0 / record["decode_ms_per_token"]
+                record["decode_basis"] = "engine"
 
     # Fallback prompt counts for streamed responses that omitted usage.
     if any(record.get("prompt_tokens") is None and record.get("status") == "ok" for record in samples) \
@@ -935,7 +947,7 @@ def main():
         "endpoint": CFG["endpoint"],
         "model": CFG["model"],
         "started_at": started_at,
-        "finished_at": utc_now(),
+        "finished_at": recorded_at,
         "artifact": identity,
         "host": {"before": host_before, "after": host_after},
         "corpus": {**corpus_info, "sha256": corpus_sha, "case_count": len(cases)},
@@ -948,6 +960,8 @@ def main():
             "timeout_s": MAX_WAIT,
         },
         "cases": cases,
+        "timing_primary": "engine" if CFG.get("engine_timings") == "1" else "client-first",
+        "request_log": {"path": CFG["request_log"] or None, **ledger_join},
         "requests": records,
         "evidence": {
             "engaged": engaged,
