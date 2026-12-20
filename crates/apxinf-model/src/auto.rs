@@ -218,6 +218,34 @@ impl LoadedModel {
         }
     }
 
+    pub fn sequence_capacity(&self) -> Option<usize> {
+        match self {
+            Self::Text { model, .. } => model.sequence_capacity(),
+            _ => None,
+        }
+    }
+
+    pub fn vision_contract(&self) -> Option<&crate::vision_preprocess::VisionContract> {
+        match self {
+            Self::Text { model, .. } => model.vision_contract(),
+            _ => None,
+        }
+    }
+
+    pub fn prepare_images(
+        &self,
+        tokens: &[u32],
+        images: &[crate::vision_preprocess::DecodedImage],
+        limit: usize,
+    ) -> Result<crate::vision_preprocess::PreparedVision> {
+        match self {
+            Self::Text { model, .. } => model.prepare_images(tokens, images, limit),
+            _ => Err(Error::Other(
+                "decoded image generation needs a text runtime".into(),
+            )),
+        }
+    }
+
     /// Model plus deployment generation settings before request overrides.
     pub fn generation_defaults(&self) -> Result<&GenerationOptions> {
         match self {
@@ -550,6 +578,10 @@ impl AutoModel {
         }
 
         if matches!(model_name, "pi05" | "pi05-cuda" | "pi05-hip") {
+            if device == Device::Cpu && model_name == "pi05" {
+                let config = options.config.as_ref().map(cpu_pi05_config);
+                return crate::cpu_pi05::load(path, options, config);
+            }
             #[cfg(feature = "hip")]
             if matches!(device, Device::Hip(_)) {
                 let config = options.config.as_ref().map(hip_pi05_config);
@@ -560,7 +592,7 @@ impl AutoModel {
             return crate::pi05::load_with_cuda_new(path, device, options);
 
             #[cfg(not(feature = "cuda"))]
-            return Err(Error::Other("PI0.5 requires CUDA or HIP support".into()));
+            return Err(Error::Other("PI0.5 requires CPU, CUDA or HIP support".into()));
         }
 
         // The CUDA d3 loader is the only d3 implementation on CUDA/CPU. On
@@ -700,6 +732,40 @@ fn metal_registry_name(model_name: &str) -> String {
             "metal_{}",
             model_name.strip_suffix("-mlx").unwrap_or(model_name)
         )
+    }
+}
+
+fn cpu_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::cpu_pi05::Config {
+    let gemma = |g: &crate::pi05::GemmaVariantConfig| crate::cpu_pi05::config::GemmaConfig {
+        width: g.width,
+        depth: g.depth,
+        mlp_dim: g.mlp_dim,
+        num_heads: g.num_heads,
+        num_kv_heads: g.num_kv_heads,
+        head_dim: g.head_dim,
+    };
+    crate::cpu_pi05::Config {
+        action_dim: frontend.action_dim,
+        action_horizon: frontend.action_horizon,
+        max_token_len: frontend.max_token_len,
+        num_flow_steps: frontend.num_flow_steps,
+        flow_start_time: frontend.flow_start_time,
+        num_views: frontend.num_views,
+        image_size: frontend.image_size,
+        patch_size: frontend.patch_size,
+        vision_width: frontend.vision_width,
+        vision_depth: frontend.vision_depth,
+        vision_mlp_dim: frontend.vision_mlp_dim,
+        vision_heads: frontend.vision_heads,
+        vision_head_dim: frontend.vision_head_dim,
+        vocab_size: frontend.vocab_size,
+        rms_norm_eps: frontend.rms_norm_eps,
+        layer_norm_eps: frontend.layer_norm_eps,
+        rope_theta: frontend.rope_theta,
+        time_min_period: frontend.time_min_period,
+        time_max_period: frontend.time_max_period,
+        language: gemma(&frontend.language),
+        action_expert: gemma(&frontend.action_expert),
     }
 }
 

@@ -14,7 +14,7 @@ fn encoded(format: ImageFormat, width: u32, height: u32) -> Vec<u8> {
     bytes.into_inner()
 }
 fn part(bytes: &[u8], mime: &str) -> Value {
-    json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{}",base64::encode(bytes))}})
+    json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{}",STANDARD.encode(bytes))}})
 }
 #[test]
 fn decoded_images_preserve_message_and_block_order_in_memory() {
