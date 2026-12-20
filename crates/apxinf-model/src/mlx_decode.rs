@@ -27,8 +27,9 @@ struct PendingToken {
 }
 
 impl PendingToken {
-    fn new(logits: &Array) -> Result<Self> {
+    fn submit(stream: &Stream, logits: &Array) -> Result<Self> {
         let (feed, checked) = greedy_token_arrays(logits)?;
+        stream.async_eval(std::slice::from_ref(&checked))?;
         Ok(Self { feed, checked })
     }
 
@@ -49,10 +50,16 @@ impl PendingToken {
     }
 }
 
+enum Cursor {
+    Prefill(PendingToken),
+    Deferred(Array),
+    Pending(PendingToken),
+    Exhausted,
+}
+
 pub(crate) struct GreedySequence<'a, M: DeviceDecode> {
     model: &'a mut M,
-    current: Option<PendingToken>,
-    successor: Option<PendingToken>,
+    cursor: Cursor,
     prompt_end: usize,
     failed: bool,
     finished: bool,
@@ -60,38 +67,53 @@ pub(crate) struct GreedySequence<'a, M: DeviceDecode> {
 
 impl<'a, M: DeviceDecode> GreedySequence<'a, M> {
     pub(crate) fn new(model: &'a mut M, first: Array, prompt_end: u32) -> Result<Self> {
+        Self::start(model, first, prompt_end, Cursor::Pending)
+    }
+
+    /// Return the prefill token before building the first decode graph.
+    pub(crate) fn publish_first(model: &'a mut M, first: Array, prompt_end: u32) -> Result<Self> {
+        Self::start(model, first, prompt_end, Cursor::Prefill)
+    }
+
+    fn start(
+        model: &'a mut M,
+        first: Array,
+        prompt_end: u32,
+        initial: fn(PendingToken) -> Cursor,
+    ) -> Result<Self> {
         let mut sequence = Self {
             model,
-            current: None,
-            successor: None,
+            cursor: Cursor::Exhausted,
             prompt_end: prompt_end as usize,
             failed: false,
             finished: false,
         };
-        sequence.current = Some(PendingToken::new(&first)?);
-        sequence.model.stream().async_eval(&[sequence
-            .current
-            .as_ref()
-            .unwrap()
-            .checked
-            .clone()])?;
+        sequence.cursor = initial(PendingToken::submit(sequence.model.stream(), &first)?);
         Ok(sequence)
     }
 
+    fn submit_next(&mut self, feed: &Array) -> Result<PendingToken> {
+        let logits = self.model.decode(feed)?;
+        PendingToken::submit(self.model.stream(), &logits)
+    }
+
     fn advance(&mut self, lookahead: bool) -> Result<GeneratedToken> {
-        let current = self
-            .current
-            .as_ref()
-            .ok_or(Error::Contract("token sequence exhausted"))?;
+        let current = match std::mem::replace(&mut self.cursor, Cursor::Exhausted) {
+            Cursor::Prefill(first) => {
+                let token = first.read()?;
+                if lookahead {
+                    self.cursor = Cursor::Deferred(first.feed);
+                }
+                return Ok(token);
+            }
+            Cursor::Deferred(feed) => self.submit_next(&feed)?,
+            Cursor::Pending(token) => token,
+            Cursor::Exhausted => return Err(Error::Contract("token sequence exhausted")),
+        };
         if lookahead {
-            let logits = self.model.decode(&current.feed)?;
-            self.successor = Some(PendingToken::new(&logits)?);
-            let outputs = [self.successor.as_ref().unwrap().checked.clone()];
-            self.model.stream().async_eval(&outputs)?;
+            self.cursor = Cursor::Pending(self.submit_next(&current.feed)?);
         }
-        let token = current.read()?;
-        self.current = self.successor.take();
-        Ok(token)
+        current.read()
     }
 }
 
@@ -235,6 +257,37 @@ mod tests {
             fail_decode,
         };
         (LoadedModel::text(Box::new(model)), observed)
+    }
+
+    #[test]
+    fn cpu_publish_first_defers_decode_then_resumes_lookahead() -> Result<()> {
+        for stop_after_first in [true, false] {
+            let observed = Rc::new(RefCell::new(Observed::default()));
+            let mut model = Model {
+                stream: Stream::cpu()?,
+                observed: observed.clone(),
+                prompt: 2,
+                tokens: vec![Some(2), Some(3), Some(1)],
+                fail_decode: false,
+            };
+            observed.borrow_mut().position = model.prompt;
+            let first = model.logits(0)?;
+            let mut sequence = Box::new(GreedySequence::publish_first(&mut model, first, 2)?);
+            assert_eq!(sequence.next(true)?.token_id, 2);
+            assert!(observed.borrow().enqueues.is_empty());
+            if stop_after_first {
+                sequence.finish(1)?;
+                assert!(observed.borrow().enqueues.is_empty());
+                assert_eq!(observed.borrow().finishes, vec![Some(2)]);
+            } else {
+                assert_eq!(sequence.next(true)?.token_id, 3);
+                assert_eq!(observed.borrow().enqueues, vec![(2, 4), (3, 4)]);
+                assert_eq!(sequence.next(false)?.token_id, 1);
+                sequence.finish(3)?;
+                assert_eq!(observed.borrow().finishes, vec![Some(4)]);
+            }
+        }
+        Ok(())
     }
 
     #[test]

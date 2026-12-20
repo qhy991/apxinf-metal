@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use apxinf_core::Device;
-use apxinf_model::{
-    AutoModel, GenerationOptions, LlmInput, LoadOptions, SamplingMode, SpeechRequest,
-};
+use apxinf_model::{AutoModel, GenerationOptions, LlmInput, LoadOptions, SpeechRequest};
 use apxinf_tokenizer::{ChatMessage, Tokenizer};
 use serde_json::{json, Map, Value};
 
@@ -66,6 +64,30 @@ struct Request {
     audio: Option<Vec<f32>>,
 }
 
+fn checkpoint_prompt(
+    tokenizer: &Tokenizer,
+    messages: &[Value],
+    thinking: Value,
+) -> Fallible<String> {
+    let messages = messages
+        .iter()
+        .map(|m| {
+            let content = text(m, "content")?;
+            match text(m, "role")? {
+                "system" => Ok(ChatMessage::system(content)),
+                "user" => Ok(ChatMessage::user(content)),
+                "assistant" => Ok(ChatMessage::assistant(content)),
+                other => Err(format!("unsupported message role {other}")),
+            }
+        })
+        .collect::<Fallible<Vec<_>>>()?;
+    let mut options = Map::new();
+    options.insert("enable_thinking".into(), thinking);
+    tokenizer
+        .apply_chat_template_with_options(&messages, &options)
+        .map_err(|e| e.to_string())
+}
+
 /// Exactly `fixed_output_tokens` greedy tokens: EOS does not stop generation,
 /// so every implementation does the same decode work.
 fn generate_fixed(
@@ -80,35 +102,31 @@ fn generate_fixed(
     let started = Instant::now();
     let messages = field(case, "messages")?
         .as_array()
-        .ok_or("messages must be an array")?
-        .iter()
-        .map(|m| {
-            let content = text(m, "content")?;
-            match text(m, "role")? {
-                "system" => Ok(ChatMessage::system(content)),
-                "user" => Ok(ChatMessage::user(content)),
-                "assistant" => Ok(ChatMessage::assistant(content)),
-                other => Err(format!("unsupported message role {other}")),
+        .ok_or("messages must be an array")?;
+    let thinking = settings
+        .get("enable_thinking")
+        .cloned()
+        .unwrap_or(json!(false));
+    let implementation = model
+        .text_mut()
+        .map_err(|e| e.to_string())?
+        .preparation_status()
+        .implementation;
+    let prompt = match implementation {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        "metal_lfm3" => {
+            if thinking != false {
+                return Err("LFM3 lane ChatML requires enable_thinking=false".into());
             }
-        })
-        .collect::<Fallible<Vec<_>>>()?;
-    let mut options = Map::new();
-    let thinking = settings.get("enable_thinking").cloned();
-    options.insert("enable_thinking".into(), thinking.unwrap_or(json!(false)));
-    let prompt = tokenizer
-        .apply_chat_template_with_options(&messages, &options)
-        .map_err(|e| e.to_string())?;
+            apxinf_model::metal_lfm3::lane_chat_prompt(messages).map_err(|e| e.to_string())?
+        }
+        _ => checkpoint_prompt(tokenizer, messages, thinking)?,
+    };
     let prompt_ids = tokenizer.encode(&prompt).map_err(|e| e.to_string())?;
     if prompt_ids.len() + count > unsigned(settings, "max_context")? as usize {
         return Err("prompt plus output budget exceeds the declared context".into());
     }
-    let generation = GenerationOptions {
-        max_new_tokens: Some(count),
-        eos_token_ids: Some(Vec::new()),
-        sampling_mode: Some(SamplingMode::Greedy),
-        return_logprob: Some(false),
-        ..GenerationOptions::default()
-    };
+    let generation = GenerationOptions::greedy(count, None);
     let (mut tokens, mut first) = (Vec::with_capacity(count), None);
     model
         .generate_streaming_with_options(LlmInput::text(&prompt_ids), &generation, |token| {

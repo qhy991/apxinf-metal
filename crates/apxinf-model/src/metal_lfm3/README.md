@@ -14,7 +14,7 @@ code.
 | Item | Value |
 | --- | --- |
 | Checkpoint | `LiquidAI/LFM3-1.7B` BF16 safetensors (286 tensors, 3.45 GB) |
-| Precision / variant | BF16 only; `auto` and `bf16-eager` (the only implemented variant) |
+| Precision / variant | BF16 only. `auto` selects `bf16-eager`. Choose `bf16-pipelined` for greedy lookahead. |
 | Config pins | hidden 2048, intermediate 7680, 24 layers (13 `conv` / 6 `full_attention` / 5 `sliding_attention`), 16 query / 4 KV heads of 128, vocab 128000, norm eps 1e-5, conv width 7, sliding window 256, tied embeddings, sandwich norms |
 | Rotary | two schemes: full theta 1e6 with partial factor 0.5 (64 rotated dims), sliding theta 1e4 (128 rotated dims); zero tail, FP32 tables |
 | Context | **8192 positions** total (`MAX_CONTEXT`). The checkpoint declares 262144, but full-attention layers keep an unbounded dense KV row (12 KiB/token over six layers), so this port admits a smaller envelope instead of promising the checkpoint bound. |
@@ -47,12 +47,31 @@ f  = post_ffn_norm(feed_forward(ffn_norm(x))); x = x + f
 - MLP: `silu(w1) * w3 -> w2`.
 - Head: `embedding_norm` then the tied embedding used as `lm_head`.
 
-Prefill evaluates every layer boundary; decode builds one graph per token and
-evaluates once. Request state is dense KV rows (`[1, 4, capacity, 128]` per
-attention layer; sliding layers read only their last 256 keys) plus
-`[1, 2048, 6]` conv history per conv layer. `preparation_status` reports
-`bf16-eager` with **no** compiled or captured scope: this family composes eager
-device primitives only, and claiming otherwise would be false.
+Multi-token prefill normally evaluates each layer separately. Single-token
+steps use one graph per token. Each attention layer retains dense KV rows
+(`[1, 4, capacity, 128]`). Sliding layers read only the last 256 keys.
+Each conv layer keeps a `[1, 2048, 6]` history. `preparation_status` reports the
+selected variant. All variants use eager MLX operations.
+
+### Optional pipelined decoding
+
+Pass `--model-variant bf16-pipelined` to the native server or set
+`LoadOptions.model_variant` to `Some("bf16-pipelined".into())`. The model uses
+the original BF16 weights. When the prompt fits in one sliding window
+(up to 256 tokens), prefill evaluates the final logits, KV updates and
+convolution history together. Longer prompts and multi-token continuations
+still evaluate each layer separately.
+
+The model publishes the first token before building a decode step. Starting
+with the second token, the MLX stream can prepare one successor while the
+caller receives the current token. On EOS or cancellation, the model restores
+the convolution windows and KV position to the published prefix.
+
+Lookahead requires backend greedy selection with neutral penalties and
+no log-probability request. Caller-supplied samplers and public `forward`
+remain synchronous. To disable lookahead while retaining short prefill, set
+`APXINF_MLX_SYNC_DECODE=1` in the process running MLX. To restore the default
+schedule on the native server, select `--model-variant bf16-eager`.
 
 ## Prompt protocol: lane ChatML, and why the checkpoint template is not used
 
