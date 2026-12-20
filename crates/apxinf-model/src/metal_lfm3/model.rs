@@ -4,9 +4,14 @@
 use super::{
     config::{LayerKind, Lfm3Config},
     weights::{LayerWeights, Mixer, Weights},
+    Variant,
 };
-use crate::llm_trait::{LlmInput, LlmTrait, TextPreparationState, TextPreparationStatus};
-use apxinf_core::{Backend, Device, Error, Result, Tensor};
+use crate::llm_trait::{
+    LlmInput, LlmTrait, SyncTokenSequence, TextPreparationState, TextPreparationStatus,
+    TokenSequence,
+};
+use crate::mlx_decode::{DecodeFinish, DeviceDecode, GreedySequence};
+use apxinf_core::{Backend, Device, Error, Result, Tensor, TokenSampler, TokenSamplingParams};
 use apxinf_loader::ModelConfig;
 use apxinf_mlx::{fusions::CausalDepthwiseConv, Array, MlxBackend, MlxDType, Stream};
 use std::{collections::HashMap, sync::Arc};
@@ -110,6 +115,7 @@ enum LayerState {
 
 pub struct Lfm3Model {
     config: Lfm3Config,
+    variant: Variant,
     backend: MlxBackend,
     weights: Weights,
     /// Compiled `apxinf_causal_depthwise_conv` pipeline for the decode step.
@@ -121,6 +127,9 @@ pub struct Lfm3Model {
     /// Conv input history `[1, hidden, conv_L_cache - 1]` per conv layer.
     initial_conv: Vec<Option<Array>>,
     conv: Vec<Option<Array>>,
+    /// Before the one speculative step. MLX arrays are immutable, so these
+    /// references preserve the windows without copying any device storage.
+    conv_snapshot: Option<Vec<Option<Array>>>,
     cos_full: Option<Array>,
     sin_full: Option<Array>,
     cos_sliding: Option<Array>,
@@ -136,6 +145,15 @@ impl Lfm3Model {
         tensors: HashMap<String, Tensor>,
         backend: Arc<dyn Backend>,
     ) -> Result<Self> {
+        Self::new_with_variant(config, tensors, backend, Variant::Eager)
+    }
+
+    pub(super) fn new_with_variant(
+        config: Lfm3Config,
+        tensors: HashMap<String, Tensor>,
+        backend: Arc<dyn Backend>,
+        variant: Variant,
+    ) -> Result<Self> {
         config.validate()?;
         config.validate_checkpoint_scope()?;
         let backend = backend
@@ -149,6 +167,7 @@ impl Lfm3Model {
         let layers = config.num_hidden_layers;
         let mut model = Self {
             config,
+            variant,
             backend,
             weights,
             causal_conv,
@@ -157,6 +176,7 @@ impl Lfm3Model {
             kv: vec![None; layers],
             initial_conv: vec![None; layers],
             conv: vec![None; layers],
+            conv_snapshot: None,
             cos_full: None,
             sin_full: None,
             cos_sliding: None,
@@ -652,8 +672,7 @@ impl Lfm3Model {
         hidden.add(&down)
     }
 
-    /// Build and evaluate one layer. `None` means a single-token step whose
-    /// state the caller evaluates once with the logits.
+    /// Evaluate this layer now or leave its state for the graph caller.
     fn run_layer(
         &mut self,
         x: &Array,
@@ -750,17 +769,45 @@ impl Lfm3Model {
     fn execute_inner(&mut self, token_ids: &[u32], last_only: bool) -> Result<Tensor> {
         let stream = self.backend.stream().clone();
         let len = token_ids.len();
-        let start = self.position;
-        let end = start + len;
         let ids: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
         let ids = Array::from_i32(&stream, &[len], &ids)?;
+        let multi_row = len > 1;
+        let short_prefill = multi_row
+            && last_only
+            && self.position == 0
+            && len <= self.config.window()
+            && self.variant == Variant::Pipelined;
+        let per_layer_eval = multi_row && !short_prefill;
+        let logits = self.build_graph(&ids, len, last_only, per_layer_eval)?;
+        let mut required = vec![logits.clone()];
+        if !per_layer_eval {
+            for kv in self.kv.iter().flatten() {
+                required.push(kv.keys.clone());
+                required.push(kv.values.clone());
+            }
+            required.extend(self.conv.iter().flatten().cloned());
+        }
+        stream.eval(&required)?;
+        if short_prefill {
+            static ACTIVE: std::sync::Once = std::sync::Once::new();
+            ACTIVE.call_once(|| eprintln!("LFM3 short prefill graph active"));
+        }
+        self.position += len;
+        self.backend.from_array(logits)
+    }
+
+    fn build_graph(
+        &mut self,
+        ids: &Array,
+        len: usize,
+        last_only: bool,
+        per_layer_eval: bool,
+    ) -> Result<Array> {
+        let start = self.position;
         let mut x = self
             .weights
-            .embed(&ids)?
+            .embed(ids)?
             .reshape(&[1, len, self.config.hidden_size])?;
-        // A prompt chunk evaluates every layer boundary (bounded peak memory);
-        // a single-token step keeps one graph and evaluates once below.
-        let per_layer_eval = len > 1;
         for layer_idx in 0..self.config.num_hidden_layers {
             x = self
                 .run_layer(&x, layer_idx, start, len, per_layer_eval)
@@ -773,33 +820,90 @@ impl Lfm3Model {
         } else {
             hidden
         };
-        let logits = self
-            .weights
+        self.weights
             .project(&rows)
             .map_err(|e| err(format!("head projection: {e}")))?
             .reshape(&[rows.shape()[1], self.config.vocab_size])
-            .map_err(|e| err(format!("head reshape rows={:?}: {e}", rows.shape())))?;
-        let mut required: Vec<Array> = vec![logits.clone()];
-        if !per_layer_eval {
-            for state in &self.kv {
-                if let Some(kv) = state {
-                    required.push(kv.keys.clone());
-                    required.push(kv.values.clone());
-                }
+            .map_err(|e| err(format!("head reshape rows={:?}: {e}", rows.shape())))
+    }
+}
+
+impl DeviceDecode for Lfm3Model {
+    fn stream(&self) -> &Stream {
+        self.backend.stream()
+    }
+
+    fn decode(&mut self, token: &Array) -> Result<Array> {
+        if self.invalid.is_some() || self.position >= self.capacity {
+            return Err(err("LFM3 decode requires valid prepared capacity"));
+        }
+        if token.shape() != [1] || token.dtype() != MlxDType::U32 {
+            return Err(err("LFM3 decode expects a single u32 device token"));
+        }
+        self.conv_snapshot
+            .get_or_insert_with(Vec::new)
+            .clone_from(&self.conv);
+        let logits = self.build_graph(token, 1, true, false).inspect_err(|e| {
+            self.invalid = Some(e.to_string());
+        })?;
+        self.position += 1;
+        Ok(logits)
+    }
+
+    fn finish_decode(&mut self, outcome: DecodeFinish) -> Result<()> {
+        let snapshot = self.conv_snapshot.take();
+        self.backend.stream().synchronize().inspect_err(|e| {
+            self.invalid = Some(e.to_string());
+        })?;
+        match (outcome, snapshot) {
+            (DecodeFinish::PublishedPosition(p), _)
+                if self.invalid.is_none() && p == self.position =>
+            {
+                Ok(())
             }
-            for state in &self.conv {
-                if let Some(conv) = state {
-                    required.push(conv.clone());
-                }
+            (DecodeFinish::PublishedPosition(p), Some(conv))
+                if self.invalid.is_none() && self.position.checked_sub(1) == Some(p) =>
+            {
+                // The next attention update overwrites KV row p before reading it.
+                // The convolution already shifted, so its old windows must be restored.
+                self.conv = conv;
+                self.position = p;
+                Ok(())
+            }
+            (DecodeFinish::Invalidated, _) => {
+                self.invalid
+                    .get_or_insert_with(|| "LFM3 greedy request failed or was abandoned".into());
+                Ok(())
+            }
+            _ => {
+                self.invalid = Some("invalid LFM3 greedy rollback position".into());
+                Err(err("invalid LFM3 greedy rollback position"))
             }
         }
-        stream.eval(&required)?;
-        self.position = end;
-        self.backend.from_array(logits)
     }
 }
 
 impl LlmTrait for Lfm3Model {
+    fn token_sequence<'a>(
+        &'a mut self,
+        first: Tensor,
+        sampler: Box<dyn TokenSampler>,
+        params: &TokenSamplingParams,
+        prompt_end: u32,
+    ) -> Result<Box<dyn TokenSequence + 'a>> {
+        if self.variant == Variant::Pipelined && crate::mlx_decode::enabled(params) {
+            let first = self.backend.array(&first)?;
+            let sequence = GreedySequence::publish_first(self, first, prompt_end)?;
+            static ACTIVE: std::sync::Once = std::sync::Once::new();
+            ACTIVE.call_once(|| eprintln!("LFM3 pipelined greedy decode active"));
+            Ok(Box::new(sequence))
+        } else {
+            Ok(Box::new(SyncTokenSequence::new(
+                self, first, sampler, prompt_end,
+            )))
+        }
+    }
+
     fn preparation_status(&self) -> TextPreparationStatus {
         let ready = self.invalid.is_none()
             && self.capacity > 0
@@ -815,9 +919,7 @@ impl LlmTrait for Lfm3Model {
                 TextPreparationState::Unprepared
             },
             implementation: "metal_lfm3",
-            variant: Some(VARIANT),
-            // This port composes eager device primitives only: no compiled or
-            // captured scope is claimed.
+            variant: Some(self.variant.name()),
             compiled_scopes: Vec::new(),
             prepared_prompt_tokens: None,
             prepared_sequence_lengths: Vec::new(),
@@ -868,6 +970,7 @@ impl LlmTrait for Lfm3Model {
     fn reset(&mut self) {
         self.kv = self.initial_kv.clone();
         self.conv = self.initial_conv.clone();
+        self.conv_snapshot = None;
         self.position = 0;
         self.invalid = None;
     }
@@ -879,6 +982,7 @@ impl LlmTrait for Lfm3Model {
         let layers = self.config.num_hidden_layers;
         self.kv = vec![None; layers];
         self.conv = vec![None; layers];
+        self.conv_snapshot = None;
         self.initial_kv = vec![None; layers];
         self.initial_conv = vec![None; layers];
         self.cos_full = None;
@@ -897,6 +1001,7 @@ impl LlmTrait for Lfm3Model {
         self.backend.stream().synchronize()?;
         self.kv = self.initial_kv.clone();
         self.conv = self.initial_conv.clone();
+        self.conv_snapshot = None;
         self.position = 0;
         self.invalid = None;
         self.backend.stream().synchronize()
@@ -908,9 +1013,6 @@ impl LlmTrait for Lfm3Model {
         }
     }
 }
-
-/// Implementation identity reported through `preparation_status`.
-pub const VARIANT: &str = "bf16-eager";
 
 #[cfg(test)]
 mod tests {
@@ -976,6 +1078,134 @@ mod tests {
         );
         assert_eq!(next.shape(), reference_next.shape());
         assert_eq!(next.to_f32_vec()?, reference_next.to_f32_vec()?);
+        Ok(())
+    }
+
+    fn continuation_state(model: &Lfm3Model) -> Result<Vec<u8>> {
+        let mut result = Vec::new();
+        for kv in model.kv.iter().flatten() {
+            for cache in [&kv.keys, &kv.values] {
+                result.extend(cache.slice_axis(2, 0, model.position())?.to_bytes()?);
+            }
+        }
+        for conv in model.conv.iter().flatten() {
+            result.extend(conv.to_bytes()?);
+        }
+        Ok(result)
+    }
+
+    #[test]
+    #[ignore = "requires shared Metal lock and APXINF_LFM3_TEST_MODEL"]
+    fn pipelined_greedy_matches_sync_and_restores_published_prefix() -> Result<()> {
+        use crate::llm_trait::{generate_streaming_controlled_with_sampler, GenerationRequest};
+        use crate::{GenerationCancellation, GenerationOptions, LoadedModel};
+
+        let path = std::env::var_os("APXINF_LFM3_TEST_MODEL")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| err("set APXINF_LFM3_TEST_MODEL to the LFM3 snapshot dir"))?;
+        let json = std::fs::read_to_string(path.join("config.json"))
+            .map_err(|e| err(format!("cannot read LFM3 config: {e}")))?;
+        let config = Lfm3Config::from_json(&json)?;
+        let (tensors, _) = apxinf_loader::safetensors::load_native_path(&path).map_err(err)?;
+        let mut model = Lfm3Model::new_with_variant(
+            config,
+            tensors,
+            Arc::new(MlxBackend::new(0)?),
+            Variant::Pipelined,
+        )?;
+        assert_eq!(model.preparation_status().variant, Some("bf16-pipelined"));
+        let prompt = [
+            124894, 124899, 5922, 207, 2992, 355, 278, 5205, 302, 3980, 39, 41774, 296, 734, 1858,
+            22,
+        ];
+        let input = LlmInput::text(&prompt);
+        let options = GenerationOptions::greedy(128, None);
+        let request = GenerationRequest {
+            input,
+            options: &options,
+        };
+
+        // A supplied sampler always selects the shared synchronous sequence.
+        let spec = apxinf_core::TokenSamplingSpec {
+            vocab_size: model.vocab_size(),
+            max_sequence_len: prompt.len() + 128,
+        };
+        let mut sampler = model.backend().create_token_sampler(spec)?;
+        let expected = generate_streaming_controlled_with_sampler(
+            &mut model,
+            request,
+            sampler.as_mut(),
+            |_| Ok(true),
+        )?
+        .token_ids();
+        assert_eq!(expected.len(), 128);
+        let actual = model.generate_streaming_with_options(request, |_| {})?;
+        assert_eq!(actual.token_ids(), expected);
+        assert_eq!(model.position(), prompt.len() + 127);
+
+        let stop = 12;
+        let short = GenerationOptions::greedy(stop, None);
+        generate_streaming_controlled_with_sampler(
+            &mut model,
+            GenerationRequest {
+                input,
+                options: &short,
+            },
+            sampler.as_mut(),
+            |_| Ok(true),
+        )?;
+        let state = continuation_state(&model)?;
+        let cancel = GenerationCancellation::default();
+        let mut published = 0;
+        let prefix = model.generate_streaming_cancellable_dyn(request, &cancel, &mut |_| {
+            published += 1;
+            if published == stop {
+                cancel.cancel();
+            }
+        })?;
+        assert_eq!(prefix.token_ids(), expected[..stop]);
+        assert_eq!(model.position(), prompt.len() + stop - 1);
+        assert!(
+            continuation_state(&model)? == state,
+            "KV prefix or convolution history changed"
+        );
+        for i in stop..stop + 16 {
+            let logits = model.forward(&[expected[i - 1]], model.position() as u32)?;
+            let (_, checked) = apxinf_mlx::greedy_token_arrays(&model.backend.array(&logits)?)?;
+            assert_eq!(checked.to_u32_scalar()?, expected[i]);
+        }
+
+        model.reset();
+        let first = model.prefill(input)?;
+        let mut seq = model.token_sequence(
+            first,
+            sampler,
+            &TokenSamplingParams::greedy(),
+            prompt.len() as u32,
+        )?;
+        assert!(
+            seq.overlaps_callbacks(),
+            "unset APXINF_MLX_SYNC_DECODE to test the pipeline"
+        );
+        assert_eq!(seq.next(true)?.token_id, expected[0]);
+        drop(seq);
+        assert_eq!(
+            model.preparation_status().state,
+            TextPreparationState::Invalidated
+        );
+        assert!(model
+            .forward(&[expected[0]], model.position() as u32)
+            .is_err());
+
+        // EOS on the first publication leaves only the prefill state.
+        let mut loaded = LoadedModel::text(Box::new(model));
+        let eos = GenerationOptions::greedy(8, Some(expected[0]));
+        let out = loaded.generate_streaming_with_options(input, &eos, |_| {})?;
+        assert_eq!(out.token_ids(), expected[..1]);
+        let next = loaded
+            .text_mut()?
+            .forward(&expected[..1], prompt.len() as u32)?;
+        assert_eq!(next.shape().dims(), &[1, spec.vocab_size]);
         Ok(())
     }
 }

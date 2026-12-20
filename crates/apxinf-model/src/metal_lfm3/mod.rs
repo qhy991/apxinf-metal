@@ -25,14 +25,14 @@ pub fn load(
     if !matches!(device, Device::Metal(_)) || backend.device() != device {
         return Err(Error::UnsupportedDevice(device));
     }
-    admit(options)?;
+    let variant = admit(options)?;
     let json = std::fs::read_to_string(path.join("config.json"))
         .map_err(|e| Error::Other(format!("cannot read LFM3 config: {e}")))?;
     let config = Lfm3Config::from_json(&json)?;
     config.validate_checkpoint_scope()?;
     let (tensors, _) = apxinf_loader::safetensors::load_native_path(path).map_err(Error::Other)?;
-    Ok(LoadedModel::text(Box::new(Lfm3Model::new(
-        config, tensors, backend,
+    Ok(LoadedModel::text(Box::new(Lfm3Model::new_with_variant(
+        config, tensors, backend, variant,
     )?)))
 }
 
@@ -80,8 +80,25 @@ pub fn lane_chat_prompt(messages: &[serde_json::Value]) -> Result<String> {
     Ok(text)
 }
 
-/// Reject options incompatible with eager BF16 before loading any weights.
-fn admit(options: &LoadOptions) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Variant {
+    Eager,
+    Pipelined,
+}
+
+const EAGER: &str = "bf16-eager";
+const PIPELINED: &str = "bf16-pipelined";
+
+impl Variant {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Eager => EAGER,
+            Self::Pipelined => PIPELINED,
+        }
+    }
+}
+
+fn admit(options: &LoadOptions) -> Result<Variant> {
     if options.synthetic.is_some()
         || options.config.is_some()
         || !options.assets.is_empty()
@@ -98,13 +115,14 @@ fn admit(options: &LoadOptions) -> Result<()> {
             .is_some_and(|dtype| dtype != DType::BF16)
     {
         return Err(Error::Other(
-            "metal_lfm3 requires the original BF16 checkpoint and no prepared variant; CUDA calibration/tuning, FP8 and synthetic options are unsupported".into(),
+            "metal_lfm3 requires the original BF16 checkpoint. CUDA calibration/tuning, FP8 and synthetic options are unsupported".into(),
         ));
     }
     match options.model_variant.as_deref().unwrap_or("auto") {
-        "auto" | "bf16-eager" => Ok(()),
+        "auto" | EAGER => Ok(Variant::Eager),
+        PIPELINED => Ok(Variant::Pipelined),
         other => Err(Error::Other(format!(
-            "unsupported LFM3 MLX variant `{other}`; implemented: auto, bf16-eager"
+            "unsupported LFM3 MLX variant `{other}`. Choose auto, {EAGER} or {PIPELINED}"
         ))),
     }
 }
@@ -122,9 +140,12 @@ mod tests {
 
     #[test]
     fn admission_needs_no_device_or_checkpoint() {
-        assert!(admit(&options(None)).is_ok());
-        assert!(admit(&options(Some("auto"))).is_ok());
-        assert!(admit(&options(Some("bf16-eager"))).is_ok());
+        for value in [None, Some("auto"), Some("bf16-eager")] {
+            assert_eq!(admit(&options(value)).unwrap(), Variant::Eager);
+        }
+        let variant = admit(&options(Some("bf16-pipelined"))).unwrap();
+        assert_eq!(variant, Variant::Pipelined);
+        assert_eq!(variant.name(), "bf16-pipelined");
         assert!(admit(&options(Some("mixed-w8"))).is_err());
         let mut with_asset = options(None);
         with_asset.assets.insert("draft".into(), "draft".into());

@@ -69,12 +69,19 @@ swallow MLX failures: use a fallible family preparation method, or retain an
 invalidated error returned by the next fallible call.
 
 Compiled Qwen3 and ordinary compiled MiniCPM5 use one-step greedy lookahead.
+LFM3 opts in with `--model-variant bf16-pipelined` or the equivalent
+`LoadOptions.model_variant`. For prompts of up to 256 tokens, prefill evaluates
+logits and state together. LFM3 publishes the first token before submitting
+a successor. Subsequent reads use the shared lookahead schedule.
 `greedy_token_arrays` produces an in-vocabulary device ID and a checked ID with
 an invalid-logits sentinel. `mlx_decode.rs` submits only the next checked ID
 with `async_eval` before reading the current checked ID with
 `to_bytes_ready`. The latter waits only for that array. Stop/error cleanup drains
 the stream; EOS/cancellation then trims the unused logical position. No KV
-snapshot is retained. `APXINF_MLX_SYNC_DECODE=1` selects the synchronous fallback.
+snapshot is retained. LFM3 also restores its convolution windows when it
+discards a step. Caller-supplied samplers keep the synchronous schedule.
+`APXINF_MLX_SYNC_DECODE=1` selects synchronous decoding in the MLX process.
+Use `bf16-eager` for synchronous LFM3 serving.
 Async generation profiles include callback wall time and the final drain, since
 callbacks can overlap GPU execution. Other variants keep their existing schedule.
 
@@ -91,8 +98,8 @@ placing a model-name switch in the backend. Reuse the existing registry,
 
 ### Implemented text selections
 
-The `mlx` Cargo feature registers `metal_qwen3`, `metal_minicpm5`, `metal_clef`
-and `metal_d3` with `AutoModel`. `Device::Metal(N)` resolves a `metal_<family>`
+The `mlx` Cargo feature registers `metal_qwen3`, `metal_minicpm5`, `metal_lfm3`,
+`metal_clef` and `metal_d3` with `AutoModel`. `Device::Metal(N)` resolves a `metal_<family>`
 implementation; the CLI accepts `metal[:N]` and `mlx[:N]`, and displays `metal:N`;
 native MLX currently accepts only index 0 and rejects other indices before
 creating a stream. A missing feature, unsupported device or absent family
@@ -120,6 +127,7 @@ Metal; Qwen3 checkpoint detection still works.
 | MiniCPM5 `bf16-public` | Official 2B BF16 geometry, B1, up to 65792 total positions, including 65536 prompt + 256 output | Ordered device composition; source public SwiGLU remains locally compiled |
 | MiniCPM5 `bf16-compiled` (default) | Same profile | Local norm/RoPE and complete decode-step compilation, including the packed residual/RMSNorm kernel |
 | MiniCPM5 `dspark` | Same target plus the pinned official BF16 drafter; 1–256 output tokens within a separate 4096-total-position limit | Compiled five-layer draft and sequential Markov-head proposal chain, plus compiled target verification for up to eight rows; explicit accept/trim/pending-token schedule |
+| [LFM3](../crates/apxinf-model/src/metal_lfm3/README.md) `bf16-eager` (default), `bf16-pipelined` | LFM3-1.7B BF16, B1, up to 8192 positions | Eager MLX operations with synchronous generation or optional greedy lookahead |
 | d3 `bf16` (also `auto`) | `vllm-sr/d3-lite` BF16: hidden 1024, 24 layers (18 GDN + 6 non-causal full attention), B1, up to 262144 positions, 255-code FP32 readout; image requests add the `visual.*` tower (12 blocks + merger) over **one still image** per request | Text: one whole-request `Compiled` callable per prompt length (`ids [1,L]`, `candidate_count [1]` → masked FP32 probabilities), traced on first use, replayed without retracing, least recently used evicted under `d3_text_profile_limit`/`d3_text_profile_token_budget`. Image: eager preprocess and vision tower, then one compiled callable per `(length, image_tokens)` under the same default bound. Video and multi-image requests are rejected by name |
 
 These rows describe implemented scopes, not qualified targets. The maintained

@@ -72,5 +72,6 @@ Apple Silicon 上非特权进程拿不到 thermal level（`pmset -g therm` 无�
 ## 能力与限制
 
 - 单 worker 单请求串行；不声明 sampling、图像、session、prefix cache。
-- 发布方只报它真正准备好的 scope：`metal_lfm3` 目前是 `bf16-eager`，不声称任何 compiled/capture scope。
+- `metal_lfm3` 默认使用同步的 `bf16-eager`。传入 `--model-variant bf16-pipelined` 可启用[贪心解码流水线](../../crates/apxinf-model/src/metal_lfm3/README.md#optional-pipelined-decoding)。提示词不超过 256 个 token 时，模型会在预填充结束时一起求值 logits 和缓存。模型先返回首个 token，从第二个 token 开始最多提前计算一步。强制回放 `replay` 仍逐步同步执行。
+- 要切回同步生成，请指定 `--model-variant bf16-eager`。服务启动 worker 时会清空环境变量，父进程中的 `APXINF_MLX_SYNC_DECODE=1` 不会传给 worker。
 - 长上下文受家族自身的 `MAX_CONTEXT` 约束（LFM3 为 8192）。
