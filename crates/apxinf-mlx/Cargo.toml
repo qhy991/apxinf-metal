@@ -6,12 +6,14 @@ license = "Apache-2.0"
 build = "build.rs"
 [features]
 default = []
-native = ["apxinf-core/opaque-storage"]
+native = ["apxinf-core/opaque-storage", "dep:metalinfer"]
 # os_signpost ranges for Instruments, reached through `profiling::trace`.
 signpost = []
 [dependencies]
 apxinf-core = { path = "../apxinf-core" }
 half = "2"
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+metalinfer = { git = "https://github.com/qhy991/metalinfer.git", rev = "0df5b4824bd793ec1918ca51a921a6627e4d02b8", default-features = false, optional = true }
 [build-dependencies]
 cc = "1"
 [dev-dependencies]

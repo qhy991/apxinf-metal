@@ -102,6 +102,34 @@ fn trace_preparation_defers_evaluation_and_reuses_each_shape_with_changed_values
 }
 
 #[test]
+fn upload_owns_unaligned_bytes_and_preserves_float_bits() -> Result<()> {
+    let s = Stream::cpu()?;
+    // Includes signed zero and NaN payloads for both BF16 and F32.
+    let raw = [0x00, 0x80, 0xc1, 0x7f, 0x00, 0x00, 0x00, 0x80];
+    for dtype in [D::F32, D::F16, D::BF16, D::I32, D::U32, D::U8] {
+        let shape = [raw.len() / dtype.size_in_bytes()];
+        let array = {
+            let mut src = vec![0; raw.len() + 1];
+            let start = usize::from(src.as_ptr() as usize & 1 == 0);
+            let bytes = &mut src[start..start + raw.len()];
+            bytes.copy_from_slice(&raw);
+            let array = Array::from_bytes(&s, &shape, dtype, bytes)?;
+            bytes.fill(0);
+            array
+        };
+        assert_eq!(array.dtype(), dtype);
+        assert_eq!(array.to_bytes()?, raw);
+    }
+    let scalar = Array::from_bytes(&s, &[], D::F32, &raw[..4])?;
+    assert_eq!(scalar.to_bytes()?, &raw[..4]);
+    let empty = Array::from_bytes(&s, &[2, 0], D::BF16, &[])?;
+    assert!(empty.to_bytes()?.is_empty());
+    assert!(Array::from_bytes(&s, &[1], D::Bool, &[1]).is_err());
+    assert!(Array::from_bytes(&s, &[1], D::BF16, &[1]).is_err());
+    Ok(())
+}
+
+#[test]
 fn upload_views_dtype_and_owned_lifetime() -> Result<()> {
     let s = Stream::cpu()?;
     let a = Array::from_f32(&s, &[2, 3], &[1., 2., 3., 4., 5., 6.])?;

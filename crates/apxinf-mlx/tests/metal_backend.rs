@@ -130,6 +130,58 @@ fn greedy_and_transactional_kv_respect_reset_and_capacity() -> Result<()> {
 
 #[test]
 #[ignore = "requires shared Metal qualification lock"]
+fn explicit_host_sampling_transfers_one_row_and_replays_cpu_draws() -> Result<()> {
+    use apxinf_core::{CpuBackend, TokenSampler, TokenSelection};
+
+    let backend = MlxBackend::new(0)?;
+    let spec = TokenSamplingSpec {
+        vocab_size: 4,
+        max_sequence_len: 4,
+    };
+    let mut sampler = backend.host_sampler(CpuBackend.create_token_sampler(spec)?);
+    let mut reference = CpuBackend.create_token_sampler(spec)?;
+    let cpu = Tensor::from_f32(vec![1, 2, 4], &[1., 1., 2., 0., 0., 0., 0., 1000.])?;
+    let params = TokenSamplingParams {
+        selection: TokenSelection::Random {
+            temperature: 0.7,
+            top_k: Some(2),
+            top_p: 0.95,
+        },
+        penalties: apxinf_core::TokenPenalties {
+            presence: 1.5,
+            ..Default::default()
+        },
+        return_logprob: true,
+    };
+    let init = TokenSamplingInit {
+        prompt_token_ids: &[2],
+        params: &params,
+        rng: RngKey::new(17, 2, 1),
+    };
+    assert!(backend.create_token_sampler(spec)?.begin(init).is_err());
+    for dtype in [MlxDType::BF16, MlxDType::F32] {
+        let device = backend.from_array(backend.array(&backend.to_device(&cpu)?)?.cast(dtype)?)?;
+        let logits = NextTokenLogits::row(&device, 0, 4)?;
+        sampler.begin(init)?;
+        reference.begin(init)?;
+        let before = backend.stream().counters().downloads_bytes;
+        for _ in 0..3 {
+            assert_eq!(
+                sampler.sample(logits)?,
+                reference.sample(NextTokenLogits::row(&cpu, 0, 4)?)?
+            );
+        }
+        assert_eq!(
+            backend.stream().counters().downloads_bytes - before,
+            3 * 4 * dtype.size_in_bytes()
+        );
+        assert!(sampler.sample(logits).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires shared Metal qualification lock"]
 fn cached_attention_preserves_grouping_and_prefill_decode_offsets() -> Result<()> {
     let b = MlxBackend::new(0)?;
     let q = b.to_device(&Tensor::from_f32(vec![2, 2, 2], &[0.; 8])?)?;

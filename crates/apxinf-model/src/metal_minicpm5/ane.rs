@@ -11,7 +11,7 @@
 //! them in FP32 after the tile. The normalization factor is capped from the
 //! largest down-row absolute-sum, so a tile's down dot products stay inside
 //! the FP16 range however large the activations grow.
-use crate::metal_clef::ane_admission::Admission;
+use crate::ane_admission::Admission;
 use apxinf_core::{Error, Result};
 use apxinf_coreml::{ComputeUnits, Model, Operand, Package, ProgramBuilder, ProgramCache};
 use apxinf_mlx::{fusions::AneTileHandoff, Array, MlxDType, Stream};

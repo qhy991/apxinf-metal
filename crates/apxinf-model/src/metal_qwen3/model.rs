@@ -6,7 +6,7 @@
 
 use super::{
     config::{attention_width, PrefillChunk, PrefillPlan, Qwen3Config, Variant},
-    weights::{LayerWeights, Weights},
+    weights::{HostWeight, LayerWeights, PackedBlock, Weights},
 };
 use crate::llm_trait::{
     LlmInput, LlmTrait, TextCompilationScope, TextPreparationState, TextPreparationStatus,
@@ -17,6 +17,7 @@ use apxinf_mlx::fusions::{Bf16QkTableRope, QkNormRope};
 use apxinf_mlx::{Array, Compiled, MlxBackend, MlxDType, Stream};
 use std::{
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
     time::Instant,
 };
@@ -75,6 +76,41 @@ struct KvState {
     values: Array,
 }
 
+/// One model-local snapshot. Subsequent slice updates consume separate MLX
+/// handles, leaving the cached prefix immutable.
+#[derive(Default)]
+struct PrefixCache {
+    tokens: Vec<u32>,
+    kv: Vec<KvState>,
+}
+
+impl PrefixCache {
+    fn matched_len(&self, plan: PrefillPlan, prompt: &[u32]) -> usize {
+        let limit = plan.reusable_len(self.tokens.len(), false);
+        plan.chunks()
+            .take_while(|r| r.end <= limit && self.tokens[r.clone()] == prompt[r.clone()])
+            .last()
+            .map_or(0, |r| r.end)
+    }
+
+    fn take_resized(&mut self, plan: PrefillPlan, zero: &Array) -> Result<Self> {
+        let mut saved = std::mem::take(self);
+        let len = plan.reusable_len(saved.tokens.len(), true);
+        if len == 0 {
+            return Ok(Self::default());
+        }
+        saved.tokens.truncate(len);
+        // A slice alone would keep the old allocation alive after shrinking.
+        let tail = zero.slice_axis(2, len, zero.shape()[2])?;
+        let resize = |a: &Array| Array::concat(&[&a.slice_axis(2, 0, len)?, &tail], 2);
+        for kv in &mut saved.kv {
+            kv.keys = resize(&kv.keys)?;
+            kv.values = resize(&kv.values)?;
+        }
+        Ok(saved)
+    }
+}
+
 struct Seams {
     norm: Compiled,
     rope: Compiled,
@@ -82,7 +118,12 @@ struct Seams {
 }
 
 impl Seams {
-    fn new(stream: &Stream, config: &Qwen3Config, decoder: bool) -> Result<Self> {
+    fn new(
+        stream: &Stream,
+        config: &Qwen3Config,
+        decoder: bool,
+        packed: Option<Rc<PackedBlock>>,
+    ) -> Result<Self> {
         let eps = config.rms_norm_eps;
         let dims = config.head_dim;
         let norm = Compiled::new(stream, 1, move |a| {
@@ -101,7 +142,7 @@ impl Seams {
         let block = if decoder {
             let table_rope = Bf16QkTableRope::new(stream)?;
             Some(Compiled::new(stream, 3, move |a| {
-                decoder_block(a, &c, &table_rope)
+                decoder_block(a, &c, &table_rope, packed.as_deref())
             })?)
         } else {
             None
@@ -112,38 +153,70 @@ impl Seams {
 
 /// Pure B=1/L=1 block. Weights, index, table row and KV state are explicit inputs.
 /// No mutable request state, host readback, or model object is captured.
-fn decoder_block(a: &[Array], c: &Qwen3Config, table_rope: &Bf16QkTableRope) -> Result<Vec<Array>> {
-    if a.len() != 18 {
-        return Err(err("Qwen3 decoder block expects 18 arrays"));
-    }
+fn decoder_block(
+    a: &[Array],
+    c: &Qwen3Config,
+    table_rope: &Bf16QkTableRope,
+    packed: Option<&PackedBlock>,
+) -> Result<Vec<Array>> {
+    let Some([projections @ .., positions]) = a.get(10..) else {
+        return Err(err("invalid Qwen3 decoder block operands"));
+    };
     let (x, keys, values, index, cos, sin) = (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5]);
     if x.shape() != [1, 1, c.hidden_size] || x.dtype() != MlxDType::BF16 {
         return Err(err("compiled Qwen3 block requires B1/L1/BF16"));
     }
     let n = norm(x, &a[6], c.rms_norm_eps)?;
+    let dense = packed.and_then(|p| p.dense.as_ref());
+    let (q, k, v, output, gate_up, down) = if let Some(p) = dense {
+        // QKV and O have four operands each, SwiGLU five, down four.
+        let inputs: &[Array; 17] = projections
+            .try_into()
+            .map_err(|_| err("invalid Qwen3 packed block operands"))?;
+        let qkv = p.qkv.call_traced(&n, &inputs[..4])?;
+        let q = c.num_attention_heads * c.head_dim;
+        let kv = c.num_key_value_heads * c.head_dim;
+        (
+            qkv.slice_axis(2, 0, q)?,
+            qkv.slice_axis(2, q, q + kv)?,
+            qkv.slice_axis(2, q + kv, q + 2 * kv)?,
+            &inputs[4..8],
+            &inputs[8..13],
+            &inputs[13..],
+        )
+    } else {
+        let [q, k, v, o, gate_up @ .., down] = projections else {
+            return Err(err("invalid Qwen3 block projections"));
+        };
+        (
+            n.matmul(q)?,
+            n.matmul(k)?,
+            n.matmul(v)?,
+            std::slice::from_ref(o),
+            gate_up,
+            std::slice::from_ref(down),
+        )
+    };
     let q = norm(
-        &n.matmul(&a[10])?
-            .reshape(&[1, 1, c.num_attention_heads, c.head_dim])?,
+        &q.reshape(&[1, 1, c.num_attention_heads, c.head_dim])?,
         &a[7],
         c.rms_norm_eps,
     )?
     .transpose(&[0, 2, 1, 3])?;
     let k = norm(
-        &n.matmul(&a[11])?
-            .reshape(&[1, 1, c.num_key_value_heads, c.head_dim])?,
+        &k.reshape(&[1, 1, c.num_key_value_heads, c.head_dim])?,
         &a[8],
         c.rms_norm_eps,
     )?
     .transpose(&[0, 2, 1, 3])?;
-    let v = n
-        .matmul(&a[12])?
+    let v = v
         .reshape(&[1, 1, c.num_key_value_heads, c.head_dim])?
         .transpose(&[0, 2, 1, 3])?;
     let (q, k) = table_rope.call(&q, &k, cos, sin)?;
     let keys = keys.slice_update(&k, index, &[2])?;
     let values = values.slice_update(&v, index, &[2])?;
-    let width = a[17].shape()[0];
-    let mask = decode_mask(&a[17], index)?;
+    let width = positions.shape()[0];
+    let mask = decode_mask(positions, index)?;
     let attention = q
         .sdpa(
             &keys.slice_axis(2, 0, width)?,
@@ -153,11 +226,23 @@ fn decoder_block(a: &[Array], c: &Qwen3Config, table_rope: &Bf16QkTableRope) -> 
             Some(&mask),
         )?
         .transpose(&[0, 2, 1, 3])?
-        .reshape(&[1, 1, c.num_attention_heads * c.head_dim])?
-        .matmul(&a[13])?;
+        .reshape(&[1, 1, c.num_attention_heads * c.head_dim])?;
+    let attention = match dense {
+        Some(p) => p.output.call_traced(&attention, output)?,
+        None => attention.matmul(&output[0])?,
+    };
     let hidden = x.add(&attention)?;
     let n = norm(&hidden, &a[9], c.rms_norm_eps)?;
-    let output = hidden.add(&swiglu(&n.matmul(&a[14])?, &n.matmul(&a[15])?)?.matmul(&a[16])?)?;
+    let activated = match (packed, gate_up) {
+        (Some(op), inputs) => op.gate_up.call_traced(&n, inputs)?,
+        (None, [gate, up]) => swiglu(&n.matmul(gate)?, &n.matmul(up)?)?,
+        _ => return Err(err("invalid Qwen3 gate/up operands")),
+    };
+    let residual = match dense {
+        Some(p) => p.down.call_traced(&activated, down)?,
+        None => activated.matmul(&down[0])?,
+    };
+    let output = hidden.add(&residual)?;
     Ok(vec![output, keys, values])
 }
 
@@ -174,6 +259,8 @@ pub struct Qwen3Model {
     rms_norm_add: Option<apxinf_mlx::RmsNormAdd>,
     activation: Compiled,
     initial_kv: Vec<KvState>,
+    /// Fixed at load time, least recently used first.
+    prefixes: Box<[PrefixCache]>,
     kv: Vec<KvState>,
     cos: Option<Array>,
     sin: Option<Array>,
@@ -197,15 +284,22 @@ impl Qwen3Model {
         Self::construct(config, tensors, backend, variant)
     }
 
-    fn construct(
+    pub(super) fn construct(
         config: Qwen3Config,
-        tensors: HashMap<String, Tensor>,
+        tensors: HashMap<String, impl HostWeight>,
         backend: Arc<dyn Backend>,
         variant: Variant,
     ) -> Result<Self> {
         config.validate()?;
         let prefill_chunk = PrefillChunk::from_env()?;
-        if variant == Variant::MixedW8 {
+        let prefixes: Box<[PrefixCache]> =
+            match std::env::var("APXINF_QWEN3_PREFIX_CACHE").as_deref() {
+                Ok("0") | Err(std::env::VarError::NotPresent) => Box::new([]),
+                Ok("1") => Box::new([PrefixCache::default()]),
+                Ok("2") => Box::new([PrefixCache::default(), PrefixCache::default()]),
+                _ => return Err(err("APXINF_QWEN3_PREFIX_CACHE must be 0, 1 or 2")),
+            };
+        if variant == Variant::MixedW8 || variant.lossless() {
             config.validate_checkpoint_scope()?;
         }
         let backend = backend
@@ -213,18 +307,28 @@ impl Qwen3Model {
             .downcast_ref::<MlxBackend>()
             .ok_or_else(|| err("Qwen3 native implementation requires an MLX backend"))?
             .clone();
+        if variant.lossless() && !backend.stream().metal_caps().is_some_and(super::is_m4) {
+            return Err(err(format!(
+                "Qwen3 {} requires an Apple M4 (applegpu_g16g)",
+                variant.name()
+            )));
+        }
         let weights = Weights::load(&config, tensors, backend.stream(), variant)?;
         let seams = if variant != Variant::Bf16Public {
             Some(Seams::new(
                 backend.stream(),
                 &config,
-                variant == Variant::Bf16Compiled,
+                variant.compiled_block(),
+                weights.packed.clone(),
             )?)
         } else {
             None
         };
         let rms_norm_add = if std::env::var("APXINF_QWEN3_FUSED_NORM").map_or(true, |v| v != "0") {
-            Some(apxinf_mlx::RmsNormAdd::new(backend.stream(), config.hidden_size)?)
+            Some(apxinf_mlx::RmsNormAdd::new(
+                backend.stream(),
+                config.hidden_size,
+            )?)
         } else {
             None
         };
@@ -252,6 +356,7 @@ impl Qwen3Model {
             qk_fusion,
             activation,
             initial_kv: Vec::new(),
+            prefixes,
             kv: Vec::new(),
             cos: None,
             sin: None,
@@ -305,6 +410,7 @@ impl Qwen3Model {
                 "Qwen3 session invalidated: {reason}; reset first"
             )));
         }
+        let plan = self.prefill_plan(prompt_len)?;
         let stream = self.backend.stream();
         if capacity != self.capacity || self.kv.is_empty() {
             if self.position != 0 {
@@ -322,6 +428,11 @@ impl Qwen3Model {
                 self.config.head_dim,
             ];
             let zero = Array::zeros(stream, &shape, MlxDType::BF16)?;
+            let prefixes = self
+                .prefixes
+                .iter_mut()
+                .map(|cache| cache.take_resized(plan, &zero))
+                .collect::<Result<Box<[_]>>>()?;
             let mut initial = Vec::with_capacity(self.config.num_hidden_layers);
             for _ in 0..self.config.num_hidden_layers {
                 initial.push(KvState {
@@ -350,10 +461,12 @@ impl Qwen3Model {
                 .reshape(&[1, 1, capacity, dim])?;
             let mut arrays: Vec<_> = initial
                 .iter()
+                .chain(prefixes.iter().flat_map(|cache| &cache.kv))
                 .flat_map(|kv| [kv.keys.clone(), kv.values.clone()])
                 .collect();
             arrays.extend([cos.clone(), sin.clone()]);
             stream.eval(&arrays)?;
+            self.prefixes = prefixes;
             self.initial_kv = initial;
             self.kv = self.initial_kv.clone();
             self.cos = Some(cos);
@@ -365,7 +478,7 @@ impl Qwen3Model {
         if prompt_len <= 2048 {
             self.warm_length(prompt_len)?;
         }
-        for rows in self.prefill_plan(prompt_len)?.required_rows() {
+        for rows in plan.required_rows() {
             self.warm_length(rows)?;
         }
         self.warm_decoder()?;
@@ -377,7 +490,7 @@ impl Qwen3Model {
         PrefillPlan::new(
             prompt,
             self.prefill_chunk
-                .unwrap_or(if self.variant == Variant::Bf16Compiled {
+                .unwrap_or(if self.variant.compiled_block() {
                     PrefillChunk::Tokens2048
                 } else {
                     PrefillChunk::Tokens512
@@ -464,7 +577,7 @@ impl Qwen3Model {
                 self.cos.as_ref().unwrap().slice_axis(2, 0, 1)?,
                 self.sin.as_ref().unwrap().slice_axis(2, 0, 1)?,
             ];
-            args.extend(self.weights.layers[0].block_arrays()?);
+            args.extend(self.weights.block_arrays(0)?);
             args.push(positions.clone());
             block.prepare(&args)?;
             self.decode_positions.insert(width, positions);
@@ -619,7 +732,7 @@ impl Qwen3Model {
         // separate `add` launch. `None` means the value is already summed (the
         // compiled BF16 block returns a complete layer output).
         let mut carry: Option<(Array, Option<Array>)> = None;
-        for (layer, kv) in self.weights.layers.iter().zip(previous) {
+        for (idx, (layer, kv)) in self.weights.layers.iter().zip(previous).enumerate() {
             // The inherited block replacement applies only after prefill has
             // established request KV. A fresh single-token prompt keeps the
             // public attention boundary, just like a source KVCache with no keys.
@@ -643,7 +756,7 @@ impl Qwen3Model {
                     }
                 },
             };
-            if len == 1 && self.position > 0 && self.variant == Variant::Bf16Compiled {
+            if len == 1 && self.position > 0 && self.variant.compiled_block() {
                 let mut args = vec![
                     layer_input.clone(),
                     kv.keys.clone(),
@@ -652,7 +765,7 @@ impl Qwen3Model {
                     cos.clone(),
                     sin.clone(),
                 ];
-                args.extend(layer.block_arrays()?);
+                args.extend(self.weights.block_arrays(idx)?);
                 args.push(self.decode_positions[&attention_width(end, self.capacity)].clone());
                 let mut values = self
                     .seams
@@ -670,8 +783,16 @@ impl Qwen3Model {
                     values: values.next().unwrap(),
                 });
             } else {
-                let (hidden, down, state) =
-                    self.eager_layer(&layer_input, &layer_normed, layer, &kv, &index, &cos, &sin, end)?;
+                let (hidden, down, state) = self.eager_layer(
+                    &layer_input,
+                    &layer_normed,
+                    layer,
+                    &kv,
+                    &index,
+                    &cos,
+                    &sin,
+                    end,
+                )?;
                 carry = Some((hidden, Some(down)));
                 pending.push(state);
             }
@@ -686,6 +807,16 @@ impl Qwen3Model {
                 .weights
                 .project(&self.normalized(&x, &self.weights.final_norm)?)?
                 .reshape(&[len, self.config.vocab_size])?;
+            if self.weights.packed.is_some() && len == 1 && self.position > 0 {
+                if self.variant == Variant::Bf16LosslessFull {
+                    static DENSE: std::sync::Once = std::sync::Once::new();
+                    DENSE.call_once(|| eprintln!("Qwen3 packed QKV, output and down active"));
+                }
+                static ACTIVE: std::sync::Once = std::sync::Once::new();
+                ACTIVE.call_once(|| {
+                    eprintln!("Qwen3 packed BF16 MetalInfer SwiGLU and tied head active")
+                });
+            }
             Some(logits)
         } else {
             None
@@ -810,6 +941,16 @@ impl crate::mlx_decode::DeviceDecode for Qwen3Model {
 }
 
 impl LlmTrait for Qwen3Model {
+    fn create_host_sampler(
+        &self,
+        spec: apxinf_core::TokenSamplingSpec,
+    ) -> Result<Box<dyn apxinf_core::TokenSampler>> {
+        use apxinf_core::{CpuBackend, SamplingBackend};
+        let cpu = CpuBackend.create_token_sampler(spec)?;
+        eprintln!("Qwen3 explicit CPU sampler, one logits row per draw");
+        Ok(Box::new(self.backend.host_sampler(cpu)))
+    }
+
     fn token_sequence<'a>(
         &'a mut self,
         first: Tensor,
@@ -817,13 +958,15 @@ impl LlmTrait for Qwen3Model {
         params: &apxinf_core::TokenSamplingParams,
         prompt_end: u32,
     ) -> Result<Box<dyn crate::llm_trait::TokenSequence + 'a>> {
-        if matches!(self.variant, Variant::Bf16Compiled | Variant::MixedW8)
-            && crate::mlx_decode::enabled(params)
-        {
+        if self.variant != Variant::Bf16Public && crate::mlx_decode::enabled(params) {
+            use crate::mlx_decode::GreedySequence;
             let first = self.backend.array(&first)?;
-            Ok(Box::new(crate::mlx_decode::GreedySequence::new(
-                self, first, prompt_end,
-            )?))
+            let sequence = if self.variant == Variant::Bf16LosslessFull {
+                GreedySequence::publish_first(self, first, prompt_end)?
+            } else {
+                GreedySequence::new(self, first, prompt_end)?
+            };
+            Ok(Box::new(sequence))
         } else {
             Ok(Box::new(crate::llm_trait::SyncTokenSequence::new(
                 self, first, sampler, prompt_end,
@@ -834,7 +977,9 @@ impl LlmTrait for Qwen3Model {
     fn preparation_status(&self) -> TextPreparationStatus {
         let implementation_ready = match self.variant {
             Variant::Bf16Public => true,
-            Variant::Bf16Compiled => self.seams.as_ref().is_some_and(|s| s.block.is_some()),
+            Variant::Bf16Compiled | Variant::Bf16Lossless | Variant::Bf16LosslessFull => {
+                self.seams.as_ref().is_some_and(|s| s.block.is_some())
+            }
             Variant::MixedW8 => self.seams.is_some() && self.qk_fusion.is_some(),
         };
         let ready = self.invalid.is_none()
@@ -866,7 +1011,7 @@ impl LlmTrait for Qwen3Model {
         if ready {
             // Public SwiGLU is itself compiled in the frozen source.
             scopes.push(TextCompilationScope::LocalSubgraphs);
-            if self.variant == Variant::Bf16Compiled {
+            if self.variant.compiled_block() {
                 scopes.push(TextCompilationScope::DecoderBlock);
             }
         }
@@ -910,8 +1055,48 @@ impl LlmTrait for Qwen3Model {
         {
             return Err(err("Qwen3 prefill schedule was not prepared"));
         }
-        for range in plan.chunks() {
+        // max_by_key picks the most recent snapshot on an equal-length hit.
+        if let Some((slot, matched)) = self
+            .prefixes
+            .iter()
+            .enumerate()
+            .map(|(i, cache)| (i, cache.matched_len(plan, input.token_ids)))
+            .max_by_key(|&(_, len)| len)
+        {
+            let slot = if matched == 0 {
+                // A resize can empty either slot.
+                self.prefixes
+                    .iter()
+                    .position(|p| p.tokens.is_empty())
+                    .unwrap_or(0)
+            } else {
+                slot
+            };
+            self.prefixes[slot..].rotate_left(1);
+            let cache = self.prefixes.last_mut().unwrap();
+            self.position = matched;
+            if self.position > 0 {
+                self.kv.clone_from(&cache.kv);
+                static HIT: std::sync::Once = std::sync::Once::new();
+                HIT.call_once(|| eprintln!("Qwen3 reused {} prefix tokens", self.position));
+            }
+            if self.position > 0 && self.position == plan.prefix_len {
+                // A shorter aligned hit has no chunks left to refresh the snapshot.
+                // Only these IDs can be matched again. Attention excludes later KV rows.
+                cache.tokens.truncate(self.position);
+            } else {
+                *cache = PrefixCache::default();
+            }
+        }
+        let reused = self.position;
+        for range in plan.chunks().skip_while(|r| r.end <= reused) {
             self.execute(&input.token_ids[range], self.position, false)?;
+        }
+        if let Some(cache) = self.prefixes.last_mut() {
+            if cache.tokens.len() < plan.prefix_len {
+                cache.tokens = input.token_ids[..plan.prefix_len].to_vec();
+                cache.kv.clone_from(&self.kv);
+            }
         }
         self.execute(&input.token_ids[plan.prefix_len..], self.position, true)?
             .ok_or_else(|| err("missing Qwen3 prefill logits"))
@@ -1018,6 +1203,134 @@ mod tests {
 
     fn values(model: &Qwen3Model, tensor: &Tensor) -> Vec<f32> {
         model.backend.to_cpu(tensor).unwrap().to_f32_vec().unwrap()
+    }
+
+    fn check_prefix(
+        cached: &mut Qwen3Model,
+        plain: &mut Qwen3Model,
+        ids: &[u32],
+        budget: usize,
+        skipped: usize,
+    ) {
+        let run = |model: &mut Qwen3Model| {
+            model.reset();
+            model.prepare(ids.len(), budget).unwrap();
+            assert_eq!(model.position(), 0);
+            for cache in &model.prefixes {
+                for kv in &cache.kv {
+                    assert_eq!(kv.keys.shape()[2], model.capacity());
+                    assert_eq!(kv.values.shape()[2], model.capacity());
+                }
+            }
+            let before = model.backend.stream().counters().eval_calls;
+            let logits = model.prefill(LlmInput::text(ids)).unwrap();
+            let calls = model.backend.stream().counters().eval_calls - before;
+            assert_eq!(model.position(), ids.len());
+            let next = model.forward(&[4], ids.len() as u32).unwrap();
+            (calls, values(model, &logits), values(model, &next))
+        };
+        let (requests, logits, next) = run(plain);
+        let (actual, got, continuation) = run(cached);
+        assert_eq!(requests, actual + skipped);
+        assert_eq!(got, logits);
+        assert_eq!(continuation, next);
+    }
+
+    #[test]
+    #[ignore = "requires exclusive Apple Silicon Metal test slot and pinned MLX SDK"]
+    fn interleaved_prefixes_survive_resize_and_evict_least_recent() {
+        let mut cached = tiny(Variant::Bf16Compiled);
+        let mut plain = tiny(Variant::Bf16Compiled);
+        cached.prefixes = Box::new([PrefixCache::default(), PrefixCache::default()]);
+        plain.prefixes = Box::new([]);
+        cached.prefill_chunk = Some(PrefillChunk::Tokens512);
+        plain.prefill_chunk = cached.prefill_chunk;
+        let mut check = |ids: &[u32], budget, skipped| {
+            check_prefix(&mut cached, &mut plain, ids, budget, skipped)
+        };
+        let mut a = vec![1; 1540];
+        let b = vec![2; 1540];
+        let c = vec![3; 1540];
+        check(&a, 40, 0);
+        check(&b, 300, 0);
+        a[1537] = 7;
+        check(&a, 40, 3);
+        check(&b, 40, 4);
+        check(&c, 40, 0); // Evicts A.
+        check(&b, 40, 4);
+        check(&a, 40, 0);
+        a[600] = 5;
+        check(&a, 40, 1); // Refreshing A must leave B intact.
+        check(&b, 300, 4);
+        check(&c, 300, 0);
+        check(&a, 300, 0);
+    }
+
+    #[test]
+    #[ignore = "requires exclusive Apple Silicon Metal test slot and pinned MLX SDK"]
+    fn prefix_snapshot_reuses_matching_chunks_across_capacities() {
+        let mut cached = tiny(Variant::Bf16Compiled);
+        let mut plain = tiny(Variant::Bf16Compiled);
+        cached.prefixes = Box::new([PrefixCache::default()]);
+        plain.prefixes = Box::new([]);
+        cached.prefill_chunk = Some(PrefillChunk::Tokens512);
+        plain.prefill_chunk = cached.prefill_chunk;
+        let mut check = |ids: &[u32], budget, skipped| {
+            check_prefix(&mut cached, &mut plain, ids, budget, skipped)
+        };
+
+        let mut ids = vec![1; 1540];
+        check(&ids, 40, 0);
+        check(&ids, 40, 4);
+        ids[1539] = 7; // Only the last token changes.
+        check(&ids, 40, 4);
+        ids[1536] = 2;
+        check(&ids, 40, 3);
+        ids[600] = 3;
+        check(&ids, 40, 1);
+        ids[0] = 4;
+        check(&ids, 40, 0);
+        // A shrink to an exact boundary must forget the old tail before regrowth.
+        check(&ids[..1537], 40, 3);
+        check(&ids, 40, 3);
+        check(&ids[..1520], 40, 2);
+        check(&ids, 40, 2);
+        // Grow through 2,048, then shrink with a change in the third chunk.
+        check(&ids, 300, 4);
+        check(&ids, 600, 4);
+        ids[1100] = 5;
+        check(&ids, 300, 2);
+        check(&ids, 40, 4);
+        ids[0] = 6;
+        check(&ids, 300, 0);
+        check(&ids[..1025], 40, 2);
+        check(&ids, 40, 2);
+
+        // At row 512 a one-row tail takes the compiled path. Its mask width
+        // changes with the budget, and a two-row tail uses a different graph.
+        check(&ids[..514], 40, 1);
+        check(&ids[..514], 40, 2);
+        check(&ids[..514], 300, 1);
+        check(&ids[..514], 300, 2);
+        check(&ids[..515], 300, 1);
+        check(&ids[..514], 300, 1);
+        check(&ids[..513], 300, 1);
+        check(&ids[..514], 300, 1);
+
+        check(&[1, 7, 3], 4, 0);
+        check(&[1, 7, 5], 4, 1);
+        check(&[1, 7, 3], 4, 1);
+        check(&[2, 7, 3], 4, 0);
+        check(&[2, 7, 3], 300, 1);
+        check(&[2, 7, 8], 300, 1);
+        check(&[2, 7, 8, 3], 4, 0);
+        check(&[2], 4, 0);
+        check(&[2, 7, 8, 3], 4, 0);
+        check(&[2, 7], 4, 0);
+        check(&[2, 7], 300, 1);
+        cached.reset();
+        assert!(cached.prefill(LlmInput::text(&[2, 7, 16])).is_err());
+        assert_eq!(cached.position(), 0);
     }
 
     #[test]

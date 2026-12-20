@@ -1,6 +1,8 @@
 //! LLM model architectures and abstractions.
 
 mod accelerator;
+#[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
+mod ane_admission;
 pub mod auto;
 pub mod builtin;
 pub mod cuda_cosmos_policy;

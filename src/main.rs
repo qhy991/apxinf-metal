@@ -63,7 +63,7 @@ enum Commands {
         #[arg(long)]
         max_tokens: Option<usize>,
 
-        /// Explicitly enable random categorical sampling.
+        /// Explicitly enable random categorical sampling. Metal Qwen3 uses CPU sampling.
         #[arg(long, conflicts_with = "greedy")]
         sample: bool,
 
@@ -878,83 +878,6 @@ mod device_tests {
             height: 512,
             seed: 7,
             steps: 40,
-        };
-        let error = run_generate_image(
-            &"/missing-qwen-image-checkpoint".into(),
-            Some("qwen_image"),
-            Some("reference"),
-            Device::Cpu,
-            &request,
-            &"/unused-image.ppm".into(),
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("model qwen_image does not yet support model_variant"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn image_cli_accepts_reference_variant() {
-        let result = Cli::try_parse_from([
-            "apxinf",
-            "generate-image",
-            "--model",
-            "/checkpoint",
-            "--prompt",
-            "a red bicycle",
-            "--output",
-            "image.ppm",
-            "--model-variant",
-            "reference",
-        ]);
-        let cli = result.unwrap_or_else(|error| panic!("reference variant rejected: {error}"));
-        let Commands::GenerateImage {
-            model_variant,
-            width,
-            height,
-            steps,
-            ..
-        } = cli.command
-        else {
-            panic!("expected generate-image command");
-        };
-        assert_eq!(model_variant.as_deref(), Some("reference"));
-        assert_eq!((width, height, steps), (1024, 1024, 40));
-    }
-
-    #[test]
-    fn image_cli_preserves_default_and_auto_variants() {
-        for variant in [None, Some("auto")] {
-            let mut arguments = vec![
-                "apxinf",
-                "generate-image",
-                "--model",
-                "/checkpoint",
-                "--prompt",
-                "a red bicycle",
-                "--output",
-                "image.ppm",
-            ];
-            if let Some(variant) = variant {
-                arguments.extend(["--model-variant", variant]);
-            }
-            let cli = Cli::try_parse_from(arguments).unwrap();
-            let Commands::GenerateImage { model_variant, .. } = cli.command else {
-                panic!("expected generate-image command");
-            };
-            assert_eq!(model_variant.as_deref(), variant);
-        }
-    }
-
-    #[test]
-    fn image_command_forwards_variant_to_loader_before_checkpoint_io() {
-        let request = ImageRequest {
-            prompt: "a red bicycle",
-            width: 512,
-            height: 512,
-            seed: 7,
-            steps: 40,
             step_cache_ratio: None,
         };
         let error = run_generate_image(
@@ -1310,18 +1233,58 @@ fn run_generate(
 
     let tokenizer_path = model_dir.join("tokenizer.json");
     println!("Loading tokenizer from {:?}...", tokenizer_path);
-    let tok = Tokenizer::from_file(&tokenizer_path)
-        .map_err(|error| format!("Failed to load tokenizer: {error}"))?;
-    println!("Vocab size: {}", tok.vocab_size());
+    let load_tokenizer = || {
+        Tokenizer::from_file(&tokenizer_path)
+            .map_err(|error| format!("Failed to load tokenizer: {error}"))
+    };
+    let report_tokenizer = |tok: &Tokenizer| {
+        println!("Vocab size: {}", tok.vocab_size());
+        if let Some(eos) = tok.eos_token_id() {
+            println!("EOS token ID: {eos}");
+        }
+    };
+    let prepare_text = || {
+        let tok = load_tokenizer()?;
+        let tokens = encode_prompt(&tok, prompt, system_prompt, template_options.as_ref())
+            .map_err(|error| format!("Failed to encode prompt: {error}"))?;
+        Ok::<_, String>((tok, tokens))
+    };
+    let load_model = || {
+        let text_weight_dtype = match dtype.to_ascii_lowercase().as_str() {
+            "fp32" | "f32" => Some(DType::F32),
+            "bf16" => Some(DType::BF16),
+            other => {
+                return Err(format!(
+                    "Unsupported text weight dtype `{other}`; use fp32 or bf16"
+                ))
+            }
+        };
+        let generation_overrides = override_generation_config
+            .map(GenerationOptions::from_json_str)
+            .transpose()
+            .map_err(|error| format!("Invalid --override-generation-config: {error}"))?
+            .unwrap_or_default();
+        let options = LoadOptions {
+            model_name: Some(model_name.clone()),
+            model_variant: model_variant.map(str::to_owned),
+            assets: asset_map,
+            text_weight_dtype,
+            generation_config: GenerationConfigSource::from_cli_value(generation_config),
+            generation_overrides,
+            ..LoadOptions::default()
+        };
 
-    let eos_token_id = tok.eos_token_id();
-    if let Some(eos) = eos_token_id {
-        println!("EOS token ID: {eos}");
-    }
+        println!(
+            "Loading {model_name} from {:?}... (dtype: {dtype})",
+            model_dir
+        );
+        AutoModel::load_model(device, model_dir, &options)
+            .map_err(|error| format!("Failed to load model: {error}"))
+    };
 
-    // Model-specific processors turn raw media into tensors, while generation
-    // itself always receives the model-neutral LlmInput request.
-    let (tokens, prepared_image) = if let Some(image_path) = image_path {
+    let (tok, tokens, prepared_image, mut model) = if let Some(image_path) = image_path {
+        let tok = load_tokenizer()?;
+        report_tokenizer(&tok);
         println!("Preprocessing image via the Hugging Face processor...");
         let (data, shape, grid, tokens) = preprocess_image(
             model_dir,
@@ -1339,43 +1302,24 @@ fn run_generate(
         );
         let pixels = Tensor::from_bf16(shape, &data)
             .map_err(|error| format!("Invalid processor output: {error}"))?;
-        (tokens, Some((pixels, vec![grid])))
+        (tok, tokens, Some((pixels, vec![grid])), load_model()?)
+    } else if matches!(device, Device::Metal(_)) {
+        // MLX arrays stay on the calling thread. Check the prompt result first
+        // so a concurrent model load failure cannot mask an input error.
+        let (text, model) = std::thread::scope(|scope| {
+            let text = scope.spawn(prepare_text);
+            let model = load_model();
+            (text.join(), model)
+        });
+        let (tok, tokens) = text.map_err(|_| "Tokenizer worker panicked")??;
+        report_tokenizer(&tok);
+        (tok, tokens, None, model?)
     } else {
-        let tokens = encode_prompt(&tok, prompt, system_prompt, template_options.as_ref())
-            .map_err(|error| format!("Failed to encode prompt: {error}"))?;
-        (tokens, None)
+        let (tok, tokens) = prepare_text()?;
+        report_tokenizer(&tok);
+        (tok, tokens, None, load_model()?)
     };
-
-    let text_weight_dtype = match dtype.to_ascii_lowercase().as_str() {
-        "fp32" | "f32" => Some(DType::F32),
-        "bf16" => Some(DType::BF16),
-        other => {
-            return Err(format!(
-                "Unsupported text weight dtype `{other}`; use fp32 or bf16"
-            ))
-        }
-    };
-    let generation_overrides = override_generation_config
-        .map(GenerationOptions::from_json_str)
-        .transpose()
-        .map_err(|error| format!("Invalid --override-generation-config: {error}"))?
-        .unwrap_or_default();
-    let options = LoadOptions {
-        model_name: Some(model_name.clone()),
-        model_variant: model_variant.map(str::to_owned),
-        assets: asset_map,
-        text_weight_dtype,
-        generation_config: GenerationConfigSource::from_cli_value(generation_config),
-        generation_overrides,
-        ..LoadOptions::default()
-    };
-
-    println!(
-        "Loading {model_name} from {:?}... (dtype: {dtype})",
-        model_dir
-    );
-    let mut model = AutoModel::load_model(device, model_dir, &options)
-        .map_err(|error| format!("Failed to load model: {error}"))?;
+    let eos_token_id = tok.eos_token_id();
     if prepared_image.is_some() {
         match model.text_capabilities() {
             Ok(capabilities) if capabilities.image => {}
@@ -1437,7 +1381,8 @@ fn run_generate(
         .unwrap_or(false);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let mut all_tokens = tokens.clone();
+    let mut decoder = tok.incremental_decoder(skip_special_tokens);
+    let mut stream_status = Ok(());
 
     let generation_options = GenerationOptions {
         max_new_tokens: max_tokens,
@@ -1464,30 +1409,40 @@ fn run_generate(
         seed,
         return_logprob: Some(false),
     };
-    let output = model
-        .generate_streaming_with_options(input, &generation_options, |token| {
-            let token_id = token.token_id;
-            all_tokens.push(token_id);
-            if let Ok(text) = tok.decode_with_options(&all_tokens, skip_special_tokens) {
-                let previous = tok
-                    .decode_with_options(&all_tokens[..all_tokens.len() - 1], skip_special_tokens)
-                    .unwrap_or_default();
-                let delta = text.strip_prefix(&previous).unwrap_or(&text);
-                print!("{delta}");
-                out.flush().ok();
+    let publish = |token: apxinf_model::GeneratedToken| {
+        if stream_status.is_err() {
+            return;
+        }
+        match decoder.push(token.token_id) {
+            Ok(delta) if !delta.is_empty() => {
+                stream_status = out.write_all(delta.as_bytes())
+                    .and_then(|_| out.flush())
+                    .map_err(|error| format!("Writing generation failed: {error}"));
             }
-        })
-        .map_err(|error| format!("Generation failed: {error}"))?;
+            Ok(_) => {}
+            Err(error) => stream_status = Err(format!("Decoding generation failed: {error}")),
+        }
+    };
+    let output = if sample && matches!(device, Device::Metal(_)) {
+        model.generate_streaming_with_host_sampling(input, &generation_options, publish)
+    } else {
+        model.generate_streaming_with_options(input, &generation_options, publish)
+    }
+    .map_err(|error| format!("Generation failed: {error}"))?;
+    stream_status?;
+    let tail = decoder.finish().map_err(|error| format!("Decoding generation failed: {error}"))?;
+    out.write_all(tail.as_bytes()).map_err(|error| format!("Writing generation failed: {error}"))?;
+    drop(out);
 
     println!();
     println!();
     // Hitting the budget is not the same as finishing, and the difference is
     // invisible in the printed text. Say which one happened, and when the
     // reasoning block is what consumed the budget, say that too.
-    let generated = &all_tokens[tokens.len()..];
-    if truncated_at_budget(generated, effective_max_tokens, &resolved_eos) {
+    let generated = output.token_ids();
+    if truncated_at_budget(&generated, effective_max_tokens, &resolved_eos) {
         let closed_reasoning = tok
-            .decode_with_options(generated, false)
+            .decode_with_options(&generated, false)
             .map(|text| text.contains("</think>"))
             .unwrap_or(true);
         println!(

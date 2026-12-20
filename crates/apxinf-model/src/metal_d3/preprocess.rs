@@ -3,8 +3,6 @@
 use super::config::{PreprocessorContract, VisionContract};
 use apxinf_core::Result;
 pub use crate::vision_preprocess::{smart_resize, PreparedImage};
-#[cfg(test)]
-use crate::vision_preprocess::{resize_bicubic,axis_taps};
 
 pub fn preprocess(p: &PreprocessorContract, v: &VisionContract, rgb: &[u8], width: usize, height: usize) -> Result<PreparedImage> {
     let contract=crate::vision_preprocess::VisionContract {
@@ -20,6 +18,8 @@ pub fn preprocess(p: &PreprocessorContract, v: &VisionContract, rgb: &[u8], widt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vision_preprocess::{axis_taps, resize_bicubic};
+    use apxinf_core::Error;
 
     fn contract() -> (PreprocessorContract, VisionContract) {
         let vision = VisionContract {

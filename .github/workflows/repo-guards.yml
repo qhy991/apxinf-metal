@@ -38,13 +38,6 @@ jobs:
 
   architecture:
     name: model-family boundaries (advisory)
-    # Advisory, not blocking, because one violation is currently open:
-    # `crates/apxinf-model/src/metal_minicpm5/ane.rs:14` imports
-    # `metal_clef::ane_admission` after the direct commit `14c9cfff` (2026-11-16)
-    # bypassed every PR check. Fix is either a reviewed shared module for the ANE
-    # admission logic or a local copy; when it is green, drop `continue-on-error`
-    # so this job blocks. The same check runs in `qwen-drive-contracts.yml` for
-    # pull requests; what was missing here was coverage of direct pushes.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true

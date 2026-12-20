@@ -21,7 +21,7 @@ pub use quantized::Quantized;
 pub use array::{
     clear_cache, load_safetensors, loaded_library_path, memory_stats, reset_peak_memory,
     set_cache_limit, set_memory_limit, Array, Compiled, MemoryStats, MetalKernel, MlxDType,
-    Stream, StreamCounters, TemplateArg,
+    Stream, StreamCounters, TemplateArg, DEFAULT_CACHE_LIMIT_BYTES,
 };
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use backend::{greedy_token_arrays, MlxBackend};
@@ -41,6 +41,8 @@ mod half_split_rope;
 mod interleaved_qk_norm_rope;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod layer_norm_modulate;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod lossless_swiglu;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod mpp_epilogues;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]

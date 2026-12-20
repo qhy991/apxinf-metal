@@ -1,3 +1,6 @@
+//! Source and placement checks for the three-output Core ML MLP used by
+//! Clef and MiniCPM5. Each caller supplies its input shape.
+
 use apxinf_core::{Error, Result};
 use apxinf_coreml::proto::{self, binding, data_type, tensor_value, value};
 use apxinf_coreml::{blob, ComputeDeviceKind, ComputeUnits, ExpectedPlacement, Package};
@@ -27,7 +30,7 @@ fn tensor(value: &proto::ValueType) -> Result<&proto::TensorType> {
     let tensor = value
         .tensor_type
         .as_ref()
-        .ok_or(Error::Contract("Clef Core ML needs tensor values"))?;
+        .ok_or(Error::Contract("Core ML needs tensor values"))?;
     check(
         tensor.rank >= 0 && tensor.rank as usize == tensor.dimensions.len(),
         "tensor rank does not match its dimensions",
@@ -45,7 +48,7 @@ fn tensor(value: &proto::ValueType) -> Result<&proto::TensorType> {
 }
 
 fn shape_is(value: Option<&proto::ValueType>, expected: &[usize]) -> Result<bool> {
-    let tensor = tensor(value.ok_or(Error::Contract("Clef Core ML tensor type is absent"))?)?;
+    let tensor = tensor(value.ok_or(Error::Contract("Core ML tensor type is absent"))?)?;
     Ok(tensor.data_type == data_type::FLOAT16
         && tensor.dimensions.len() == expected.len()
         && tensor
@@ -60,7 +63,7 @@ fn literal(value: &proto::Value, weights: &[u8]) -> Result<()> {
         value
             .r#type
             .as_ref()
-            .ok_or(Error::Contract("Clef Core ML literal type is absent"))?,
+            .ok_or(Error::Contract("Core ML literal type is absent"))?,
     )?;
     let elements = tensor
         .dimensions
@@ -70,7 +73,7 @@ fn literal(value: &proto::Value, weights: &[u8]) -> Result<()> {
                 .ok()
                 .and_then(|size| count.checked_mul(size))
         });
-    let elements = elements.ok_or(Error::Contract("Clef Core ML literal extent overflows"))?;
+    let elements = elements.ok_or(Error::Contract("Core ML literal extent overflows"))?;
     let byte_count = |width: usize| elements.checked_mul(width);
     let valid = match &value.value {
         Some(value::Value::ImmediateValue(immediate)) => {
@@ -130,7 +133,7 @@ impl<'a> Admission<'a> {
             .model
             .description
             .as_ref()
-            .ok_or(Error::Contract("Clef Core ML description is absent"))?;
+            .ok_or(Error::Contract("Core ML description is absent"))?;
         let scale_shape = [1, 1, 1, shape[3]];
         check(description.input.len() == 1, "expected one source input")?;
         let input = &description.input[0];
@@ -167,7 +170,7 @@ impl<'a> Admission<'a> {
             .model
             .ml_program
             .as_ref()
-            .ok_or(Error::Contract("Clef ML Program is absent"))?;
+            .ok_or(Error::Contract("Core ML program is absent"))?;
         check(
             program.version == 1 && program.functions.len() == 1,
             "unsupported source functions",
@@ -175,7 +178,7 @@ impl<'a> Admission<'a> {
         let function = program
             .functions
             .get("main")
-            .ok_or(Error::Contract("Clef main function is absent"))?;
+            .ok_or(Error::Contract("Core ML main function is absent"))?;
         check(
             function.opset == "CoreML8" && function.block_specializations.len() == 1,
             "unsupported source opset",
@@ -189,7 +192,7 @@ impl<'a> Admission<'a> {
         let block = function
             .block_specializations
             .get("CoreML8")
-            .ok_or(Error::Contract("Clef source block is absent"))?;
+            .ok_or(Error::Contract("Core ML source block is absent"))?;
         check(
             block.inputs.is_empty() && block.outputs.iter().map(String::as_str).eq(outputs),
             "source block interface mismatch",
@@ -206,7 +209,7 @@ impl<'a> Admission<'a> {
                             "unresolved source dependency",
                         )?,
                         Some(binding::Binding::Value(value)) => literal(value, &package.weights)?,
-                        None => return Err(Error::Contract("Clef source binding is absent")),
+                        None => return Err(Error::Contract("Core ML source binding is absent")),
                     }
                 }
             }
@@ -223,7 +226,7 @@ impl<'a> Admission<'a> {
                     output
                         .r#type
                         .as_ref()
-                        .ok_or(Error::Contract("Clef source output type is absent"))?,
+                        .ok_or(Error::Contract("Core ML source output type is absent"))?,
                 )?;
             }
             let kind = match operation.r#type.as_str() {
@@ -235,7 +238,7 @@ impl<'a> Admission<'a> {
                     let value = operation
                         .attributes
                         .get("val")
-                        .ok_or(Error::Contract("Clef constant value is absent"))?;
+                        .ok_or(Error::Contract("Core ML constant value is absent"))?;
                     literal(value, &package.weights)?;
                     check(
                         value.r#type == operation.outputs[0].r#type,
@@ -253,7 +256,7 @@ impl<'a> Admission<'a> {
                         let argument = operation
                             .inputs
                             .get(name)
-                            .ok_or(Error::Contract("Clef weight operand is absent"))?;
+                            .ok_or(Error::Contract("Core ML weight operand is absent"))?;
                         check(
                             argument.arguments.len() == 1,
                             "ambiguous static weight operand",
@@ -261,7 +264,7 @@ impl<'a> Admission<'a> {
                         let Some(binding::Binding::Value(value)) = &argument.arguments[0].binding
                         else {
                             return Err(Error::Contract(
-                                "Clef static weights must be literal blobs",
+                                "Core ML static weights must be literal blobs",
                             ));
                         };
                         check(
@@ -282,7 +285,7 @@ impl<'a> Admission<'a> {
                 .iter()
                 .flat_map(|operation| &operation.outputs)
                 .find(|output| output.name == *name)
-                .ok_or(Error::Contract("Clef source result is absent"))?;
+                .ok_or(Error::Contract("Core ML source result is absent"))?;
             check(
                 shape_is(
                     output.r#type.as_ref(),
@@ -347,7 +350,7 @@ impl<'a> Admission<'a> {
                 let source = source
                     .inputs
                     .get(&input.name)
-                    .ok_or(Error::Contract("Clef compiled port has no source"))?;
+                    .ok_or(Error::Contract("Core ML compiled port has no source"))?;
                 check(
                     source.arguments.len() == input.bindings.len(),
                     "compiled binding count mismatch",
@@ -369,7 +372,7 @@ impl<'a> Admission<'a> {
                 let usage = compiled
                     .usage
                     .as_ref()
-                    .ok_or(Error::Contract("Clef runtime placement is unknown"))?;
+                    .ok_or(Error::Contract("Core ML runtime placement is unknown"))?;
                 check(
                     usage
                         .preferred

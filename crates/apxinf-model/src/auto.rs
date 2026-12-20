@@ -93,8 +93,10 @@ pub struct LoadOptions {
     /// Deployment-level settings applied over model defaults and under each
     /// request's explicit [`GenerationOptions`].
     pub generation_overrides: GenerationOptions,
-    /// Optional storage backend policy for checkpoint weight reads (`None`
-    /// selects `StorageKind::Auto` on Metal and `StorageKind::File` elsewhere).
+    /// Optional storage backend policy for checkpoint weight reads. With `None`,
+    /// Metal Qwen3 on Apple M4 (applegpu_g16g) borrows mapped file bytes during
+    /// load. Other paths default to `StorageKind::Auto` on Metal and
+    /// `StorageKind::File` elsewhere. Explicit policies override these defaults.
     pub storage_kind: Option<apxinf_storage::StorageKind>,
 }
 
@@ -257,6 +259,23 @@ impl LoadedModel {
         Ok((output.token_ids(), output.profile))
     }
 
+    fn text_generation(
+        &mut self,
+        options: &GenerationOptions,
+    ) -> Result<(&mut dyn LlmTrait, GenerationOptions)> {
+        match self {
+            Self::Text { model, generation_defaults } => Ok((
+                &mut **model,
+                GenerationOptions::apxinf_defaults().overlay(generation_defaults).overlay(options),
+            )),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not text".into())),
+            Self::Decision(_) => Err(Error::Other("loaded model is decision, not text".into())),
+            Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
+            Self::Speech(_) => Err(Error::Other("loaded model is speech, not text".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+        }
+    }
+
     /// Sampling-aware generation for text and vision-language models.
     pub fn generate_streaming_with_options(
         &mut self,
@@ -264,28 +283,39 @@ impl LoadedModel {
         options: &GenerationOptions,
         mut on_token: impl FnMut(GeneratedToken),
     ) -> Result<GenerationOutput> {
-        match self {
-            Self::Text {
-                model,
-                generation_defaults,
-            } => {
-                let effective = GenerationOptions::apxinf_defaults()
-                    .overlay(generation_defaults)
-                    .overlay(options);
-                model.generate_streaming_with_options_dyn(
-                    GenerationRequest {
-                        input,
-                        options: &effective,
-                    },
-                    &mut on_token,
-                )
-            }
-            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not text".into())),
-            Self::Decision(_) => Err(Error::Other("loaded model is decision, not text".into())),
-            Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not text".into())),
-            Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+        let (model, effective) = self.text_generation(options)?;
+        model.generate_streaming_with_options_dyn(
+            GenerationRequest { input, options: &effective },
+            &mut on_token,
+        )
+    }
+
+    /// Explicit CPU draws on models supporting host sampling. Preserve
+    /// family-specific generation for requests resolved to greedy.
+    pub fn generate_streaming_with_host_sampling(
+        &mut self,
+        input: LlmInput<'_>,
+        options: &GenerationOptions,
+        mut on_token: impl FnMut(GeneratedToken),
+    ) -> Result<GenerationOutput> {
+        let (model, effective) = self.text_generation(options)?;
+        let resolved = effective.resolve()?;
+        if resolved.sampling.selection == apxinf_core::TokenSelection::Greedy {
+            return model.generate_streaming_with_options_dyn(
+                GenerationRequest { input, options: &effective },
+                &mut on_token,
+            );
         }
+        crate::llm_trait::generate_with_sampler_factory(
+            model, input, &resolved,
+            |event| {
+                if let crate::GenerationBoundary::Token(token) = event {
+                    on_token(token);
+                }
+                Ok(true)
+            },
+            |model, spec| model.create_host_sampler(spec),
+        )
     }
 
     pub fn image_mut(&mut self) -> Result<&mut dyn ImageRuntime> {
@@ -341,22 +371,12 @@ impl LoadedModel {
         cancel: &crate::GenerationCancellation,
         mut on_token: impl FnMut(GeneratedToken),
     ) -> Result<GenerationOutput> {
-        let effective = GenerationOptions::apxinf_defaults()
-            .overlay(self.generation_defaults()?)
-            .overlay(options);
-        match self {
-            Self::Text { model, .. } => model.generate_streaming_cancellable_dyn(
-                GenerationRequest {
-                    input,
-                    options: &effective,
-                },
-                cancel,
-                &mut on_token,
-            ),
-            _ => Err(Error::Other(
-                "loaded model does not support text generation".into(),
-            )),
-        }
+        let (model, effective) = self.text_generation(options)?;
+        model.generate_streaming_cancellable_dyn(
+            GenerationRequest { input, options: &effective },
+            cancel,
+            &mut on_token,
+        )
     }
 
     pub fn reset(&mut self) -> Result<()> {

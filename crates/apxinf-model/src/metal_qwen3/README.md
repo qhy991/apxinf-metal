@@ -15,12 +15,22 @@ of `hidden_size / num_attention_heads` (64). Sliding-window attention, RoPE
 scaling, projection biases and alternative activations are rejected. `weights.rs`
 checks every key, dtype and shape; maps HF `[out,in]` matrices to canonical
 `[in,out]` private views; preserves tied embedding storage; and prepares norm
-weights once. `bf16-compiled` retains checkpoint BF16 norm weights.
+weights once. The compiled BF16 variants retain checkpoint BF16 norm weights.
 `bf16-public` and `mixed-w8` materialize FP32 norm weights.
 Unrecognized checkpoint tensors fail loading.
 
-The BF16 selections are `bf16-public` and `bf16-compiled`; the default
-selection is `mixed-w8` (W8 decode, BF16 prefill). The default decode path is
+On Apple M4 (`applegpu_g16g`), leaving `LoadOptions::storage_kind` unset lets
+Qwen3 borrow validated SafeTensors bytes from read-only shard mappings during
+load. Keep checkpoint files unchanged until loading returns. Each MLX upload
+owns its copy, and the last consumed view releases its shard mapping. A duplicate
+tied head is checked byte for byte against the embedding and never uploaded
+separately. Explicit `StorageKind::Auto` restores standard Metal storage selection.
+Explicit `File` and `Metal` also retain their existing CPU tensor loading paths.
+Other devices keep their usual defaults.
+
+The BF16 selections are `bf16-public`, `bf16-compiled` and the
+[packed variants](#packed-bf16-decode-on-apple-m4) for Apple M4.
+The default selection is `mixed-w8` (W8 decode, BF16 prefill). The default decode path is
 therefore lossy: W8 quantization changes generated text relative to the BF16
 selections (consistency evidence:
 [docs/mario-opt/QWEN3-DECODE.md](../../../../docs/mario-opt/QWEN3-DECODE.md)).
@@ -33,14 +43,13 @@ including prefill. This changes normalization rounding. The text-fixed check
 differs at 222 of 1024 tokens from b2d58ea; external-teacher agreement is 221/222,
 with neither language below its reference. Five clean 1K blocks improve total
 time against the ordered implementation. The full MLX matrix remains pending.
-Both selections retain BF16 cos/sin tables and the two separate BF16 RoPE
+The BF16 variants retain BF16 cos/sin tables and the two separate BF16 RoPE
 multiplication results. The compiled selection prepares local norm/RoPE functions
 and the complete B1/L1 decoder block with explicit input/output KV arrays.
 After prefix state exists, that block uses `Bf16QkTableRope` to rotate Q and K
 in one Metal call. The backend owns shape validation and separately rounded
 BF16 products and sums. The block captures the immutable kernel, while Q, K,
-and table rows remain explicit array operands. Its 18-input/3-output ABI is
-unchanged. Prefill and the fresh first-token path retain local compiled RoPE.
+and table rows remain explicit array operands. The original `bf16-compiled` block still takes 18 inputs and returns three arrays. Prefill and the fresh first-token path retain local compiled RoPE.
 Prefill uses the same layer composition with compiled local seams. Whole
 decode-step compilation is not implemented or claimed by this selection.
 
@@ -58,7 +67,9 @@ at one input row, with BF16 projections for larger prompts; a single W8 tied
 table used for both embedding gather/dequantization and output projection;
 compiled local norm/RoPE functions; and the fixed TG256 Q/K norm-to-RoPE Metal
 fusion for B1/L1, 16 query heads, 8 key heads and width 128. The BF16 tied table
-and separate gate/up halves are released after packing. Norm weights stay FP32.
+and separate gate/up halves are released after packing. Each layer evaluates
+the six quantized projections together during loading. The tied table has its
+own evaluation before the BF16 source is released. Norm weights stay FP32.
 BF16 prefill projections remain resident alongside their W8 decode copies.
 This is a decode-performance selection, not a guaranteed memory-saving mode;
 its resident weight memory can exceed BF16.
@@ -119,19 +130,103 @@ apxinf generate --model /path/to/Qwen3-0.6B --device metal --dtype bf16 \
   --chat-options '{"enable_thinking":false}' --prompt 'Explain gravity briefly.'
 ```
 
-Sampling capability is supplied by the MLX backend. Currently only greedy
-selection without penalties/logprob is implemented; Qwen's random-sampling
-generation defaults must be overridden explicitly. Unsupported options fail.
-The compiled BF16 and mixed-w8 variants use device greedy IDs with one-step
-async lookahead.
+Choose `--greedy` for the device sampler or `--sample` for explicit CPU
+sampling. The latter reads one vocabulary row per draw in its original dtype.
+It uses the checkpoint's temperature, top-k and top-p unless overridden.
+A temperature of zero keeps greedy generation. For example, on Apple M4
+
+```sh
+apxinf generate --model "$MODEL" --model-name metal_qwen3 --device metal \
+  --dtype bf16 --model-variant bf16-lossless --sample --seed 42 \
+  --max-tokens 32 --prompt 'Explain KV caching briefly.'
+```
+
+Rust callers opt in through `LoadedModel::generate_streaming_with_host_sampling`.
+The ordinary generation method keeps device-only sampling and rejects random
+draws on MLX. Both paths use the model vocabulary, which can include padding
+beyond the tokenizer vocabulary. The CPU sampler uses ApxInf's counter-based
+RNG and orders equal scores by ascending token ID. Its seed is specific to
+ApxInf's sampler.
+
+For device greedy generation, `bf16-lossless-full` publishes the first token
+before building the first decode graph. One-step asynchronous lookahead starts
+with the second token. The other compiled BF16 variants and `mixed-w8` start
+lookahead with the first token.
 Set `APXINF_MLX_SYNC_DECODE=1` to use the synchronous generation path. Public
-`forward` remains synchronous. EOS and cancellation drain the extra step and
-restore the position of the published prefix; async failures invalidate state.
+`forward` remains synchronous. EOS and cancellation drain any pending step and
+restore the position of the published prefix. Async failures invalidate state.
 First preparation/compilation must be reported separately from warmed latency.
 Preparation uses `Compiled::prepare` to evaluate each supported callable twice
 and require no tracing on the second invocation. The presence of
 `MLX_DISABLE_COMPILE`, including value `0`, rejects callable construction.
 This proves reuse of the Rust tracing path, not absence of all native shader JIT.
+
+## Packed BF16 decode on Apple M4
+
+Use the original Qwen3-0.6B BF16 checkpoint and the [native MLX build](../../../../doc/mlx-backend.md).
+Both packed variants require Apple M4 (`applegpu_g16g`). Choose the smaller
+pack when memory is limited. Plane sizes exclude the original weights,
+KV cache and temporary buffers.
+
+| Model variant | Packed single-row projections | Additional plane storage |
+| --- | --- | ---: |
+| `bf16-lossless` | Gate/up and tied vocabulary head | 477.03 MiB |
+| `bf16-lossless-full` | Gate/up, tied vocabulary head, QKV, attention output and FFN down | 857.00 MiB |
+
+```sh
+apxinf generate --model "$MODEL" --model-name metal_qwen3 --device metal \
+  --dtype bf16 --model-variant bf16-lossless-full --greedy --max-tokens 32 \
+  --chat-options '{"enable_thinking":false}' --prompt 'Explain KV caching briefly.'
+```
+
+The first packed step logs `Qwen3 packed BF16 MetalInfer SwiGLU and tied head active`.
+`bf16-lossless-full` also logs `Qwen3 packed QKV, output and down active`.
+The loader joins Q, K and V along the output dimension. Prefill keeps
+three transposed views of this buffer. The single-row block projects
+all three together, then splits them before Q/K normalization and RoPE.
+Attention output and FFN down each use their own packed projection.
+Embedding lookups and multi-row projections use the original BF16 values.
+
+Packed inputs are explicit on every compiled call. Each gate/up pair
+supplies three planes and two source matrices. Each additional projection
+supplies three planes and one source matrix. The full block takes 28 inputs
+and returns the hidden state and both KV arrays. Packing preserves BF16
+weight bits. Check logits on the target checkpoint because reduction order
+can affect rounding.
+
+## Reuse a shared prompt across requests
+
+Set `APXINF_QWEN3_PREFIX_CACHE` before loading the model. The default `0`
+disables reuse. Use `1` for one document or `2` for questions alternating
+between two documents on the same model. Enable reuse only when all serial
+requests may share prompt data. Each slot can retain prompt token IDs and
+KV tensors across resets. Generated tokens and logits are never cached.
+
+The model reuses the longest matching sequence of chunks from the start
+of the prompt. Both token IDs and chunk lengths must match. Ties favor the
+most recently used slot. A hit refreshes that slot. A miss fills an empty
+slot or replaces the least recently used one. The snapshot ends before the
+final prompt token, which always runs to produce fresh logits.
+With `APXINF_QWEN3_PREFILL_CHUNK=512`, two 1,700-token prompts sharing 1,600 IDs
+reuse 1,536 positions. Repeating the entire prompt reuses 1,699 positions,
+including its partial chunk. The first hit logs the count, for example
+`Qwen3 reused 1536 prefix tokens`.
+
+When prompt lengths differ, only full chunks common to both schedules can
+be reused. A shorter prompt discards the selected slot's previous suffix,
+even when it ends on a chunk boundary. When KV capacity changes, `prepare`
+copies compatible rows from each slot into the new capacity and zeroes
+the remaining positions. This can shorten both snapshots. A single-row
+tail following a full chunk is recomputed after resize because its decoder
+mask can change width. The copy runs before `prefill` checks IDs, so a miss
+can still incur the copy cost.
+
+The old and new buffers can coexist during the copy. After preparation,
+each slot retains at most one full KV allocation at the current capacity
+(112 KiB per position). At 1,792 positions this is up to 196 MiB for one slot
+or 392 MiB for two, in addition to active request storage. Dropping the model
+releases all snapshots. Separate CLI invocations cannot share them. Chunk
+boundaries and the public `forward` path stay unchanged.
 
 Source attribution is retained in the repository [NOTICE](../../../../NOTICE)
 and [LICENSE.engine-tailor](LICENSE.engine-tailor).

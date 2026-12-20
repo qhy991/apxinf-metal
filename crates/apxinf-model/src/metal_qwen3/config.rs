@@ -52,6 +52,17 @@ impl PrefillPlan {
             .map(move |start| start..(start + self.chunk).min(self.prefix_len))
     }
 
+    /// A partial chunk is reusable only if both schedules end at the same row.
+    /// A single row after a full chunk can use a capacity-dependent decoder mask.
+    pub(super) fn reusable_len(self, saved: usize, resizing: bool) -> usize {
+        let single_decode_row = saved > self.chunk && saved % self.chunk == 1;
+        if saved == self.prefix_len && !(resizing && single_decode_row) {
+            saved
+        } else {
+            saved.min(self.prefix_len) / self.chunk * self.chunk
+        }
+    }
+
     pub(super) fn required_rows(self) -> Vec<usize> {
         let mut rows: Vec<_> = self
             .chunks()
@@ -189,19 +200,31 @@ impl Qwen3Config {
 pub enum Variant {
     Bf16Public,
     Bf16Compiled,
+    Bf16Lossless,
+    Bf16LosslessFull,
     MixedW8,
 }
 
 impl Variant {
+    pub(super) fn compiled_block(self) -> bool {
+        self == Self::Bf16Compiled || self.lossless()
+    }
+
+    pub(super) fn lossless(self) -> bool {
+        matches!(self, Self::Bf16Lossless | Self::Bf16LosslessFull)
+    }
+
     pub fn parse(value: Option<&str>) -> Result<Self> {
         // Default: W8 decode projections with BF16 prefill (mixed-w8). The
         // bf16-compiled selection remains available as an explicit opt-out.
         match value.unwrap_or("mixed-w8") {
             "bf16-public" => Ok(Self::Bf16Public),
             "bf16-compiled" => Ok(Self::Bf16Compiled),
+            "bf16-lossless" => Ok(Self::Bf16Lossless),
+            "bf16-lossless-full" => Ok(Self::Bf16LosslessFull),
             "auto" | "mixed-w8" => Ok(Self::MixedW8),
             other => Err(Error::Other(format!(
-                "unsupported Qwen3 MLX variant `{other}`; implemented: bf16-public, bf16-compiled, mixed-w8"
+                "unsupported Qwen3 MLX variant `{other}`; implemented: bf16-public, bf16-compiled, bf16-lossless, bf16-lossless-full, mixed-w8"
             ))),
         }
     }
@@ -209,6 +232,8 @@ impl Variant {
         match self {
             Self::Bf16Public => "bf16-public",
             Self::Bf16Compiled => "bf16-compiled",
+            Self::Bf16Lossless => "bf16-lossless",
+            Self::Bf16LosslessFull => "bf16-lossless-full",
             Self::MixedW8 => "mixed-w8",
         }
     }
@@ -228,6 +253,10 @@ mod tests {
             let width = chunk as usize;
             assert!(PrefillPlan::new(0, chunk).is_err());
             let one = PrefillPlan::new(1, chunk).unwrap();
+            assert_eq!(one.reusable_len(width, false), 0);
+            let short = PrefillPlan::new(width, chunk).unwrap();
+            assert_eq!(short.reusable_len(width - 1, true), width - 1);
+            assert_eq!(short.reusable_len(width, false), 0);
             assert_eq!(one.chunks().count(), 0);
             assert_eq!(one.required_rows(), vec![1]);
             let full = PrefillPlan::new(width + 1, chunk).unwrap();
@@ -239,6 +268,17 @@ mod tests {
                 vec![0..width, width..width + 2]
             );
             assert_eq!(tail.required_rows(), vec![1, 2, width]);
+            assert_eq!(tail.reusable_len(width + 2, true), width + 2);
+            assert_eq!(tail.reusable_len(width + 1, false), width);
+            assert_eq!(tail.reusable_len(width * 2, true), width);
+            assert_eq!(full.reusable_len(width + 2, false), width);
+            let single_tail = PrefillPlan::new(3 * width + 2, chunk).unwrap();
+            assert_eq!(
+                single_tail.reusable_len(3 * width + 1, false),
+                3 * width + 1
+            );
+            assert_eq!(single_tail.reusable_len(3 * width + 1, true), 3 * width);
+            assert_eq!(single_tail.reusable_len(width + 1, false), width);
         }
     }
 

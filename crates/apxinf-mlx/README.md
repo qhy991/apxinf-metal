@@ -39,6 +39,9 @@ model construction does not create an unbounded series of global native queues.
 Arrays from separate logical owners cannot be mixed without explicit transfer.
 MLX owns native graph and buffer dependencies; Rust retains each handle and its
 logical execution owner. No raw CUDA pointer representation is reused.
+`Array::from_bytes` copies a validated host slice directly into MLX-owned
+storage. The source can be unaligned and can be dropped as soon as the call
+returns. The copy preserves the original bit patterns of every accepted dtype.
 
 `Compiled::new` owns a Rust tracing callback through the C ABI. Its result is a
 fixed-length list of arrays; all changing state must appear in its inputs and
@@ -96,10 +99,16 @@ then reconciles a public `Tensor::reshape` with the native array's geometry.
 `from_array` guarantees a dense row-major public tensor. Internal MLX index and
 mask dtypes remain private to arrays. Primitive results do not update aliases.
 
-The categorical sampler currently supports greedy selection without penalties
+The device sampler supports greedy selection without penalties
 or requested log-probability. It normalizes NaN/infinity according to the core
 contract, selects on device, and reads one token scalar. Other sampling options,
 normal generation and CUDA-style capture explicitly return unsupported.
+
+`MlxBackend::host_sampler` wraps a caller-supplied CPU sampler for explicit
+host draws. It validates storage and vocabulary, selects one contiguous logits
+row and reads it in the source dtype. The supplied sampler owns history,
+random draws and log probabilities. The native worker uses this adapter for
+its standard and bounded thinking samplers.
 
 ## Checkpoint arrays
 
@@ -145,6 +154,17 @@ acceptance; model and hardware qualification remain separate.
 Kernel templates take dtype, integer and boolean arguments (`TemplateArg`).
 An integer template is a specialization fact: each distinct value builds and
 caches a separate Metal pipeline the first time it is used.
+
+`fusions::LosslessSwiGlu` and `fusions::LosslessLinear` use MetalInfer for
+the shared BF16 pack and single-row GEMV descriptors. The wrapper binds
+their MSL and launch geometry to the caller's MLX stream. Each 128-weight
+group uses 128 payload bytes, 64 exponent bytes and one U8 descriptor.
+Descriptor 255 reads the original BF16 group. The source arrays stay
+resident with the packed arrays. For compiled projections, pass each layer's
+`operands(index)` as graph inputs and use `call_traced` in the callback.
+`LosslessLinear::prepare_many` shares a launch across matrices of the same
+shape. The eager linear `call(x)` requires one matrix. SwiGLU uses
+`call(index, x)`. See [Qwen3](../apxinf-model/src/metal_qwen3/README.md#packed-bf16-decode-on-apple-m4).
 
 The Clef fusions are `Q4TransposeDecode`, `PadRowsF16`, `SplitF16Gemm`,
 `GatedDeltaRecurrence`, `HalfSplitRope`, `Q4RowDecodeF16`, `F16Gemm`,
