@@ -1,21 +1,5 @@
 name: repo-guards
 
-# Cheap structural guards that need no Apple SDK, no GPU and no build.
-#
-# Why this workflow exists (2026-11 retro): both Nov-10 breakages were present
-# in the PR head tree (`ff4a4afe`: duplicate `[[example]]` key at
-# crates/apxinf-model/Cargo.toml:138, and an ungated `mod rms_norm_add` at
-# crates/apxinf-mlx/src/lib.rs:50-51). The existing `cargo check` job would have
-# failed on either, but every workflow here is pull_request/workflow_dispatch
-# triggered and no hooks were installed, so the merge tree was never verified:
-# `651131b4` landed the broken manifest two minutes before the hotfix
-# (`4d246a43`), and `73a60edf` followed three minutes later.
-#
-# This job runs in seconds on every pull request AND every push, including the
-# direct pushes that bypass review. The guards themselves live in
-# `scripts/check_repo_guards.sh --structure-only` so a pre-push hook runs the
-# exact same set.
-
 on:
   pull_request:
   push:
@@ -38,13 +22,7 @@ jobs:
 
   architecture:
     name: model-family boundaries (advisory)
-    # Advisory, not blocking, because one violation is currently open:
-    # `crates/apxinf-model/src/metal_minicpm5/ane.rs:14` imports
-    # `metal_clef::ane_admission` after the direct commit `14c9cfff` (2026-11-16)
-    # bypassed every PR check. Fix is either a reviewed shared module for the ANE
-    # admission logic or a local copy; when it is green, drop `continue-on-error`
-    # so this job blocks. The same check runs in `qwen-drive-contracts.yml` for
-    # pull requests; what was missing here was coverage of direct pushes.
+    # MiniCPM5 still imports metal_clef::ane_admission (14c9cfff).
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true

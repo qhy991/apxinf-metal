@@ -33,9 +33,7 @@ pub(crate) enum Mixer {
         out_proj: Linear,
         /// `[hidden, kernel]` FP32 depthwise tap table (checkpoint stores `[C, 1, K]`).
         taps: Array,
-        /// The same table as BF16 for the fused decode kernel. The checkpoint
-        /// stores BF16 taps and `taps` above is their exact F32 widening, so this
-        /// cast restores the checkpoint's bytes: it quantizes nothing new.
+        /// BF16 copy for the fused decode kernel.
         taps_bf16: Array,
     },
     Attention {
@@ -175,8 +173,6 @@ impl Weights {
                 )?
                 .reshape(&[h, config.conv_l_cache])?
                 .cast(MlxDType::F32)?;
-                // BF16 -> F32 is exact, so this round trip reproduces the
-                // checkpoint's tap values for the fused kernel's BF16 input.
                 let taps_bf16 = taps.cast(MlxDType::BF16)?;
                 Mixer::Conv {
                     in_proj: linear(
