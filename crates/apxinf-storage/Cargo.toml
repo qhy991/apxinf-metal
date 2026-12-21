@@ -19,5 +19,8 @@ memmap2 = "0.9"
 crc32fast = { version = "1", optional = true }
 rayon = { version = "1", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"

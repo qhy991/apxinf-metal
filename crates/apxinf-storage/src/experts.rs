@@ -20,6 +20,24 @@ pub struct Fill {
     pub slot: usize,
 }
 
+/// One route position paired with its assigned resident slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteSlot {
+    pub index: usize,
+    pub slot: usize,
+}
+
+/// Hit/miss split returned by [`ExpertSlots::ensure_split`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SplitSlots {
+    /// Route positions whose experts were already resident before fills ran.
+    pub hits: Vec<RouteSlot>,
+    /// Route positions whose experts were loaded into disjoint victim slots.
+    pub misses: Vec<RouteSlot>,
+    /// Full route-ordered slot mapping matching the input `ids`.
+    pub slots: Vec<usize>,
+}
+
 #[derive(Default)]
 struct Usage {
     recent: f64,
@@ -82,8 +100,27 @@ impl ExpertSlots {
         &mut self,
         ids: &[usize],
         phase: Phase,
-        mut fill: impl FnMut(&[Fill]) -> Result<(), StorageError>,
+        fill: impl FnMut(&[Fill]) -> Result<(), StorageError>,
     ) -> Result<Vec<usize>, StorageError> {
+        Ok(self.ensure_split(ids, phase, |_| {}, fill)?.slots)
+    }
+
+    /// Split a route into already-resident hits and missing fills so device
+    /// compute on `hits` can overlap with storage reads into strictly disjoint
+    /// victim slots.
+    ///
+    /// `on_hits` is invoked after hits are pinned and victims are chosen, and
+    /// strictly *before* any `fill` chunk runs. Every slot in `hits` is
+    /// guaranteed to be disjoint from every `Fill::slot` written by `fill`.
+    /// A failed fill leaves all attempted destinations unpublished while
+    /// preserving hits for retry.
+    pub fn ensure_split(
+        &mut self,
+        ids: &[usize],
+        phase: Phase,
+        on_hits: impl FnOnce(&[RouteSlot]),
+        mut fill: impl FnMut(&[Fill]) -> Result<(), StorageError>,
+    ) -> Result<SplitSlots, StorageError> {
         let capacity = self.free.len() + self.resident.len();
         let mut needed = Vec::with_capacity(ids.len().min(capacity));
         for &id in ids {
@@ -100,7 +137,11 @@ impl ExpertSlots {
             }
         }
         if needed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(SplitSlots {
+                hits: Vec::new(),
+                misses: Vec::new(),
+                slots: Vec::new(),
+            });
         }
 
         self.step += 1;
@@ -144,6 +185,21 @@ impl ExpertSlots {
         }
         self.resident.extend(hits);
 
+        // Build hit route positions before launching fills so the caller can
+        // dispatch device work on resident experts while storage reads misses.
+        let mut hit_routes = Vec::with_capacity(ids.len());
+        let mut miss_positions = Vec::new();
+        for (index, &id) in ids.iter().enumerate() {
+            if let Some(slot) = self.usage[id].slot {
+                hit_routes.push(RouteSlot { index, slot });
+            } else {
+                miss_positions.push((index, id));
+            }
+        }
+        if !hit_routes.is_empty() {
+            on_hits(&hit_routes);
+        }
+
         // Leave destinations on the free list until the entire fill commits.
         let writes: Vec<_> = misses
             .into_iter()
@@ -158,8 +214,74 @@ impl ExpertSlots {
             self.usage[expert].slot = Some(slot);
             self.resident.push(expert);
         }
-        Ok(ids.iter().map(|&id| self.usage[id].slot.unwrap()).collect())
+
+        let miss_routes = miss_positions
+            .into_iter()
+            .map(|(index, id)| RouteSlot {
+                index,
+                slot: self.usage[id].slot.unwrap(),
+            })
+            .collect();
+        let slots = ids.iter().map(|&id| self.usage[id].slot.unwrap()).collect();
+        Ok(SplitSlots {
+            hits: hit_routes,
+            misses: miss_routes,
+            slots,
+        })
     }
+}
+
+/// Allocate a fixed total slot budget across layers proportionally to
+/// independent per-layer routing entropy `weights`, clamped to `[min_slots, max_slots]`.
+pub fn allocate_layer_capacities(
+    weights: &[f64],
+    total_slots: usize,
+    min_slots: usize,
+    max_slots: usize,
+) -> Result<Vec<usize>, StorageError> {
+    if weights.is_empty()
+        || min_slots == 0
+        || min_slots > max_slots
+        || total_slots < weights.len().saturating_mul(min_slots)
+        || total_slots > weights.len().saturating_mul(max_slots)
+        || weights.iter().any(|w| !w.is_finite() || *w <= 0.0)
+    {
+        return Err(StorageError::InvalidAlignment(
+            "invalid per-layer slot allocation parameters".into(),
+        ));
+    }
+
+    let weight_sum: f64 = weights.iter().sum();
+    let mut caps: Vec<usize> = weights
+        .iter()
+        .map(|&w| {
+            let scaled = (total_slots as f64 * (w / weight_sum)).round() as usize;
+            scaled.clamp(min_slots, max_slots)
+        })
+        .collect();
+
+    let mut sum: usize = caps.iter().sum();
+    while sum > total_slots {
+        let idx = (0..caps.len())
+            .filter(|&i| caps[i] > min_slots)
+            .max_by(|&a, &b| caps[a].cmp(&caps[b]).then_with(|| b.cmp(&a)))
+            .ok_or_else(|| StorageError::InvalidAlignment("cannot shrink slot budget".into()))?;
+        caps[idx] -= 1;
+        sum -= 1;
+    }
+    while sum < total_slots {
+        let idx = (0..caps.len())
+            .filter(|&i| caps[i] < max_slots)
+            .max_by(|&a, &b| {
+                let pa = weights[a] / (caps[a] + 1) as f64;
+                let pb = weights[b] / (caps[b] + 1) as f64;
+                pa.total_cmp(&pb).then_with(|| b.cmp(&a))
+            })
+            .ok_or_else(|| StorageError::InvalidAlignment("cannot grow slot budget".into()))?;
+        caps[idx] += 1;
+        sum += 1;
+    }
+    Ok(caps)
 }
 
 /// One weight or scale slice from the caller's checked checkpoint index.
@@ -171,9 +293,10 @@ pub struct ExpertSlice<'a> {
     pub destination: &'a mut [u8],
 }
 
-/// Read disjoint slices into slot buffers in parallel. The caller must discard
-/// all destinations on error. CRC checks cover each complete, unpadded slice.
-pub fn read_checked(slices: &mut [ExpertSlice<'_>]) -> Result<(), StorageError> {
+fn read_slices_inner(
+    slices: &mut [ExpertSlice<'_>],
+    verify_crc: bool,
+) -> Result<(), StorageError> {
     for slice in slices.iter() {
         let end = slice.offset.checked_add(slice.destination.len() as u64);
         if slice.destination.is_empty() || !matches!(end, Some(n) if n <= slice.source.file_len()) {
@@ -184,12 +307,31 @@ pub fn read_checked(slices: &mut [ExpertSlice<'_>]) -> Result<(), StorageError> 
     }
     slices.par_iter_mut().try_for_each(|slice| {
         let n = slice.source.read(slice.offset, slice.destination)?;
-        if n != slice.destination.len() || crc32fast::hash(slice.destination) != slice.crc32 {
+        if n != slice.destination.len() {
             return Err(StorageError::IoError(format!(
-                "short read or CRC mismatch at expert offset {}",
+                "short read at expert offset {}",
+                slice.offset
+            )));
+        }
+        if verify_crc && crc32fast::hash(slice.destination) != slice.crc32 {
+            return Err(StorageError::IoError(format!(
+                "CRC mismatch at expert offset {}",
                 slice.offset
             )));
         }
         Ok(())
     })
+}
+
+/// Read disjoint slices into slot buffers in parallel. The caller must discard
+/// all destinations on error. CRC checks cover each complete, unpadded slice.
+pub fn read_checked(slices: &mut [ExpertSlice<'_>]) -> Result<(), StorageError> {
+    read_slices_inner(slices, true)
+}
+
+/// Read disjoint slices into slot buffers in parallel without per-read CRC32
+/// hashing. Intended for immutable, offline-verified local packs where
+/// hot-path software hashing is redundant. Bounds checks remain enforced.
+pub fn read_unchecked(slices: &mut [ExpertSlice<'_>]) -> Result<(), StorageError> {
+    read_slices_inner(slices, false)
 }

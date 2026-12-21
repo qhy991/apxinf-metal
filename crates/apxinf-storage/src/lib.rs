@@ -16,6 +16,7 @@ pub mod experts;
 
 pub use apxinf_core::{MappedBuffer, StorageBackend, StorageError, StorageExtent};
 pub use apxinf_io::Geometry;
+pub use backends::direct::DirectFileBackend;
 pub use backends::file::FileStorageBackend;
 pub use backends::metal::MetalStorageBackend;
 
@@ -29,6 +30,10 @@ pub enum StorageKind {
     Auto,
     /// Always use the portable [`FileStorageBackend`] (`mmap`).
     File,
+    /// Use [`DirectFileBackend`] (`pread` with `F_NOCACHE` / 4 KiB-aligned
+    /// bounce reads on macOS) to avoid double-buffering streamed weights in the
+    /// OS page cache.
+    Direct,
     /// Require [`MetalStorageBackend`] (`apxinf-io` `MTLIOCommandQueue`);
     /// returns [`StorageError::Unavailable`] if native Metal I/O is not active.
     Metal(Geometry),
@@ -50,6 +55,7 @@ pub fn open_storage(
 ) -> Result<Arc<dyn StorageBackend>, StorageError> {
     match kind {
         StorageKind::File => Ok(Arc::new(FileStorageBackend::open(path)?)),
+        StorageKind::Direct => Ok(Arc::new(DirectFileBackend::open(path)?)),
         StorageKind::Metal(geometry) => Ok(Arc::new(MetalStorageBackend::open(path, geometry)?)),
         StorageKind::Auto => {
             #[cfg(all(feature = "metal-native", target_os = "macos", target_arch = "aarch64"))]

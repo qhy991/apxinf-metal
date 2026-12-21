@@ -259,6 +259,7 @@ dependencies = [
  "apxinf-core",
  "apxinf-io",
  "crc32fast",
+ "libc",
  "memmap2",
  "rayon",
  "tempfile",
