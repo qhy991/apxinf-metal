@@ -11,6 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub mod backends;
+#[cfg(feature = "expert-cache")]
+pub mod experts;
 
 pub use apxinf_core::{MappedBuffer, StorageBackend, StorageError, StorageExtent};
 pub use apxinf_io::Geometry;

@@ -6,6 +6,7 @@ license = "Apache-2.0"
 
 [features]
 default = []
+expert-cache = ["dep:crc32fast", "dep:rayon"]
 # Enable Metal native MTLIOCommandQueue execution through `apxinf-io/native`.
 # Off macOS aarch64, or without this feature, the crate still compiles and
 # MetalStorageBackend constructors return `StorageError::Unavailable`.
@@ -15,6 +16,8 @@ metal-native = ["apxinf-io/native"]
 apxinf-core = { path = "../apxinf-core" }
 apxinf-io = { path = "../apxinf-io" }
 memmap2 = "0.9"
+crc32fast = { version = "1", optional = true }
+rayon = { version = "1", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
