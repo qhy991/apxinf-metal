@@ -83,11 +83,62 @@ pub struct StreamingInfo {
     pub expert_bytes: usize,
 }
 
+/// Result summary of packing an entire Inkling-2-Small checkpoint into a 4 KiB-aligned
+/// local NVMe L3 store (`resident.l3` + `experts.l3`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct L3PackSummary {
+    pub resident_bytes: usize,
+    pub populated_experts: usize,
+    pub total_experts: usize,
+}
+
 /// Validate the configuration and shard headers without creating an MLX stream
 /// or reading tensor payloads. This does not test Metal I/O or model execution.
 pub fn inspect_streaming(dir: &Path) -> Result<StreamingInfo> {
     let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
     Ok(Layout::scan(dir, &config)?.info)
+}
+
+/// Pack 100% of a checkpoint's resident dense tensors (`resident.l3`) and all
+/// routed experts (`experts.l3` + `index.bin`) into `cache_dir` using 4 KiB-aligned
+/// `F_NOCACHE` I/O so subsequent runs operate entirely on local NVMe with zero
+/// external-SSD reads. Resumable across layers.
+pub fn pack_l3_nvme(dir: &Path, cache_dir: &Path, cache_gb: usize) -> Result<L3PackSummary> {
+    let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
+    let layout = Layout::scan(dir, &config)?;
+    let io_lanes = resolve_io_lanes()?;
+    let stream = Stream::metal(0)?;
+    let files = DirectFiles::open_with_cache(&stream, &layout.paths, true)?;
+    let expert_bytes_per_layer = layout
+        .layers
+        .first()
+        .map(|l| l.fields.iter().map(field_row_bytes).sum::<usize>())
+        .unwrap_or(0);
+    let fp = checkpoint_fingerprint(
+        &layout.paths,
+        layout.info.resident_bytes,
+        layout.info.expert_bytes,
+        expert_bytes_per_layer,
+    )?;
+    // Pack resident dense tensors first (`resident.l3` + `resident.idx`), then drop
+    // the MLX arrays immediately so packing experts stays under ~1.5 GiB RAM.
+    let fixed = load_or_cache_resident(&stream, cache_dir, fp, &layout.resident, &files, io_lanes)?;
+    drop(fixed);
+    let (populated_experts, total_experts) = L3NvmeCache::pack_all_from_source(
+        cache_dir,
+        cache_gb,
+        expert_bytes_per_layer,
+        fp,
+        &layout.layers,
+        EXPERTS,
+        &files,
+        io_lanes,
+    )?;
+    Ok(L3PackSummary {
+        resident_bytes: layout.info.resident_bytes,
+        populated_experts,
+        total_experts,
+    })
 }
 
 struct StreamStatsInner {
@@ -726,14 +777,14 @@ pub(super) fn load(
 
     let (mut fixed, l3) = if let Some(dir_str) = nvme_cache_dir {
         let cache_dir = Path::new(&dir_str);
-        let cache_gb = match parse_env_usize("APXINF_INKLING2_NVME_CACHE_GB")? {
-            Some(gb) if (1..=320).contains(&gb) => gb,
+        let explicit_cache_gb = match parse_env_usize("APXINF_INKLING2_NVME_CACHE_GB")? {
+            Some(gb) if (1..=320).contains(&gb) => Some(gb),
             Some(_) => {
                 return Err(Error::Contract(
                     "APXINF_INKLING2_NVME_CACHE_GB must be within 1..=320",
                 ));
             }
-            None => DEFAULT_L3_NVME_CACHE_GB,
+            None => None,
         };
         let fp = checkpoint_fingerprint(
             &layout.paths,
@@ -746,7 +797,8 @@ pub(super) fn load(
         let l3 = Rc::new(L3NvmeCache::open(
             stream,
             cache_dir,
-            cache_gb,
+            explicit_cache_gb,
+            DEFAULT_L3_NVME_CACHE_GB,
             expert_bytes_per_layer,
             fp,
             layout.layers.len(),

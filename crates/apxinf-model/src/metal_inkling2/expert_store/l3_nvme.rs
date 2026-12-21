@@ -16,6 +16,7 @@
 //!   bound to the checkpoint's SHA-256 metadata fingerprint and updated via
 //!   atomic temp-file rename.
 
+use super::checkpoint::Layer;
 use apxinf_core::{Error, Result};
 use apxinf_mlx::{Array, DirectFiles, DirectWriter, FileRows, SlotArray, SlotExtentRead, Stream};
 use sha2::{Digest, Sha256};
@@ -30,6 +31,7 @@ use std::{
         Arc, RwLock,
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 const INDEX_MAGIC: &[u8; 8] = b"APXIKL3\x01";
@@ -79,7 +81,7 @@ impl L3Index {
         path: &Path,
         fingerprint: [u8; 32],
         record_bytes: usize,
-        max_slots: usize,
+        expected_max_slots: Option<usize>,
         total_keys: usize,
     ) -> Option<Self> {
         let mut f = File::open(path).ok()?;
@@ -99,14 +101,19 @@ impl L3Index {
         let f_max = read_u64(48) as usize;
         let f_next = read_u64(56) as usize;
         let f_tick = read_u64(64);
-        if f_rec != record_bytes || f_max != max_slots || f_next > max_slots {
+        if f_rec != record_bytes
+            || f_max == 0
+            || f_max > total_keys
+            || f_next > f_max
+            || expected_max_slots.is_some_and(|m| f_max != m)
+        {
             return None;
         }
         let mut table = Vec::with_capacity(total_keys);
         let mut off = header_len;
         for _ in 0..total_keys {
             let s = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-            if s != EMPTY_SLOT && (s as usize) >= max_slots {
+            if s != EMPTY_SLOT && (s as usize) >= f_max {
                 return None;
             }
             table.push(s);
@@ -120,7 +127,7 @@ impl L3Index {
         Some(Self {
             fingerprint,
             record_bytes,
-            max_slots,
+            max_slots: f_max,
             total_keys,
             next_free_slot: f_next,
             tick: f_tick,
@@ -380,6 +387,7 @@ pub(super) struct L3NvmeCache {
     record_bytes: usize,
     experts_per_layer: usize,
     max_slots: usize,
+    fully_packed: bool,
     reader: DirectFiles,
     index: Arc<RwLock<L3Index>>,
     hit_ticks: Arc<Vec<AtomicU64>>,
@@ -398,23 +406,28 @@ impl Drop for L3NvmeCache {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        if let Ok(mut idx) = self.index.write() {
-            idx.sync_hit_ticks(&self.hit_ticks, &self.clock);
-            let _ = idx.save_atomic(&self.index_path);
+        if !self.fully_packed {
+            if let Ok(mut idx) = self.index.write() {
+                idx.sync_hit_ticks(&self.hit_ticks, &self.clock);
+                let _ = idx.save_atomic(&self.index_path);
+            }
         }
     }
 }
 
 impl L3NvmeCache {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
         stream: &Stream,
         dir: &Path,
-        cache_gb: usize,
+        explicit_cache_gb: Option<usize>,
+        default_cache_gb: usize,
         record_bytes: usize,
         fingerprint: [u8; 32],
         num_layers: usize,
         experts_per_layer: usize,
     ) -> Result<Self> {
+        let cache_gb = explicit_cache_gb.unwrap_or(default_cache_gb);
         if record_bytes == 0 || !record_bytes.is_multiple_of(ALIGN_4K) || cache_gb == 0 {
             return Err(Error::Contract(
                 "L3 NVMe cache requires 4 KiB-aligned expert records and non-zero size",
@@ -426,34 +439,35 @@ impl L3NvmeCache {
         let budget_bytes = cache_gb
             .checked_mul(1024 * 1024 * 1024)
             .ok_or(Error::Contract("L3 cache byte budget overflow"))?;
-        let max_slots = (budget_bytes / record_bytes).min(total_keys);
-        if max_slots == 0 {
+        let default_max_slots = (budget_bytes / record_bytes).min(total_keys);
+        if default_max_slots == 0 {
             return Err(Error::Contract("L3 NVMe cache too small for one expert"));
         }
-        let capacity_bytes = max_slots
-            .checked_mul(record_bytes)
-            .ok_or(Error::Contract("L3 backing file size overflow"))?;
 
         fs::create_dir_all(dir)?;
         let data_path = dir.join("experts.l3");
         let index_path = dir.join("index.bin");
 
+        let expected_max = explicit_cache_gb.map(|_| default_max_slots);
         let index_state = L3Index::load_if_valid(
             &index_path,
             fingerprint,
             record_bytes,
-            max_slots,
+            expected_max,
             total_keys,
         )
-        .filter(|_| {
-            data_path
-                .metadata()
-                .is_ok_and(|m| m.len() as usize == capacity_bytes)
+        .filter(|idx| {
+            idx.max_slots
+                .checked_mul(record_bytes)
+                .is_some_and(|cap| data_path.metadata().is_ok_and(|m| m.len() as usize == cap))
         })
-        .unwrap_or_else(|| L3Index::new(fingerprint, record_bytes, max_slots, total_keys));
+        .unwrap_or_else(|| L3Index::new(fingerprint, record_bytes, default_max_slots, total_keys));
 
-        let writer = DirectWriter::open(&data_path, capacity_bytes)?;
-        let reader = DirectFiles::open_with_cache(stream, std::slice::from_ref(&data_path), true)?;
+        let max_slots = index_state.max_slots;
+        let capacity_bytes = max_slots
+            .checked_mul(record_bytes)
+            .ok_or(Error::Contract("L3 backing file size overflow"))?;
+        let fully_packed = index_state.populated_slots() == total_keys;
 
         let hit_ticks: Arc<Vec<AtomicU64>> = Arc::new(
             index_state
@@ -465,67 +479,189 @@ impl L3NvmeCache {
         let clock = Arc::new(AtomicU64::new(index_state.tick));
         let index = Arc::new(RwLock::new(index_state));
         let writes_completed = Arc::new(AtomicU64::new(0));
-        let (tx, rx) = mpsc::sync_channel::<WriteJob>(MAX_PENDING_WRITES);
 
-        let worker_index = Arc::clone(&index);
-        let worker_ticks = Arc::clone(&hit_ticks);
-        let worker_clock = Arc::clone(&clock);
-        let worker_done = Arc::clone(&writes_completed);
-        let worker_index_path = index_path.clone();
-        let worker = thread::Builder::new()
-            .name("inkling2-l3-nvme-writer".into())
-            .spawn(move || {
-                let mut since_flush = 0u64;
-                while let Ok(job) = rx.recv() {
-                    if job.data.len() != record_bytes {
-                        continue;
-                    }
-                    let slot = {
-                        let Ok(mut idx) = worker_index.write() else {
-                            break;
-                        };
-                        idx.claim_slot(job.key, &worker_ticks)
-                    };
-                    let Some(slot) = slot else {
-                        continue;
-                    };
-                    let offset = slot * record_bytes;
-                    if writer.pwrite_at(offset, &job.data).is_ok() {
-                        if let Ok(mut idx) = worker_index.write() {
-                            idx.publish_slot(job.key, slot, &worker_ticks, &worker_clock);
-                            since_flush += 1;
-                            if since_flush >= FLUSH_INTERVAL_WRITES {
-                                idx.sync_hit_ticks(&worker_ticks, &worker_clock);
-                                let _ = idx.save_atomic(&worker_index_path);
-                                since_flush = 0;
-                            }
+        let (reader, tx, worker) = if fully_packed {
+            let reader =
+                DirectFiles::open_with_cache(stream, std::slice::from_ref(&data_path), true)?;
+            (reader, None, None)
+        } else {
+            let writer = DirectWriter::open(&data_path, capacity_bytes)?;
+            let reader =
+                DirectFiles::open_with_cache(stream, std::slice::from_ref(&data_path), true)?;
+            let (tx, rx) = mpsc::sync_channel::<WriteJob>(MAX_PENDING_WRITES);
+
+            let worker_index = Arc::clone(&index);
+            let worker_ticks = Arc::clone(&hit_ticks);
+            let worker_clock = Arc::clone(&clock);
+            let worker_done = Arc::clone(&writes_completed);
+            let worker_index_path = index_path.clone();
+            let worker = thread::Builder::new()
+                .name("inkling2-l3-nvme-writer".into())
+                .spawn(move || {
+                    let mut since_flush = 0u64;
+                    while let Ok(job) = rx.recv() {
+                        if job.data.len() != record_bytes {
+                            continue;
                         }
-                        worker_done.fetch_add(1, Ordering::Relaxed);
+                        let slot = {
+                            let Ok(mut idx) = worker_index.write() else {
+                                break;
+                            };
+                            idx.claim_slot(job.key, &worker_ticks)
+                        };
+                        let Some(slot) = slot else {
+                            continue;
+                        };
+                        let offset = slot * record_bytes;
+                        if writer.pwrite_at(offset, &job.data).is_ok() {
+                            if let Ok(mut idx) = worker_index.write() {
+                                idx.publish_slot(job.key, slot, &worker_ticks, &worker_clock);
+                                since_flush += 1;
+                                if since_flush >= FLUSH_INTERVAL_WRITES {
+                                    idx.sync_hit_ticks(&worker_ticks, &worker_clock);
+                                    let _ = idx.save_atomic(&worker_index_path);
+                                    since_flush = 0;
+                                }
+                            }
+                            worker_done.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                }
-                if let Ok(mut idx) = worker_index.write() {
-                    idx.sync_hit_ticks(&worker_ticks, &worker_clock);
-                    let _ = idx.save_atomic(&worker_index_path);
-                }
-            })
-            .map_err(|e| Error::Other(format!("spawn L3 NVMe writer thread: {e}")))?;
+                    if let Ok(mut idx) = worker_index.write() {
+                        idx.sync_hit_ticks(&worker_ticks, &worker_clock);
+                        let _ = idx.save_atomic(&worker_index_path);
+                    }
+                })
+                .map_err(|e| Error::Other(format!("spawn L3 NVMe writer thread: {e}")))?;
+            (reader, Some(tx), Some(worker))
+        };
 
         Ok(Self {
             index_path,
             record_bytes,
             experts_per_layer,
             max_slots,
+            fully_packed,
             reader,
             index,
             hit_ticks,
             clock,
-            tx: Some(tx),
-            worker: Some(worker),
+            tx,
+            worker,
             writes_completed,
             writes_dropped: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         })
+    }
+
+    /// Sequentially pack all missing experts from `source` shards into
+    /// `experts.l3` + `index.bin` using `F_NOCACHE` direct I/O (bounded RAM,
+    /// resumable per layer). Returns `(populated_slots, total_keys)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pack_all_from_source(
+        dir: &Path,
+        cache_gb: usize,
+        record_bytes: usize,
+        fingerprint: [u8; 32],
+        layers: &[Layer],
+        experts_per_layer: usize,
+        source: &DirectFiles,
+        io_lanes: usize,
+    ) -> Result<(usize, usize)> {
+        if record_bytes == 0 || !record_bytes.is_multiple_of(ALIGN_4K) || cache_gb == 0 {
+            return Err(Error::Contract(
+                "L3 NVMe pack requires 4 KiB-aligned expert records and non-zero budget",
+            ));
+        }
+        let total_keys = layers
+            .len()
+            .checked_mul(experts_per_layer)
+            .ok_or(Error::Contract("L3 key count overflow"))?;
+        let budget_bytes = cache_gb
+            .checked_mul(1024 * 1024 * 1024)
+            .ok_or(Error::Contract("L3 cache byte budget overflow"))?;
+        let max_slots = (budget_bytes / record_bytes).min(total_keys);
+        if max_slots < total_keys {
+            return Err(Error::Contract(
+                "APXINF_INKLING2_NVME_CACHE_GB is too small to hold all checkpoint experts (need >= 310 GiB)",
+            ));
+        }
+        let capacity_bytes = max_slots
+            .checked_mul(record_bytes)
+            .ok_or(Error::Contract("L3 backing file size overflow"))?;
+
+        fs::create_dir_all(dir)?;
+        let data_path = dir.join("experts.l3");
+        let index_path = dir.join("index.bin");
+
+        let mut idx = L3Index::load_if_valid(
+            &index_path,
+            fingerprint,
+            record_bytes,
+            Some(max_slots),
+            total_keys,
+        )
+        .filter(|_| {
+            data_path
+                .metadata()
+                .is_ok_and(|m| m.len() as usize == capacity_bytes)
+        })
+        .unwrap_or_else(|| L3Index::new(fingerprint, record_bytes, max_slots, total_keys));
+
+        if idx.populated_slots() == total_keys {
+            return Ok((total_keys, total_keys));
+        }
+
+        let writer = DirectWriter::open(&data_path, capacity_bytes)?;
+        let ticks: Vec<AtomicU64> = idx.lru_ticks.iter().map(|&t| AtomicU64::new(t)).collect();
+        let clock = AtomicU64::new(idx.tick);
+        let mut record_buf = vec![0u8; record_bytes];
+        let t_start = Instant::now();
+        let mut newly_written = 0usize;
+
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            let base_key = layer_idx * experts_per_layer;
+            let missing: Vec<u32> = (0..experts_per_layer)
+                .filter(|&e| idx.table[base_key + e] == EMPTY_SLOT)
+                .map(|e| e as u32)
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            // Read 32 experts (~573 MiB) per batch to stay sequential on USB
+            // while keeping host RAM usage under ~1.5 GiB.
+            for batch in missing.chunks(32) {
+                let pools = source.read_rows_as_slots(&layer.fields, batch, io_lanes)?;
+                for (local, &exp_id) in batch.iter().enumerate() {
+                    let key = base_key + exp_id as usize;
+                    let mut off = 0usize;
+                    for pool in &pools {
+                        let stride = pool.row_stride();
+                        pool.read_slot_into(local, &mut record_buf[off..off + stride])?;
+                        off += stride;
+                    }
+                    if let Some(slot) = idx.claim_slot(key, &ticks) {
+                        writer.pwrite_at(slot * record_bytes, &record_buf)?;
+                        idx.publish_slot(key, slot, &ticks, &clock);
+                        newly_written += 1;
+                    }
+                }
+            }
+            idx.sync_hit_ticks(&ticks, &clock);
+            idx.save_atomic(&index_path)?;
+            let elapsed = t_start.elapsed().as_secs_f64().max(1e-6);
+            let gib_s =
+                (newly_written as f64 * record_bytes as f64) / (1024.0 * 1024.0 * 1024.0) / elapsed;
+            eprintln!(
+                "pack-l3: layer {}/{} done ({}/{} experts, {:.2} GiB/s)",
+                layer_idx + 1,
+                layers.len(),
+                idx.populated_slots(),
+                total_keys,
+                gib_s
+            );
+        }
+        Ok((idx.populated_slots(), total_keys))
     }
 
     pub(super) fn max_slots(&self) -> usize {
@@ -577,8 +713,10 @@ impl L3NvmeCache {
             if slot != EMPTY_SLOT {
                 hit_flags[i] = true;
                 l3_hits += 1;
-                let t = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-                self.hit_ticks[key].store(t, Ordering::Relaxed);
+                if !self.fully_packed {
+                    let t = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                    self.hit_ticks[key].store(t, Ordering::Relaxed);
+                }
                 let mut offset = (slot as usize) * self.record_bytes;
                 for pool in pools {
                     extents.push(SlotExtentRead {
@@ -653,15 +791,18 @@ mod tests {
         idx.publish_slot(7, s1, &ticks, &clock);
         idx.save_atomic(&path)?;
 
-        let loaded = L3Index::load_if_valid(&path, fp, 4096, 4, 16).unwrap();
+        let loaded = L3Index::load_if_valid(&path, fp, 4096, Some(4), 16).unwrap();
         assert_eq!(loaded.table[3], s0 as u32);
         assert_eq!(loaded.table[7], s1 as u32);
         assert_eq!(loaded.populated_slots(), 2);
+        // Auto-adopt existing max_slots when caller omits explicit cache budget.
+        let auto = L3Index::load_if_valid(&path, fp, 4096, None, 16).unwrap();
+        assert_eq!(auto.max_slots, 4);
 
         // Mismatched fingerprint or geometry invalidates the index cleanly.
-        assert!(L3Index::load_if_valid(&path, [0x99u8; 32], 4096, 4, 16).is_none());
-        assert!(L3Index::load_if_valid(&path, fp, 8192, 4, 16).is_none());
-        assert!(L3Index::load_if_valid(&path, fp, 4096, 8, 16).is_none());
+        assert!(L3Index::load_if_valid(&path, [0x99u8; 32], 4096, Some(4), 16).is_none());
+        assert!(L3Index::load_if_valid(&path, fp, 8192, Some(4), 16).is_none());
+        assert!(L3Index::load_if_valid(&path, fp, 4096, Some(8), 16).is_none());
         Ok(())
     }
 

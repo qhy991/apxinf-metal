@@ -43,13 +43,21 @@ system memory or swap limit. Stop if memory pressure or swap grows.
 
 ```sh
 "$example" --run "$MODEL" 'Write a detailed essay about the history of the Roman Empire.'
+
+# Optional one-time full local NVMe packing (~314 GiB: 6.68 GiB resident.l3 + all 18,432 experts.l3):
+"$example" --pack-l3 "$MODEL" /path/to/local-nvme-l3-dir
+
+# Subsequent runs auto-detect the full packed store (read-only, zero external-SSD reads):
+APXINF_INKLING2_NVME_CACHE_DIR=/path/to/local-nvme-l3-dir \
+APXINF_INKLING2_MAX_TOKENS=4096 \
+  "$example" --run "$MODEL" 'Write a detailed essay about the history of the Roman Empire.'
 ```
 
-This runs one greedy request with at most 128 input tokens and 32 output
-tokens. The example prints the answer, token IDs and time to first token
-after loading. Decode rate uses the intervals between successive token
-callbacks. There is no rate for fewer than two tokens. In Rust, use
-`AutoModel::load_model` on `Device::Metal(0)` with
+`--run` executes one greedy request with at most 128 input tokens and 32 output
+tokens by default (`APXINF_INKLING2_MAX_TOKENS` up to `4096`). The example prints
+the answer, token IDs and time to first token after loading. Decode rate uses
+the intervals between successive token callbacks. There is no rate for fewer
+than two tokens. In Rust, use `AutoModel::load_model` on `Device::Metal(0)` with
 `LoadOptions.model_variant = Some("oq4e-stream".into())`. The example uses
 the shared `LoadedModel::generate_streaming` entry.
 
@@ -102,15 +110,15 @@ the shared `LoadedModel::generate_streaming` entry.
 | --- | --- | --- |
 | `APXINF_INKLING2_EXPERT_SLOTS` | auto (`71` USB / `77` L3 on 96 GiB) | Average L1 Metal slots per layer (`0` disables cache; `8..=384`) |
 | `APXINF_INKLING2_L2_SLOTS` | auto (`18` USB / `0` L3 on 96 GiB) | Average exclusive host-RAM L2 victim slots per layer (`0..=384`) |
-| `APXINF_INKLING2_NVME_CACHE_DIR` | unset | Directory for persistent 4 KiB-aligned local NVMe L3 cache (`resident.l3` + `experts.l3`) |
-| `APXINF_INKLING2_NVME_CACHE_GB` | `120` | Disk budget in GiB for `experts.l3` (`1..=320`) |
+| `APXINF_INKLING2_NVME_CACHE_DIR` | unset | Directory for persistent 4 KiB-aligned local NVMe L3 store (`resident.l3` + `experts.l3`); auto-adopts full `--pack-l3` capacity |
+| `APXINF_INKLING2_NVME_CACHE_GB` | `128` (or existing `index.bin` size) | Disk budget in GiB for `experts.l3` (`1..=320`; `320` holds 100% of all `18,432` experts) |
 | `APXINF_INKLING2_STREAM_COMPILED` | `1` | Set `0` to fall back to eager non-MoE decode |
-| `APXINF_INKLING2_MISS_PRUNE` | `0.0` | Opt-in experimental cache-aware low-weight miss skipping (`0.0` = disabled/lossless; `0.0..=0.25`) |
+| `APXINF_INKLING2_MISS_PRUNE` | `0.0` | Opt-in cache-aware low-weight miss skipping (`0.0` = disabled/lossless; `0.06` achieves `98.44%` TF Top-1; range `0.0..=0.25`) |
 | `APXINF_INKLING2_UNIFORM_SLOTS` | `0` | Set `1` to disable entropy-proportional per-layer slot sizing |
 | `APXINF_INKLING2_IO_LANES` | `4` | Concurrent direct positional I/O worker lanes (`1..=16`) |
 | `APXINF_INKLING2_NOCACHE` | `1` | Set `0` to allow OS page caching on shard descriptors |
 | `APXINF_INKLING2_STREAM_STATS` | `0` | Set `1` to print hit rates, I/O time, and MLX peak on model drop |
-| `APXINF_INKLING2_MAX_TOKENS` | `32` | Output token cap for `inkling2_stream_run` (`1..=512`) |
+| `APXINF_INKLING2_MAX_TOKENS` | `32` | Output token cap for `inkling2_stream_run` (`1..=4096`) |
 
 ### Device benchmark (96 GiB Apple M5 Ultra, checkpoint on external USB SSD @ 0.81 GB/s)
 
@@ -127,16 +135,18 @@ Measured cold-RAM (`sudo purge` before every run, greedy, zero MTP, zero swap):
 | End OS file-backed cache | `75.77 GiB` | **`2.58 GiB`** | **`-96.6%`** |
 | Host swapouts (`vm_stat`) | `1.69 MiB` | **`0.00 MiB`** | **Zero swap** |
 
-#### 2. With opt-in local NVMe L3 cache + compiled non-MoE (100% lossless, `APXINF_INKLING2_NVME_CACHE_DIR` warm, cold RAM)
+#### 2. Full 100% local NVMe L3 store (`--pack-l3`, `18,432/18,432` experts) + compiled non-MoE (cold RAM, zero USB reads)
 
-| Metric | Uncached USB (`cf116fa9`) | L3 NVMe + Compiled Non-MoE (Lossless) | Speedup |
+| Metric | Uncached USB (`cf116fa9`) | **100% NVMe L3 Lossless (`MISS_PRUNE=0`)** | **Opt-In Fast (`MISS_PRUNE=0.06`)** |
 | --- | ---: | ---: | ---: |
-| Cold model load (`resident.l3`) | `9.13 s` | **`0.70 s`** | **`13.0×`** |
-| 32-tok cold-RAM TTFT / decode / wall | `94.64 s` / `0.54 tok/s` / `161.35 s` | **`6.51 s` / `6.66 tok/s` / `12.70 s`** | **`14.5×` TTFT / `12.3×` decode / `12.7×` wall** |
-| 3-turn Turn 1 (`128` tok) decode all / late | `0.77 tok/s` / `0.90 tok/s` | **`8.40 tok/s` / `9.52 tok/s`** | **`10.9×` / `10.6×`** |
-| 3-turn Turn 3 (`32` tok warm) decode | `0.53 tok/s` | **`10.11 tok/s`** | **`18.9×`** |
-| Fidelity vs `cf116fa9` | reference | **`32/32` bit-exact** (32-tok); **`127/128` (`99.22%`) TF Top-1** (128-tok) | **Lossless** |
-| End OS file-backed cache / swap | `75.77 GiB` / `1.69 MiB` | **`1.31 GiB` / `0.00 MiB`** | **Zero swap** |
+| Cold model load (`resident.l3`) | `9.13 s` | **`0.71 s` (`12.8×`)** | **`0.74 s` (`12.4×`)** |
+| 3-turn wall (`128+32+32` tok) | `528.59 s` | **`40.41 s` (`13.1×`)** | **`36.71 s` (`14.4×`)** |
+| Turn 1 (`128` tok) TTFT / decode (all / late) | `93.48 s` / `0.77 / 0.90 tok/s` | **`6.74 s` / `8.42 / 9.55 tok/s` (`10.9×`)** | **`6.64 s` / `10.26 / 11.92 tok/s` (`13.3×`)** |
+| Turn 2 (`32` tok) TTFT / decode | `74.80 s` / `0.54 tok/s` | **`4.70 s` / `8.82 tok/s` (`16.2×`)** | **`4.68 s` / `10.71 tok/s` (`19.7×`)** |
+| Turn 3 (`32` tok warm) TTFT / decode | `70.28 s` / `0.53 tok/s` | **`4.52 s` / `11.13 tok/s` (`20.8×`)** | **`4.36 s` / `13.70 tok/s` (`25.7×`)** |
+| 128-tok Teacher-Forced Top-1 vs `cf116fa9` | reference | **`127/128` (`99.22%`)** | **`126/128` (`98.44%`)** |
+| Long SVG generation (Pelican on bicycle, ~1.7K tok) | — | **`8.82 tok/s` (`1,654` tok, `197.4 s`, valid SVG)** | **`10.72 tok/s` (`1,693` tok, `169.0 s`, valid SVG)** |
+| End OS file-backed cache / swap | `75.77 GiB` / `1.69 MiB` | **`1.83 GiB` / `0.00 MiB`** | **`2.16 GiB` / `0.00 MiB`** |
 
 Host routing remains a synchronization point between attention/router and
 streamed expert fills. This variant reports runtime-managed preparation and
