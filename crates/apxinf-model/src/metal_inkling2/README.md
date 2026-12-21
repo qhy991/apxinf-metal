@@ -59,26 +59,58 @@ the shared `LoadedModel::generate_streaming` entry.
   scales, embeddings and the output head remain resident. The first 40
   layers use NVFP4 expert rows with group size 16. The last eight use affine
   Q4 rows with group size 64 and per-group biases.
-* Each layer routes eight of 384 experts per token. The host downloads the
-  selected indices, sorts and deduplicates them across the current input
-  rows, and reads only those rows from both projections. Metal I/O fills
-  fresh MLX arrays in groups of at most eight commands and 64 loads per
-  command. A failed read aborts the step. There is no resident fallback.
-* The engine gathers global scales in the same order as the selected experts
-  and remaps the indices to preserve token order and routing probabilities.
-  The existing Metal operations run both projections. The output and final
-  convolution state are evaluated before moving on to the next selection.
-* One full decode step selects about 6.41 GiB of logical expert data. Actual
-  physical reads depend on the system cache. No application expert cache is
-  retained across steps.
+* **Direct 4 KiB-aligned `F_NOCACHE` I/O (`DirectFiles`)**: both the resident
+  text load and streamed expert fills open shards with `F_NOCACHE` and
+  `F_RDAHEAD=0`, using reusable 12 MiB 4 KiB-aligned per-lane bounce buffers
+  for unaligned SafeTensors offsets so streaming does not double-buffer weights
+  in the OS page cache.
+* **Two-tier exclusive expert cache + entropy slot allocation**:
+  * **L1 (`SlotArray` in Metal unified memory)**: preallocated per-layer
+    `[capacity, ...]` MLX buffers directly indexed by `gather_qmm` with zero
+    per-step allocation, auto-sized below Metal's working-set cliff and managed
+    by dual-timescale decayed LFU+LRU (`ExpertSlots`).
+  * **L2 (exclusive host-RAM victim cache)**: holds evicted L1 victims in
+    reusable host buffers outside Metal's working-set limit; L2 hits swap into
+    disjoint L1 slots in unified RAM without disk reads.
+  * **Entropy-proportional per-layer capacities**: allocates the L1 and L2 slot
+    budgets across the 48 layers using Inkling-2-Small's routing perplexity
+    prior (`w^0.60`), giving broad early layers more slots and narrow late
+    layers fewer slots.
+  * **Prefill cache preservation & hit/miss GPU/I/O overlap**: cold prefill
+    warms free L1/L2 slots; subsequent turns preserve warm L1/L2 decode experts
+    without eviction while overlapping Metal compute (`async_eval`) on resident
+    hits with `F_NOCACHE` reads into strictly disjoint victim slots.
 
-Host routing is a synchronization point. This variant reports runtime-managed
-preparation with no compiled block or decode-step profile. It skips MTP,
-prefix reuse and batched decoding. Images, long contexts, repeated requests,
-sampling and serving are outside this example's validation scope. Before
-promotion, compare real answers and logits against a trusted reference and
-check time to first token, decode intervals, process and allocator peaks,
-swap and repeated requests on the intended Mac.
+### Runtime controls (`oq4e-stream`)
+
+| Environment Variable | Default | Description |
+| --- | --- | --- |
+| `APXINF_INKLING2_EXPERT_SLOTS` | auto (`71` avg on 96 GiB) | Average L1 Metal slots per layer (`0` disables cache; `8..=384`) |
+| `APXINF_INKLING2_L2_SLOTS` | auto (`18` avg on 96 GiB) | Average exclusive host-RAM L2 victim slots per layer (`0..=384`) |
+| `APXINF_INKLING2_UNIFORM_SLOTS` | `0` | Set `1` to disable entropy-proportional per-layer slot sizing |
+| `APXINF_INKLING2_IO_LANES` | `4` | Concurrent direct positional I/O worker lanes (`1..=16`) |
+| `APXINF_INKLING2_NOCACHE` | `1` | Set `0` to allow OS page caching on shard descriptors |
+| `APXINF_INKLING2_STREAM_STATS` | `0` | Set `1` to print hit rates, I/O time, and MLX peak on model drop |
+| `APXINF_INKLING2_MAX_TOKENS` | `32` | Output token cap for `inkling2_stream_run` (`1..=512`) |
+
+### Device benchmark (96 GiB Apple M5 Ultra, external USB SSD @ 0.81 GB/s)
+
+Measured cold-start (`sudo purge` before each arm, 3 sequential turns:
+128-token essay + 32-token follow-up + 32-token repeat, greedy, zero MTP):
+
+| Metric | Uncached `MTLIO` (`cf116fa9`) | Cached L1+L2 + Overlap (`oq4e-stream`) | Delta |
+| --- | ---: | ---: | ---: |
+| Turn 2 follow-up decode / total | `0.54 tok/s` / `131.74 s` | **`0.80 tok/s` / `100.82 s`** | **`+47.8%` decode / `-23.5%` time** |
+| Turn 3 repeat decode / total | `0.53 tok/s` / `128.31 s` | **`1.09 tok/s` / `85.52 s`** | **`+104.5%` (`2.05×`) decode / `-33.3%` time** |
+| Overall 3-turn wall time | `528.59 s` | **`467.34 s`** | **`-11.6%` (`-61.3 s`)** |
+| External SSD reads (`disk4`) | `368.4 GB` | **`313.3 GB`** | **`-15.0%` (`-55.2 GB`)** |
+| End OS file-backed cache | `75.77 GiB` | **`2.58 GiB`** | **`-96.6%`** |
+| Host swapouts (`vm_stat`) | `1.69 MiB` | **`0.00 MiB`** | **Zero swap** |
+
+Host routing remains a synchronization point. This variant reports
+runtime-managed preparation with no compiled block or decode-step profile. It
+skips MTP, prefix reuse and batched decoding. Images, long contexts, sampling
+and serving remain outside this example's validation scope.
 
 ## Inkling-2-Mini with resident weights
 

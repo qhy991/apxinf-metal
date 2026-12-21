@@ -59,6 +59,26 @@ int apx_mlx_io_alloc(const int32_t* dims, size_t rank, int32_t dt, size_t bytes,
     *out = new A(std::move(array));
     CATCH
 }
+int apx_mlx_slot_alloc(const int32_t* dims, size_t rank, int32_t dt, size_t bytes,
+                       void** out, void** host_ptr) { TRY
+    auto sh = shape(dims, rank);
+    const auto type = dtype(dt);
+    size_t expected = mx::size_of(type);
+    for (auto d : sh) {
+        if (d <= 0 || expected > SIZE_MAX / size_t(d))
+            throw std::invalid_argument("invalid slot buffer shape");
+        expected *= size_t(d);
+    }
+    if (bytes != expected || bytes <= 256)
+        throw std::invalid_argument("invalid slot buffer size");
+    A array(mx::allocator::malloc(bytes), sh, type);
+    uint8_t* raw = array.data<uint8_t>();
+    if (array.offset() || array.nbytes() != bytes || !raw)
+        throw std::runtime_error("expected a whole host-accessible MLX Metal buffer");
+    *host_ptr = static_cast<void*>(raw);
+    *out = new A(std::move(array));
+    CATCH
+}
 int apx_mlx_loaded_library_path(const char** out){TRY
  Dl_info image{};
  if(!dladdr(reinterpret_cast<const void*>(&mx::get_active_memory),&image)||!image.dli_fname)

@@ -27,12 +27,24 @@ typedef struct {
     const ApxMlxRead *reads;
     size_t count;
 } ApxMlxBatch;
+typedef struct {
+    size_t file, source_offset, bytes;
+    void *dest_ptr;
+} ApxMlxDirectRead;
 int apx_mlx_io_fail(const char *message);
 int apx_mlx_files_open(const char *const *paths, size_t count, void **out);
 void apx_mlx_files_free(void *files);
 int apx_mlx_files_read(void *files, const ApxMlxBatch *batches, size_t count);
 int apx_mlx_io_alloc(const int32_t *dims, size_t rank, int32_t dt, size_t bytes,
                      void **out, void **buffer);
+int apx_mlx_slot_alloc(const int32_t *dims, size_t rank, int32_t dt, size_t bytes,
+                       void **out, void **host_ptr);
+int apx_mlx_recommended_working_set_size(size_t *out);
+int apx_mlx_physical_memory_size(size_t *out);
+int apx_mlx_direct_files_open(const char *const *paths, size_t count, int nocache, void **out);
+void apx_mlx_direct_files_free(void *files);
+int apx_mlx_direct_files_read(void *files, const ApxMlxDirectRead *reads,
+                              size_t count, size_t lanes);
 int apx_mlx_array_clone(const void* array, void** out);
 void apx_mlx_array_free(void* array);
 int apx_mlx_array_info(const void* array, int32_t* shape, size_t capacity, size_t* rank, int32_t* dtype);

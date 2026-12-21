@@ -26,6 +26,10 @@ pub use quantized::Quantized;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use array::{
     file_rows::{FileRows, MetalFiles},
+    slot_pool::{
+        physical_memory_size, recommended_working_set_size, DirectFiles, SlotArray, SlotWrite,
+        DEFAULT_DIRECT_IO_LANES,
+    },
     DEFAULT_CACHE_LIMIT_BYTES,
 };
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]

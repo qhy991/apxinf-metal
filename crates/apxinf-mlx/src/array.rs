@@ -1,4 +1,5 @@
 pub(crate) mod file_rows;
+pub(crate) mod slot_pool;
 
 use crate::{ffi, MetalDeviceCaps};
 use apxinf_core::{Error, Result};

@@ -61,6 +61,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..LoadOptions::default()
         },
     )?;
+    let max_tokens = match std::env::var("APXINF_INKLING2_MAX_TOKENS") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let parsed = raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid APXINF_INKLING2_MAX_TOKENS `{raw}`"))?;
+            if !(1..=512).contains(&parsed) {
+                return Err("APXINF_INKLING2_MAX_TOKENS must be within 1..=512".into());
+            }
+            parsed
+        }
+        _ => 32,
+    };
     let mut seen = Vec::new();
     let mut emitted = String::new();
     let mut first = None;
@@ -68,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let (ids, _) = model.generate_streaming(
         LlmInput::text(&input),
-        32,
+        max_tokens,
         |id| {
             let now = start.elapsed();
             first.get_or_insert(now);

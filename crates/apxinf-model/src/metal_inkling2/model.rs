@@ -2354,73 +2354,88 @@ impl MetalInkling2 {
             layer.top_k,
             layer.route_scale,
         )?;
-        // Local indices address both compact matrices and their matching
-        // global scales. Routing probabilities stay in token order.
-        let active;
-        let (w13, w2, inds) = match &layer.experts {
-            LayerExperts::Resident { w13, w2 } => (w13, w2, inds),
+        let eval_moe_subset = |w13: &crate::metal_inkling2::weights::ExpertProjWeight,
+                               w2: &crate::metal_inkling2::weights::ExpertProjWeight,
+                               xe: &Array,
+                               slot_idx: &Array,
+                               expert_idx: &Array,
+                               sorted: bool,
+                               is_pf: bool|
+         -> Result<Array> {
+            let y13 = w13.gather_qmm(xe, None, slot_idx, sorted)?;
+            let act = if is_pf && sorted {
+                let nv13 = w13.mode == QuantMode::Nvfp4;
+                self.kernels.moe.prefill_moe_swiglu_v4(
+                    &y13,
+                    expert_idx,
+                    if nv13 {
+                        w13.global_scale.as_ref()
+                    } else {
+                        None
+                    },
+                    if nv13 { Some(&self.consts.nvfp4_inv) } else { None },
+                    &self.consts.gcap,
+                    &self.consts.ucap,
+                )?
+            } else {
+                let y13 = if let Some(sc) = w13.post_scale(expert_idx, &self.consts.nvfp4_inv)? {
+                    let mut sc_sh = sc.shape().to_vec();
+                    sc_sh.push(1);
+                    sc_sh.push(1);
+                    y13.mul(&sc.reshape(&sc_sh)?.cast(y13.dtype())?)?
+                } else {
+                    y13
+                };
+                let two_i = *y13.shape().last().unwrap();
+                let sh = y13.shape();
+                let st0 = vec![0usize; sh.len()];
+                let mut st1 = vec![0usize; sh.len()];
+                st1[sh.len() - 1] = 1;
+                let mut strides = vec![1usize; sh.len()];
+                strides[sh.len() - 1] = 2;
+                let mut stop = sh.to_vec();
+                stop[sh.len() - 1] = two_i;
+                let g = y13.slice_strided(&st0, &stop, &strides)?;
+                let u = y13.slice_strided(&st1, &stop, &strides)?;
+                softcapped_swiglu_eager(&g, &u, &self.consts.gcap, &self.consts.ucap)?
+            };
+            w2.gather_qmm(&act, None, slot_idx, sorted)
+        };
+
+        let do_sort = inds.numel() >= 64;
+        let (z, inv, w2_global_scale) = match &layer.experts {
+            LayerExperts::Resident { w13, w2 } => {
+                let (xe, idx, inv) = if do_sort {
+                    let flat_idx = inds.reshape(&[inds.numel()])?;
+                    let order = flat_idx.argsort(0)?;
+                    let inv_order = order.argsort(0)?;
+                    let tok_idx = order
+                        .floor_divide(&Array::from_u32(stream, &[], &[layer.top_k as u32])?)?;
+                    let xe_s = flat
+                        .take(&tok_idx, 0)?
+                        .reshape(&[inds.numel(), 1, hidden])?;
+                    let idx_s = flat_idx.take(&order, 0)?;
+                    (xe_s, idx_s, Some(inv_order))
+                } else {
+                    (flat.reshape(&[b * length, 1, 1, hidden])?, inds.clone(), None)
+                };
+                let z = eval_moe_subset(w13, w2, &xe, &idx, &idx, do_sort, pf)?;
+                (z, inv, w2.global_scale.clone())
+            }
             LayerExperts::Streamed(experts) => {
-                active = experts.gather(stream, &inds)?;
-                (&active.0, &active.1, active.2)
+                let out = experts.run_moe(stream, &flat, &inds, pf, eval_moe_subset)?;
+                (out.z, out.inv, out.w2_global_scale)
             }
         };
-        let do_sort = inds.numel() >= 64;
-        let (xe, idx, inv) = if do_sort {
-            let flat_idx = inds.reshape(&[inds.numel()])?;
-            let order = flat_idx.argsort(0)?;
-            let inv_order = order.argsort(0)?;
-            let tok_idx = order.floor_divide(&Array::from_u32(stream, &[], &[layer.top_k as u32])?)?;
-            let xe_s = flat
-                .take(&tok_idx, 0)?
-                .reshape(&[inds.numel(), 1, hidden])?;
-            let idx_s = flat_idx.take(&order, 0)?;
-            (xe_s, idx_s, Some(inv_order))
-        } else {
-            (flat.reshape(&[b * length, 1, 1, hidden])?, inds.clone(), None)
-        };
 
-        let y13 = w13.gather_qmm(&xe, None, &idx, do_sort)?;
-        let act = if pf && do_sort {
-            let nv13 = w13.mode == QuantMode::Nvfp4;
-            self.kernels.moe.prefill_moe_swiglu_v4(
-                &y13,
-                &idx,
-                if nv13 {
-                    w13.global_scale.as_ref()
-                } else {
-                    None
-                },
-                if nv13 { Some(&self.consts.nvfp4_inv) } else { None },
-                &self.consts.gcap,
-                &self.consts.ucap,
-            )?
+        let s2_opt = if let Some(gs) = &w2_global_scale {
+            let flat_i = inds.reshape(&[inds.numel()])?;
+            let gathered = gs.take(&flat_i, 0)?.reshape(inds.shape())?;
+            Some(gathered.mul(&self.consts.nvfp4_inv)?)
         } else {
-            let y13 = if let Some(sc) = w13.post_scale(&idx, &self.consts.nvfp4_inv)? {
-                let mut sc_sh = sc.shape().to_vec();
-                sc_sh.push(1);
-                sc_sh.push(1);
-                y13.mul(&sc.reshape(&sc_sh)?.cast(y13.dtype())?)?
-            } else {
-                y13
-            };
-            let two_i = *y13.shape().last().unwrap();
-            let sh = y13.shape();
-            let mut st0 = vec![0usize; sh.len()];
-            let mut st1 = vec![0usize; sh.len()];
-            st1[sh.len() - 1] = 1;
-            let mut strides = vec![1usize; sh.len()];
-            strides[sh.len() - 1] = 2;
-            let mut stop = sh.to_vec();
-            stop[sh.len() - 1] = two_i;
-            let g = y13.slice_strided(&st0, &stop, &strides)?;
-            st0[sh.len() - 1] = 1;
-            let u = y13.slice_strided(&st1, &stop, &strides)?;
-            softcapped_swiglu_eager(&g, &u, &self.consts.gcap, &self.consts.ucap)?
+            None
         };
-
-        let z = w2.gather_qmm(&act, None, &idx, do_sort)?;
         let m_flat = if pf && do_sort {
-            let s2_opt = w2.post_scale(&inds, &self.consts.nvfp4_inv)?;
             self.kernels
                 .moe
                 .moe_combine_sorted(&z, inv.as_ref().unwrap(), &weights, s2_opt.as_ref())?
@@ -2431,7 +2446,7 @@ impl MetalInkling2 {
             } else {
                 z.reshape(&[b * length, layer.top_k, hidden])?
             };
-            let w_eff = if let Some(s2_p) = w2.post_scale(&inds, &self.consts.nvfp4_inv)? {
+            let w_eff = if let Some(s2_p) = s2_opt {
                 weights.mul(&s2_p)?
             } else {
                 weights

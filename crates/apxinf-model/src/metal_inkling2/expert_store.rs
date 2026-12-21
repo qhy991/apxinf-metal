@@ -1,16 +1,68 @@
-//! Text-only Small weights. No application cache or speculative reads.
-//! One routing download per layer determines all file rows for that step.
+//! Cached, direct-I/O streamed MoE weights for Inkling-2-Small (`oq4e-stream`).
+//!
+//! Architecture:
+//! 1. **Direct 4 KiB-aligned `F_NOCACHE` I/O** ([`DirectFiles`]) for both the
+//!    resident dense load and streamed expert fills, preventing macOS page-cache
+//!    double-buffering and swap pressure.
+//! 2. **Two-tier exclusive resident expert cache** per layer:
+//!    - **L1 (`SlotArray` in Metal unified memory)**: preallocated per-layer
+//!      buffers directly indexed by `gather_qmm` with zero copy and zero per-step
+//!      allocation, managed by dual-timescale decayed LFU+LRU ([`ExpertSlots`]).
+//!    - **L2 (`L2VictimCache` in host RAM)**: strictly exclusive secondary cache
+//!      holding evicted L1 victims in reusable host buffers outside Metal's
+//!      working-set limit; L2 hits swap into L1 in unified RAM (~0.08 ms) with
+//!      zero disk reads.
+//! 3. **Entropy-allocated per-layer capacities** ([`allocate_layer_capacities`]):
+//!    distributes the L1 and L2 slot budgets proportionally to Inkling-2-Small's
+//!    48-layer routing perplexity profile (`w^0.60`), giving broad early layers
+//!    more slots and narrow late layers fewer slots.
+//! 4. **Hit/miss GPU+I/O overlap** ([`ExpertSlots::ensure_split`]): dispatches
+//!    Metal compute on resident L1 hits via `stream.async_eval` before reading
+//!    disk misses into strictly disjoint victim slots.
 
 mod checkpoint;
+mod slots;
 
 use super::{config::QuantSpec, weights::ExpertProjWeight, Config};
 use apxinf_core::{Error, Result};
-use apxinf_mlx::{Array, MetalFiles, Stream};
+use apxinf_mlx::{
+    physical_memory_size, recommended_working_set_size, Array, DirectFiles, FileRows, SlotArray,
+    SlotWrite, Stream,
+};
 pub(super) use checkpoint::validate_config;
 use checkpoint::{Layer, Layout};
-use std::{collections::HashMap, path::Path, rc::Rc};
+use slots::{allocate_layer_capacities, ExpertSlots, Fill, Phase, RouteSlot};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::Path,
+    rc::Rc,
+    time::Instant,
+};
 
 const EXPERTS: usize = 384;
+const TOP_K: usize = 8;
+const NUM_LAYERS: usize = 48;
+const DEFAULT_IO_LANES: usize = 4;
+/// Safety headroom reserved below Metal's `recommendedMaxWorkingSetSize` for
+/// KV cache, activations, MLX allocator cache limit, and Metal residency margin
+/// (avoids the ~70 GiB Metal residency scheduling cliff on 96 GiB Apple Silicon).
+const DEFAULT_L1_HEADROOM_BYTES: usize = 14_500 * 1024 * 1024;
+/// Safety headroom reserved below physical RAM (`84%` cap minus this margin)
+/// when sizing the optional exclusive host-RAM L2 victim cache.
+const DEFAULT_L2_OS_MARGIN_BYTES: usize = 2_500 * 1024 * 1024;
+
+/// Out-of-sample calibrated per-layer routing perplexity weights (mean = 1.0)
+/// for Inkling-2-Small's 48 layers (Pearson r = 0.90–0.96 across independent
+/// prompts). Raised to `0.60` to balance broad early layers against narrow late
+/// layers without starving low-entropy layers during prefill.
+const LAYER_PERPLEXITY_PRIOR: [f64; NUM_LAYERS] = [
+    1.590, 1.694, 2.138, 2.171, 2.093, 1.952, 1.522, 1.080, 0.780, 0.723, 0.915, 1.004, 0.348,
+    1.019, 0.958, 0.877, 1.067, 1.276, 1.399, 0.925, 0.732, 0.720, 0.817, 1.105, 0.749, 0.824,
+    0.577, 0.636, 1.169, 1.159, 0.721, 0.853, 0.739, 0.854, 1.187, 1.255, 0.384, 0.865, 0.692,
+    0.645, 0.600, 0.888, 0.274, 0.537, 0.912, 0.806, 0.903, 0.865,
+];
+const ENTROPY_EXPONENT: f64 = 0.60;
 
 /// Checkpoint byte counts, excluding vision and draft tensors. These are
 /// payload sizes, independent of allocator overhead or operating system caches.
@@ -28,10 +80,464 @@ pub fn inspect_streaming(dir: &Path) -> Result<StreamingInfo> {
     Ok(Layout::scan(dir, &config)?.info)
 }
 
+struct StreamStatsInner {
+    l1_total_slots: usize,
+    l2_total_slots: usize,
+    io_lanes: usize,
+    l1_pool_bytes: usize,
+    l2_max_bytes: usize,
+    decode_l1_hits: Cell<u64>,
+    decode_l2_hits: Cell<u64>,
+    decode_disk_misses: Cell<u64>,
+    decode_overlaps: Cell<u64>,
+    prefill_fills: Cell<u64>,
+    prefill_overflow_reads: Cell<u64>,
+    io_ns: Cell<u64>,
+    route_sync_ns: Cell<u64>,
+    gpu_build_ns: Cell<u64>,
+    report_on_drop: bool,
+}
+
+impl Drop for StreamStatsInner {
+    fn drop(&mut self) {
+        if !self.report_on_drop {
+            return;
+        }
+        let l1 = self.decode_l1_hits.get();
+        let l2 = self.decode_l2_hits.get();
+        let disk = self.decode_disk_misses.get();
+        let total = l1 + l2 + disk;
+        let l1_pct = if total > 0 {
+            100.0 * l1 as f64 / total as f64
+        } else {
+            0.0
+        };
+        let ram_pct = if total > 0 {
+            100.0 * (l1 + l2) as f64 / total as f64
+        } else {
+            0.0
+        };
+        let mem = apxinf_mlx::memory_stats().ok();
+        eprintln!(
+            "inkling2-stream stats: l1_slots={} ({:.2} GiB) l2_slots={} ({:.2} GiB) lanes={} decode_ram_hits={}/{} ({:.1}%, l1={:.1}%, l2={}) disk_misses={} overlaps={} prefill_fills={} prefill_overflow={} io={:.2}s route_sync={:.2}s gpu_build={:.2}s mlx_peak={:.2}GiB",
+            self.l1_total_slots,
+            self.l1_pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.l2_total_slots,
+            self.l2_max_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.io_lanes,
+            l1 + l2,
+            total,
+            ram_pct,
+            l1_pct,
+            l2,
+            disk,
+            self.decode_overlaps.get(),
+            self.prefill_fills.get(),
+            self.prefill_overflow_reads.get(),
+            self.io_ns.get() as f64 / 1e9,
+            self.route_sync_ns.get() as f64 / 1e9,
+            self.gpu_build_ns.get() as f64 / 1e9,
+            mem.map_or(0.0, |m| m.peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+        );
+    }
+}
+
+/// Strictly-exclusive host-RAM victim cache for one layer.
+/// Stores each evicted expert as one contiguous `Vec<u8>` concatenating all
+/// `layer.fields` rows in order. Buffers are allocated lazily up to `capacity`
+/// and reused in-place on eviction.
+struct L2VictimCache {
+    capacity: usize,
+    expert_bytes: usize,
+    tick: u64,
+    entries: HashMap<usize, (u64, Vec<u8>)>,
+    free_bufs: Vec<Vec<u8>>,
+}
+
+impl L2VictimCache {
+    fn new(capacity: usize, expert_bytes: usize) -> Self {
+        Self {
+            capacity,
+            expert_bytes,
+            tick: 0,
+            entries: HashMap::with_capacity(capacity),
+            free_bufs: Vec::new(),
+        }
+    }
+
+    fn contains(&self, expert: usize) -> bool {
+        self.entries.contains_key(&expert)
+    }
+
+    fn free_len(&self) -> usize {
+        self.capacity.saturating_sub(self.entries.len())
+    }
+
+    /// Copy an L2-resident expert into `target_slot` of a temporary `SlotArray`
+    /// without removing it from L2 or evicting any L1 slot (used during warm
+    /// multi-turn prefill to avoid polluting L1).
+    fn copy_into_temp_slot(
+        &mut self,
+        expert: usize,
+        pools: &[SlotArray],
+        target_slot: usize,
+    ) -> Result<bool> {
+        let Some((t, buf)) = self.entries.get_mut(&expert) else {
+            return Ok(false);
+        };
+        self.tick = self.tick.wrapping_add(1);
+        *t = self.tick;
+        let mut offset = 0usize;
+        for pool in pools {
+            let stride = pool.row_stride();
+            pool.write_slot_from(target_slot, &buf[offset..offset + stride])?;
+            offset += stride;
+        }
+        Ok(true)
+    }
+
+    fn take_buffer_for_insert(&mut self) -> Option<Vec<u8>> {
+        if self.capacity == 0 {
+            return None;
+        }
+        if let Some(buf) = self.free_bufs.pop() {
+            return Some(buf);
+        }
+        if self.entries.len() < self.capacity {
+            return Some(vec![0u8; self.expert_bytes]);
+        }
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|&(_, &(t, _))| t)
+            .map(|(&e, _)| e)?;
+        self.entries.remove(&oldest).map(|(_, buf)| buf)
+    }
+
+    /// Promote `expert` from L2 into L1 `slot`. If `evicted` was occupying
+    /// `slot`, swap its bytes in-place into L2 with zero allocation.
+    fn promote_into_l1(
+        &mut self,
+        pools: &[SlotArray],
+        expert: usize,
+        slot: usize,
+        evicted: Option<usize>,
+    ) -> Result<bool> {
+        let Some((_, mut buf)) = self.entries.remove(&expert) else {
+            return Ok(false);
+        };
+        if let Some(ev) = evicted {
+            if self.capacity > 0 && ev != expert {
+                let mut offset = 0usize;
+                for pool in pools {
+                    let stride = pool.row_stride();
+                    pool.swap_slot_with(slot, &mut buf[offset..offset + stride])?;
+                    offset += stride;
+                }
+                self.tick = self.tick.wrapping_add(1);
+                self.entries.insert(ev, (self.tick, buf));
+                return Ok(true);
+            }
+        }
+        let mut offset = 0usize;
+        for pool in pools {
+            let stride = pool.row_stride();
+            pool.write_slot_from(slot, &buf[offset..offset + stride])?;
+            offset += stride;
+        }
+        if self.entries.len() + self.free_bufs.len() < self.capacity {
+            self.free_bufs.push(buf);
+        }
+        Ok(true)
+    }
+
+    /// Demote an expert from `pools[..]` at `slot` into L2.
+    fn demote_from_pools(&mut self, pools: &[SlotArray], expert: usize, slot: usize) -> Result<()> {
+        if self.capacity == 0 {
+            return Ok(());
+        }
+        if let Some((t, _)) = self.entries.get_mut(&expert) {
+            self.tick = self.tick.wrapping_add(1);
+            *t = self.tick;
+            return Ok(());
+        }
+        let Some(mut buf) = self.take_buffer_for_insert() else {
+            return Ok(());
+        };
+        let mut offset = 0usize;
+        for pool in pools {
+            let stride = pool.row_stride();
+            pool.read_slot_into(slot, &mut buf[offset..offset + stride])?;
+            offset += stride;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(expert, (self.tick, buf));
+        Ok(())
+    }
+}
+
+struct LayerSlotCache {
+    pools: Vec<SlotArray>,
+    w13: ExpertProjWeight,
+    w2: ExpertProjWeight,
+    slots: ExpertSlots,
+    l2: L2VictimCache,
+}
+
+/// Output of one streamed MoE layer before final token-order combine.
+pub(super) struct StreamedMoeOutput {
+    pub z: Array,
+    pub inv: Option<Array>,
+    pub w2_global_scale: Option<Array>,
+}
+
 pub(super) struct StreamedExperts {
-    files: Rc<MetalFiles>,
+    files: Rc<DirectFiles>,
+    io_lanes: usize,
     layer: Layer,
     global: Option<(Array, Array)>,
+    cache: Option<RefCell<LayerSlotCache>>,
+    stats: Rc<StreamStatsInner>,
+}
+
+/// Compute safe average per-layer L1 Metal slot capacity from Metal's
+/// working-set budget. Returns `0` when the host cannot fit `TOP_K` slots/layer.
+fn auto_l1_avg_slots(
+    working_set_bytes: usize,
+    resident_bytes: usize,
+    num_layers: usize,
+    expert_bytes_per_layer: usize,
+) -> usize {
+    let slot_cost = match num_layers.checked_mul(expert_bytes_per_layer) {
+        Some(v) if v > 0 => v,
+        _ => return 0,
+    };
+    let available = working_set_bytes
+        .saturating_sub(resident_bytes)
+        .saturating_sub(DEFAULT_L1_HEADROOM_BYTES);
+    let slots = (available / slot_cost).min(EXPERTS);
+    if slots < TOP_K {
+        0
+    } else {
+        slots
+    }
+}
+
+/// Compute safe average per-layer exclusive L2 host-RAM slot capacity from
+/// physical unified RAM, strictly outside Metal's working-set pool.
+fn auto_l2_avg_slots(
+    physical_mem_bytes: usize,
+    resident_bytes: usize,
+    l1_total_bytes: usize,
+    l1_avg_slots: usize,
+    num_layers: usize,
+    expert_bytes_per_layer: usize,
+) -> usize {
+    if l1_avg_slots == 0 || l1_avg_slots >= EXPERTS {
+        return 0;
+    }
+    let slot_cost = match num_layers.checked_mul(expert_bytes_per_layer) {
+        Some(v) if v > 0 => v,
+        _ => return 0,
+    };
+    let safe_total = (physical_mem_bytes / 100).saturating_mul(84);
+    let available = safe_total
+        .saturating_sub(resident_bytes)
+        .saturating_sub(l1_total_bytes)
+        .saturating_sub(DEFAULT_L2_OS_MARGIN_BYTES);
+    (available / slot_cost).min(EXPERTS.saturating_sub(l1_avg_slots))
+}
+
+fn layer_entropy_weights(num_layers: usize, uniform: bool) -> Vec<f64> {
+    if uniform || num_layers != NUM_LAYERS {
+        return vec![1.0; num_layers];
+    }
+    LAYER_PERPLEXITY_PRIOR
+        .iter()
+        .map(|&w| w.powf(ENTROPY_EXPONENT))
+        .collect()
+}
+
+fn plan_layer_capacities(
+    num_layers: usize,
+    avg_l1: usize,
+    avg_l2: usize,
+    uniform: bool,
+) -> Result<(Vec<usize>, Vec<usize>)> {
+    if avg_l1 == 0 {
+        return Ok((vec![0; num_layers], vec![0; num_layers]));
+    }
+    let weights = layer_entropy_weights(num_layers, uniform);
+    let total_l1 = avg_l1.saturating_mul(num_layers);
+    let min_l1 = TOP_K.min(avg_l1);
+    let l1_caps = allocate_layer_capacities(&weights, total_l1, min_l1, EXPERTS)?;
+    let l2_caps = if avg_l2 == 0 {
+        vec![0; num_layers]
+    } else {
+        let max_total_l2: usize = l1_caps.iter().map(|&c| EXPERTS.saturating_sub(c)).sum();
+        let total_l2 = avg_l2.saturating_mul(num_layers).min(max_total_l2);
+        if total_l2 == 0 {
+            vec![0; num_layers]
+        } else {
+            // Allocate combined (L1 + L2) with the same entropy prior so total
+            // RAM per layer follows the optimal curve, then subtract L1.
+            let total_combined = total_l1 + total_l2;
+            let combined = allocate_layer_capacities(&weights, total_combined, min_l1, EXPERTS)?;
+            let mut l2: Vec<usize> = combined
+                .iter()
+                .zip(l1_caps.iter())
+                .map(|(&tot, &l1)| tot.saturating_sub(l1))
+                .collect();
+            let mut sum_l2: usize = l2.iter().sum();
+            while sum_l2 > total_l2 {
+                let Some(idx) = (0..num_layers)
+                    .filter(|&i| l2[i] > 0)
+                    .max_by_key(|&i| l2[i])
+                else {
+                    break;
+                };
+                l2[idx] -= 1;
+                sum_l2 -= 1;
+            }
+            while sum_l2 < total_l2 {
+                let Some(idx) = (0..num_layers)
+                    .filter(|&i| l1_caps[i] + l2[i] < EXPERTS)
+                    .max_by(|&a, &b| {
+                        let pa = weights[a] / (l1_caps[a] + l2[a] + 1) as f64;
+                        let pb = weights[b] / (l1_caps[b] + l2[b] + 1) as f64;
+                        pa.total_cmp(&pb).then_with(|| b.cmp(&a))
+                    })
+                else {
+                    break;
+                };
+                l2[idx] += 1;
+                sum_l2 += 1;
+            }
+            l2
+        }
+    };
+    Ok((l1_caps, l2_caps))
+}
+
+fn parse_env_usize(name: &str) -> Result<Option<usize>> {
+    let Ok(raw) = std::env::var(name) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<usize>()
+        .map(Some)
+        .map_err(|_| Error::Other(format!("invalid {name} value `{trimmed}`")))
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+}
+
+fn resolve_slot_capacities(
+    resident_bytes: usize,
+    num_layers: usize,
+    expert_bytes_per_layer: usize,
+) -> Result<(Vec<usize>, Vec<usize>)> {
+    let avg_l1 = if let Some(requested) = parse_env_usize("APXINF_INKLING2_EXPERT_SLOTS")? {
+        if requested == 0 {
+            0
+        } else if !(TOP_K..=EXPERTS).contains(&requested) {
+            return Err(Error::Contract(
+                "APXINF_INKLING2_EXPERT_SLOTS must be 0 or within 8..=384",
+            ));
+        } else {
+            requested
+        }
+    } else {
+        let ws = recommended_working_set_size().unwrap_or(0);
+        auto_l1_avg_slots(ws, resident_bytes, num_layers, expert_bytes_per_layer)
+    };
+
+    let l1_total_bytes = avg_l1
+        .saturating_mul(num_layers)
+        .saturating_mul(expert_bytes_per_layer);
+    let avg_l2 = if avg_l1 == 0 {
+        0
+    } else if let Some(requested) = parse_env_usize("APXINF_INKLING2_L2_SLOTS")? {
+        if requested > EXPERTS {
+            return Err(Error::Contract(
+                "APXINF_INKLING2_L2_SLOTS must be within 0..=384",
+            ));
+        }
+        requested
+    } else {
+        let phys = physical_memory_size().unwrap_or(0);
+        auto_l2_avg_slots(
+            phys,
+            resident_bytes,
+            l1_total_bytes,
+            avg_l1,
+            num_layers,
+            expert_bytes_per_layer,
+        )
+    };
+
+    let uniform = env_flag("APXINF_INKLING2_UNIFORM_SLOTS");
+    plan_layer_capacities(num_layers, avg_l1, avg_l2, uniform)
+}
+
+fn resolve_io_lanes() -> Result<usize> {
+    match parse_env_usize("APXINF_INKLING2_IO_LANES")? {
+        Some(lanes) if (1..=16).contains(&lanes) => Ok(lanes),
+        Some(_) => Err(Error::Contract(
+            "APXINF_INKLING2_IO_LANES must be within 1..=16",
+        )),
+        None => Ok(DEFAULT_IO_LANES),
+    }
+}
+
+fn field_row_bytes(field: &FileRows) -> usize {
+    field
+        .shape
+        .get(1..)
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .product::<usize>()
+        * field.dtype.size_in_bytes()
+}
+
+fn build_projections(
+    spec: QuantSpec,
+    arrays: Vec<Array>,
+    global: Option<(Array, Array)>,
+) -> Result<(ExpertProjWeight, ExpertProjWeight)> {
+    let mut iter = arrays.into_iter();
+    let mut next_field = || {
+        iter.next()
+            .ok_or(Error::Contract("missing Small expert field"))
+    };
+    let mut make_proj = |global_scale| -> Result<ExpertProjWeight> {
+        Ok(ExpertProjWeight {
+            weight: next_field()?,
+            scales: next_field()?,
+            biases: if spec == QuantSpec::AFFINE_Q4_G64 {
+                Some(next_field()?)
+            } else {
+                None
+            },
+            global_scale,
+            mode: spec.mode,
+            bits: spec.bits,
+            group_size: spec.group_size,
+        })
+    };
+    let (g13, g2) = match global {
+        Some((a, b)) => (Some(a), Some(b)),
+        None => (None, None),
+    };
+    Ok((make_proj(g13)?, make_proj(g2)?))
 }
 
 pub(super) fn load(
@@ -40,11 +546,21 @@ pub(super) fn load(
     config: &Config,
 ) -> Result<(HashMap<String, Array>, Vec<StreamedExperts>)> {
     let layout = Layout::scan(dir, config)?;
-    let files = Rc::new(MetalFiles::open(stream, &layout.paths)?);
-    let mut fixed = HashMap::new();
+    let io_lanes = resolve_io_lanes()?;
+    let nocache = match std::env::var("APXINF_INKLING2_NOCACHE") {
+        Ok(v) if matches!(v.trim(), "0" | "false" | "no" | "off") => false,
+        _ => true,
+    };
+    let files = Rc::new(DirectFiles::open_with_cache(
+        stream,
+        &layout.paths,
+        nocache,
+    )?);
+
+    // Load resident dense text tensors through F_NOCACHE direct I/O so the
+    // 6.68 GiB resident load does not leave dead file-backed pages in OS RAM.
+    let mut fixed = HashMap::with_capacity(layout.resident.len());
     for chunk in layout.resident.chunks(64) {
-        // Treat an entire resident tensor as one row. This avoids a host
-        // staging copy, including for the embedding and output tables.
         let fields: Vec<_> = chunk
             .iter()
             .map(|(_, t)| {
@@ -53,11 +569,42 @@ pub(super) fn load(
                 field
             })
             .collect();
-        let arrays = files.read_rows(&fields, &[0])?;
+        let arrays = files.read_rows(&fields, &[0], io_lanes)?;
         for ((name, t), array) in chunk.iter().zip(arrays) {
             fixed.insert(name.clone(), array.reshape(&t.shape)?);
         }
     }
+
+    let expert_bytes_per_layer = layout
+        .layers
+        .first()
+        .map(|l| l.fields.iter().map(field_row_bytes).sum::<usize>())
+        .unwrap_or(0);
+    let (l1_caps, l2_caps) = resolve_slot_capacities(
+        layout.info.resident_bytes,
+        layout.layers.len(),
+        expert_bytes_per_layer,
+    )?;
+    let l1_total_slots: usize = l1_caps.iter().sum();
+    let l2_total_slots: usize = l2_caps.iter().sum();
+    let stats = Rc::new(StreamStatsInner {
+        l1_total_slots,
+        l2_total_slots,
+        io_lanes,
+        l1_pool_bytes: l1_total_slots.saturating_mul(expert_bytes_per_layer),
+        l2_max_bytes: l2_total_slots.saturating_mul(expert_bytes_per_layer),
+        decode_l1_hits: Cell::new(0),
+        decode_l2_hits: Cell::new(0),
+        decode_disk_misses: Cell::new(0),
+        decode_overlaps: Cell::new(0),
+        prefill_fills: Cell::new(0),
+        prefill_overflow_reads: Cell::new(0),
+        io_ns: Cell::new(0),
+        route_sync_ns: Cell::new(0),
+        gpu_build_ns: Cell::new(0),
+        report_on_drop: env_flag("APXINF_INKLING2_STREAM_STATS"),
+    });
+
     let mut experts = Vec::with_capacity(layout.layers.len());
     for (i, layer) in layout.layers.into_iter().enumerate() {
         let global = if layer.spec == QuantSpec::NVFP4 {
@@ -70,10 +617,40 @@ pub(super) fn load(
         } else {
             None
         };
+        let l1_cap = l1_caps[i];
+        let l2_cap = l2_caps[i];
+        let layer_expert_bytes: usize = layer.fields.iter().map(field_row_bytes).sum();
+        let cache = if l1_cap >= TOP_K {
+            let mut pools = Vec::with_capacity(layer.fields.len());
+            for field in &layer.fields {
+                pools.push(SlotArray::alloc(
+                    stream,
+                    l1_cap,
+                    &field.shape[1..],
+                    field.dtype,
+                )?);
+            }
+            let arrays = pools.iter().map(|p| p.array().clone()).collect();
+            let (w13, w2) = build_projections(layer.spec, arrays, global.clone())?;
+            let slots = ExpertSlots::new(EXPERTS, l1_cap, TOP_K, l1_cap)?;
+            let l2 = L2VictimCache::new(l2_cap, layer_expert_bytes);
+            Some(RefCell::new(LayerSlotCache {
+                pools,
+                w13,
+                w2,
+                slots,
+                l2,
+            }))
+        } else {
+            None
+        };
         experts.push(StreamedExperts {
             files: Rc::clone(&files),
+            io_lanes,
             layer,
             global,
+            cache,
+            stats: Rc::clone(&stats),
         });
     }
     Ok((fixed, experts))
@@ -95,47 +672,711 @@ fn remap(ids: &[u32]) -> Result<(Vec<u32>, Vec<u32>)> {
     Ok((unique, local))
 }
 
+#[derive(Clone, Copy)]
+struct RouteEntry {
+    orig_pos: usize,
+    tok: u32,
+    slot: u32,
+    expert: u32,
+}
+
+fn eval_sorted_routes<F>(
+    stream: &Stream,
+    flat: &Array,
+    hidden: usize,
+    w13: &ExpertProjWeight,
+    w2: &ExpertProjWeight,
+    routes: &mut [RouteEntry],
+    pf: bool,
+    eval_subset: &mut F,
+) -> Result<Array>
+where
+    F: FnMut(
+        &ExpertProjWeight,
+        &ExpertProjWeight,
+        &Array,
+        &Array,
+        &Array,
+        bool,
+        bool,
+    ) -> Result<Array>,
+{
+    routes.sort_unstable_by_key(|r| (r.slot, r.orig_pos));
+    let m = routes.len();
+    let mut toks = Vec::with_capacity(m);
+    let mut slot_ids = Vec::with_capacity(m);
+    let mut expert_ids = Vec::with_capacity(m);
+    for r in routes.iter() {
+        toks.push(r.tok);
+        slot_ids.push(r.slot);
+        expert_ids.push(r.expert);
+    }
+    let tok_arr = Array::from_u32(stream, &[m], &toks)?;
+    let xe = flat.take(&tok_arr, 0)?.reshape(&[m, 1, hidden])?;
+    let slot_arr = Array::from_u32(stream, &[m], &slot_ids)?;
+    let expert_arr = Array::from_u32(stream, &[m], &expert_ids)?;
+    let z = eval_subset(w13, w2, &xe, &slot_arr, &expert_arr, true, pf)?;
+    z.reshape(&[m, hidden])
+}
+
 impl StreamedExperts {
-    pub(super) fn gather(
+    /// Populate L1 `pools` for `writes`: satisfy L2 hits in unified RAM first
+    /// (swapping evicted L1 victims into L2 in-place), demote remaining evicted
+    /// victims to L2, and issue one sorted direct `F_NOCACHE` batch for true
+    /// disk misses. Returns `(l2_hits, disk_misses)`.
+    fn fill_layer_slots_with_l2(
+        &self,
+        pools: &[SlotArray],
+        l2: &mut L2VictimCache,
+        writes: &[Fill],
+    ) -> Result<(usize, usize)> {
+        if writes.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut l2_hits = 0usize;
+        let mut disk_fills = Vec::with_capacity(writes.len());
+        for &fill in writes {
+            if l2.promote_into_l1(pools, fill.expert, fill.slot, fill.evicted)? {
+                l2_hits += 1;
+            } else {
+                if let Some(ev) = fill.evicted {
+                    l2.demote_from_pools(pools, ev, fill.slot)?;
+                }
+                disk_fills.push(fill);
+            }
+        }
+        let disk_misses = disk_fills.len();
+        if !disk_fills.is_empty() {
+            let t0 = Instant::now();
+            let mut slot_writes = Vec::with_capacity(disk_fills.len() * self.layer.fields.len());
+            for fill in &disk_fills {
+                let source_row = u32::try_from(fill.expert)
+                    .map_err(|_| Error::Contract("expert id overflow"))?;
+                for (field, pool) in self.layer.fields.iter().zip(pools.iter()) {
+                    slot_writes.push(SlotWrite {
+                        tensor: field,
+                        source_row,
+                        target: pool,
+                        target_slot: fill.slot,
+                    });
+                }
+            }
+            self.files.fill_slots(&slot_writes, self.io_lanes)?;
+            let elapsed = t0.elapsed().as_nanos() as u64;
+            self.stats
+                .io_ns
+                .set(self.stats.io_ns.get().saturating_add(elapsed));
+        }
+        Ok((l2_hits, disk_misses))
+    }
+
+    fn read_temp_slot_pools(
+        &self,
+        unique: &[u32],
+    ) -> Result<(Vec<SlotArray>, ExpertProjWeight, ExpertProjWeight)> {
+        let t0 = Instant::now();
+        let pools = self
+            .files
+            .read_rows_as_slots(&self.layer.fields, unique, self.io_lanes)?;
+        let elapsed = t0.elapsed().as_nanos() as u64;
+        self.stats
+            .io_ns
+            .set(self.stats.io_ns.get().saturating_add(elapsed));
+        let arrays = pools.iter().map(|p| p.array().clone()).collect();
+        let (w13, w2) = build_projections(self.layer.spec, arrays, self.global.clone())?;
+        Ok((pools, w13, w2))
+    }
+
+    /// Execute one streamed MoE layer using two-tier exclusive resident slots,
+    /// direct `F_NOCACHE` fills, and async GPU/IO hit/miss overlap.
+    pub(super) fn run_moe<F>(
         &self,
         stream: &Stream,
+        flat: &Array,
         indices: &Array,
-    ) -> Result<(ExpertProjWeight, ExpertProjWeight, Array)> {
-        let (unique, local) = remap(&indices.to_u32_vec()?)?;
-        let arrays = self.files.read_rows(&self.layer.fields, &unique)?;
-        let (g13, g2) = if let Some((g13, g2)) = &self.global {
-            let rows = Array::from_u32(stream, &[unique.len()], &unique)?;
-            (Some(g13.take(&rows, 0)?), Some(g2.take(&rows, 0)?))
+        pf: bool,
+        mut eval_subset: F,
+    ) -> Result<StreamedMoeOutput>
+    where
+        F: FnMut(
+            &ExpertProjWeight,
+            &ExpertProjWeight,
+            &Array,
+            &Array,
+            &Array,
+            bool,
+            bool,
+        ) -> Result<Array>,
+    {
+        let t_sync = Instant::now();
+        let raw_ids = indices.to_u32_vec()?;
+        self.stats.route_sync_ns.set(
+            self.stats
+                .route_sync_ns
+                .get()
+                .saturating_add(t_sync.elapsed().as_nanos() as u64),
+        );
+        if raw_ids.is_empty() || raw_ids.iter().any(|&id| id as usize >= EXPERTS) {
+            return Err(Error::Contract("invalid Small router output"));
+        }
+        let n_tokens = flat.shape()[0];
+        let hidden = flat.shape()[1];
+        let top_k = indices.shape()[1];
+        let total = raw_ids.len();
+        let w2_global_scale = self.global.as_ref().map(|(_, g2)| g2.clone());
+
+        let Some(cache_cell) = &self.cache else {
+            return self.run_uncached(
+                stream,
+                flat,
+                indices,
+                &raw_ids,
+                n_tokens,
+                hidden,
+                top_k,
+                pf,
+                w2_global_scale,
+                &mut eval_subset,
+            );
+        };
+
+        if n_tokens == 1 {
+            return self.run_cached_decode(
+                stream,
+                flat,
+                indices,
+                &raw_ids,
+                hidden,
+                cache_cell,
+                w2_global_scale,
+                &mut eval_subset,
+            );
+        }
+
+        self.run_cached_multitoken(
+            stream,
+            flat,
+            indices,
+            &raw_ids,
+            n_tokens,
+            hidden,
+            top_k,
+            total,
+            pf,
+            cache_cell,
+            w2_global_scale,
+            &mut eval_subset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_uncached<F>(
+        &self,
+        stream: &Stream,
+        flat: &Array,
+        indices: &Array,
+        raw_ids: &[u32],
+        n_tokens: usize,
+        hidden: usize,
+        top_k: usize,
+        pf: bool,
+        w2_global_scale: Option<Array>,
+        eval_subset: &mut F,
+    ) -> Result<StreamedMoeOutput>
+    where
+        F: FnMut(
+            &ExpertProjWeight,
+            &ExpertProjWeight,
+            &Array,
+            &Array,
+            &Array,
+            bool,
+            bool,
+        ) -> Result<Array>,
+    {
+        let (unique, local) = remap(raw_ids)?;
+        if n_tokens == 1 {
+            self.stats
+                .decode_disk_misses
+                .set(self.stats.decode_disk_misses.get() + unique.len() as u64);
         } else {
-            (None, None)
-        };
-        let spec = self.layer.spec;
-        let mut fields = arrays.into_iter();
-        let mut field = || {
-            fields
-                .next()
-                .ok_or(Error::Contract("missing Small expert field"))
-        };
-        let mut projection = |global_scale| -> Result<ExpertProjWeight> {
-            Ok(ExpertProjWeight {
-                weight: field()?,
-                scales: field()?,
-                biases: if spec == QuantSpec::AFFINE_Q4_G64 {
-                    Some(field()?)
-                } else {
-                    None
-                },
-                global_scale,
-                mode: spec.mode,
-                bits: spec.bits,
-                group_size: spec.group_size,
+            self.stats
+                .prefill_overflow_reads
+                .set(self.stats.prefill_overflow_reads.get() + unique.len() as u64);
+        }
+        let (_pools, w13, w2) = self.read_temp_slot_pools(&unique)?;
+        if raw_ids.len() >= 64 {
+            let mut routes: Vec<RouteEntry> = raw_ids
+                .iter()
+                .zip(local.iter())
+                .enumerate()
+                .map(|(p, (&expert, &slot))| RouteEntry {
+                    orig_pos: p,
+                    tok: (p / top_k) as u32,
+                    slot,
+                    expert,
+                })
+                .collect();
+            let z = eval_sorted_routes(
+                stream,
+                flat,
+                hidden,
+                &w13,
+                &w2,
+                &mut routes,
+                pf,
+                eval_subset,
+            )?;
+            let mut inv = vec![0u32; routes.len()];
+            for (sorted_pos, r) in routes.iter().enumerate() {
+                inv[r.orig_pos] = sorted_pos as u32;
+            }
+            let inv_arr = Array::from_u32(stream, &[inv.len()], &inv)?;
+            Ok(StreamedMoeOutput {
+                z,
+                inv: Some(inv_arr),
+                w2_global_scale,
             })
+        } else {
+            let xe = flat.reshape(&[n_tokens, 1, 1, hidden])?;
+            let slot_arr = Array::from_u32(stream, indices.shape(), &local)?;
+            let z = eval_subset(&w13, &w2, &xe, &slot_arr, indices, false, false)?;
+            Ok(StreamedMoeOutput {
+                z,
+                inv: None,
+                w2_global_scale,
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_cached_decode<F>(
+        &self,
+        stream: &Stream,
+        flat: &Array,
+        indices: &Array,
+        raw_ids: &[u32],
+        hidden: usize,
+        cache_cell: &RefCell<LayerSlotCache>,
+        w2_global_scale: Option<Array>,
+        eval_subset: &mut F,
+    ) -> Result<StreamedMoeOutput>
+    where
+        F: FnMut(
+            &ExpertProjWeight,
+            &ExpertProjWeight,
+            &Array,
+            &Array,
+            &Array,
+            bool,
+            bool,
+        ) -> Result<Array>,
+    {
+        let ids_usize: Vec<usize> = raw_ids.iter().map(|&id| id as usize).collect();
+        let xe = flat.reshape(&[1, 1, 1, hidden])?;
+        let mut cache = cache_cell.borrow_mut();
+        let LayerSlotCache {
+            pools,
+            w13,
+            w2,
+            slots,
+            l2,
+        } = &mut *cache;
+
+        // Only split into async hit compute + miss fill when at least one
+        // missing expert actually requires a slow disk read (not an L2 RAM hit).
+        let will_hit_disk = ids_usize
+            .iter()
+            .any(|&id| !slots.is_resident(id) && !l2.contains(id));
+
+        let mut z_hit: Option<Array> = None;
+        let mut step_l2_hits = 0usize;
+        let mut step_disk_misses = 0usize;
+        let split = slots.ensure_split(
+            &ids_usize,
+            Phase::Decode,
+            |hit_routes: &[RouteSlot]| {
+                if will_hit_disk && hit_routes.len() < ids_usize.len() {
+                    let m_hit = hit_routes.len();
+                    let hit_slots: Vec<u32> = hit_routes.iter().map(|r| r.slot as u32).collect();
+                    let hit_experts: Vec<u32> =
+                        hit_routes.iter().map(|r| r.expert as u32).collect();
+                    let slot_arr = Array::from_u32(stream, &[1, m_hit], &hit_slots)?;
+                    let exp_arr = Array::from_u32(stream, &[1, m_hit], &hit_experts)?;
+                    let t_gpu = Instant::now();
+                    let zh = eval_subset(w13, w2, &xe, &slot_arr, &exp_arr, false, false)?;
+                    // Launch Metal compute for resident L1 hits immediately so
+                    // GPU work overlaps the upcoming F_NOCACHE SSD reads into
+                    // strictly disjoint victim slots.
+                    stream.async_eval(std::slice::from_ref(&zh))?;
+                    self.stats.gpu_build_ns.set(
+                        self.stats
+                            .gpu_build_ns
+                            .get()
+                            .saturating_add(t_gpu.elapsed().as_nanos() as u64),
+                    );
+                    z_hit = Some(zh);
+                    self.stats
+                        .decode_overlaps
+                        .set(self.stats.decode_overlaps.get() + 1);
+                }
+                Ok(())
+            },
+            |writes| {
+                let (h2, dm) = self.fill_layer_slots_with_l2(pools, l2, writes)?;
+                step_l2_hits += h2;
+                step_disk_misses += dm;
+                Ok(())
+            },
+        )?;
+
+        self.stats
+            .decode_l1_hits
+            .set(self.stats.decode_l1_hits.get() + split.hits.len() as u64);
+        self.stats
+            .decode_l2_hits
+            .set(self.stats.decode_l2_hits.get() + step_l2_hits as u64);
+        self.stats
+            .decode_disk_misses
+            .set(self.stats.decode_disk_misses.get() + step_disk_misses as u64);
+
+        if let Some(zh) = z_hit {
+            let m_hit = split.hits.len();
+            let m_miss = split.misses.len();
+            let miss_slots: Vec<u32> = split.misses.iter().map(|r| r.slot as u32).collect();
+            let miss_experts: Vec<u32> = split.misses.iter().map(|r| r.expert as u32).collect();
+            let slot_arr = Array::from_u32(stream, &[1, m_miss], &miss_slots)?;
+            let exp_arr = Array::from_u32(stream, &[1, m_miss], &miss_experts)?;
+            let zm = eval_subset(w13, w2, &xe, &slot_arr, &exp_arr, false, false)?;
+            let zh_flat = zh.reshape(&[m_hit, hidden])?;
+            let zm_flat = zm.reshape(&[m_miss, hidden])?;
+            let z_all = Array::concat(&[&zh_flat, &zm_flat], 0)?;
+            let mut inv = vec![0u32; raw_ids.len()];
+            for (pos, h) in split.hits.iter().enumerate() {
+                inv[h.index] = pos as u32;
+            }
+            for (pos, m) in split.misses.iter().enumerate() {
+                inv[m.index] = (m_hit + pos) as u32;
+            }
+            let inv_arr = Array::from_u32(stream, &[inv.len()], &inv)?;
+            Ok(StreamedMoeOutput {
+                z: z_all,
+                inv: Some(inv_arr),
+                w2_global_scale,
+            })
+        } else {
+            let slot_ids: Vec<u32> = split.slots.iter().map(|&s| s as u32).collect();
+            let slot_arr = Array::from_u32(stream, indices.shape(), &slot_ids)?;
+            let z = eval_subset(w13, w2, &xe, &slot_arr, indices, false, false)?;
+            Ok(StreamedMoeOutput {
+                z,
+                inv: None,
+                w2_global_scale,
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_cached_multitoken<F>(
+        &self,
+        stream: &Stream,
+        flat: &Array,
+        indices: &Array,
+        raw_ids: &[u32],
+        n_tokens: usize,
+        hidden: usize,
+        top_k: usize,
+        total: usize,
+        pf: bool,
+        cache_cell: &RefCell<LayerSlotCache>,
+        w2_global_scale: Option<Array>,
+        eval_subset: &mut F,
+    ) -> Result<StreamedMoeOutput>
+    where
+        F: FnMut(
+            &ExpertProjWeight,
+            &ExpertProjWeight,
+            &Array,
+            &Array,
+            &Array,
+            bool,
+            bool,
+        ) -> Result<Array>,
+    {
+        let mut counts = [0u32; EXPERTS];
+        let mut unique = Vec::new();
+        for &id in raw_ids {
+            let idx = id as usize;
+            if counts[idx] == 0 {
+                unique.push(id);
+            }
+            counts[idx] += 1;
+        }
+
+        let mut cache = cache_cell.borrow_mut();
+        let LayerSlotCache {
+            pools,
+            w13,
+            w2,
+            slots,
+            l2,
+        } = &mut *cache;
+
+        // Prefill cache-preservation policy:
+        // 1. Experts already resident in L1 stay in L1 (zero I/O, zero eviction).
+        // 2. Non-resident experts fill ONLY currently free L1 slots (warming up
+        //    the cache on cold start without evicting sustained hot decode
+        //    experts on subsequent turns).
+        // 3. Remaining experts hit L2 in host RAM when present (zero disk I/O),
+        //    and true disk misses stream through a temporary slot pool while
+        //    Metal compute on L1 overlaps the reads.
+        let mut in_l1_ids = Vec::with_capacity(unique.len());
+        let mut not_in_l1 = Vec::new();
+        for &id in &unique {
+            if slots.is_resident(id as usize) {
+                in_l1_ids.push(id);
+            } else {
+                not_in_l1.push(id);
+            }
+        }
+        not_in_l1.sort_unstable_by(|&a, &b| {
+            counts[b as usize]
+                .cmp(&counts[a as usize])
+                .then_with(|| l2.contains(b as usize).cmp(&l2.contains(a as usize)))
+                .then_with(|| a.cmp(&b))
+        });
+
+        let admit_count = not_in_l1.len().min(slots.free_len());
+        let (admit_slice, rest_slice) = not_in_l1.split_at(admit_count);
+        if !admit_slice.is_empty() {
+            let admit_usize: Vec<usize> = admit_slice.iter().map(|&id| id as usize).collect();
+            slots.ensure(&admit_usize, Phase::Prefill, |writes| {
+                let (_h2, dm) = self.fill_layer_slots_with_l2(pools, l2, writes)?;
+                self.stats
+                    .prefill_fills
+                    .set(self.stats.prefill_fills.get() + dm as u64);
+                Ok(())
+            })?;
+            in_l1_ids.extend_from_slice(admit_slice);
+        }
+
+        let mut l1_slot_map = [u32::MAX; EXPERTS];
+        for &id in &in_l1_ids {
+            if let Some(s) = slots.slot_of(id as usize) {
+                l1_slot_map[id as usize] = s as u32;
+            }
+        }
+
+        // Fast path: every expert needed by this prefill chunk is in L1.
+        if rest_slice.is_empty() {
+            if total >= 64 {
+                let mut routes: Vec<RouteEntry> = raw_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(p, &expert)| RouteEntry {
+                        orig_pos: p,
+                        tok: (p / top_k) as u32,
+                        slot: l1_slot_map[expert as usize],
+                        expert,
+                    })
+                    .collect();
+                let z = eval_sorted_routes(
+                    stream,
+                    flat,
+                    hidden,
+                    w13,
+                    w2,
+                    &mut routes,
+                    pf,
+                    eval_subset,
+                )?;
+                let mut inv = vec![0u32; total];
+                for (sorted_pos, r) in routes.iter().enumerate() {
+                    inv[r.orig_pos] = sorted_pos as u32;
+                }
+                let inv_arr = Array::from_u32(stream, &[total], &inv)?;
+                return Ok(StreamedMoeOutput {
+                    z,
+                    inv: Some(inv_arr),
+                    w2_global_scale,
+                });
+            } else {
+                let mapped: Vec<u32> = raw_ids.iter().map(|&id| l1_slot_map[id as usize]).collect();
+                let xe = flat.reshape(&[n_tokens, 1, 1, hidden])?;
+                let slot_arr = Array::from_u32(stream, indices.shape(), &mapped)?;
+                let z = eval_subset(w13, w2, &xe, &slot_arr, indices, false, false)?;
+                return Ok(StreamedMoeOutput {
+                    z,
+                    inv: None,
+                    w2_global_scale,
+                });
+            }
+        }
+
+        // Split remaining non-L1 experts into L2 RAM hits and true disk misses.
+        let mut l2_hit_ids = Vec::new();
+        let mut disk_ids_by_freq = Vec::new();
+        for &id in rest_slice {
+            if l2.contains(id as usize) {
+                l2_hit_ids.push(id);
+            } else {
+                disk_ids_by_freq.push(id);
+            }
+        }
+        // Seed only currently empty L2 slots (cold start) with hottest disk misses.
+        let l2_seed_ids: Vec<u32> = disk_ids_by_freq
+            .iter()
+            .copied()
+            .take(l2.free_len())
+            .collect();
+        let mut disk_ids = disk_ids_by_freq;
+        disk_ids.sort_unstable();
+
+        let mut l2_local_map = [u32::MAX; EXPERTS];
+        for (local, &id) in l2_hit_ids.iter().enumerate() {
+            l2_local_map[id as usize] = local as u32;
+        }
+        let mut disk_local_map = [u32::MAX; EXPERTS];
+        for (local, &id) in disk_ids.iter().enumerate() {
+            disk_local_map[id as usize] = local as u32;
+        }
+
+        let mut l1_routes = Vec::with_capacity(total);
+        let mut l2_routes = Vec::new();
+        let mut disk_routes = Vec::new();
+        for (p, &expert) in raw_ids.iter().enumerate() {
+            let tok = (p / top_k) as u32;
+            let s1 = l1_slot_map[expert as usize];
+            if s1 != u32::MAX {
+                l1_routes.push(RouteEntry {
+                    orig_pos: p,
+                    tok,
+                    slot: s1,
+                    expert,
+                });
+            } else {
+                let s2 = l2_local_map[expert as usize];
+                if s2 != u32::MAX {
+                    l2_routes.push(RouteEntry {
+                        orig_pos: p,
+                        tok,
+                        slot: s2,
+                        expert,
+                    });
+                } else {
+                    disk_routes.push(RouteEntry {
+                        orig_pos: p,
+                        tok,
+                        slot: disk_local_map[expert as usize],
+                        expert,
+                    });
+                }
+            }
+        }
+
+        let mut z_parts: Vec<Array> = Vec::with_capacity(3);
+        let mut inv = vec![0u32; total];
+        let mut row_offset = 0usize;
+
+        // 1. Launch Metal compute on L1 hits immediately so GPU overlaps L2 copies & disk reads.
+        if !l1_routes.is_empty() {
+            let z_l1 = eval_sorted_routes(
+                stream,
+                flat,
+                hidden,
+                w13,
+                w2,
+                &mut l1_routes,
+                pf,
+                eval_subset,
+            )?;
+            stream.async_eval(std::slice::from_ref(&z_l1))?;
+            for (pos, r) in l1_routes.iter().enumerate() {
+                inv[r.orig_pos] = (row_offset + pos) as u32;
+            }
+            row_offset += l1_routes.len();
+            z_parts.push(z_l1);
+        }
+
+        // 2. Serve L2 hits from host RAM without touching disk or evicting L1.
+        if !l2_hit_ids.is_empty() {
+            let mut l2_tmp_pools = Vec::with_capacity(self.layer.fields.len());
+            for field in &self.layer.fields {
+                l2_tmp_pools.push(SlotArray::alloc(
+                    stream,
+                    l2_hit_ids.len(),
+                    &field.shape[1..],
+                    field.dtype,
+                )?);
+            }
+            for (local, &id) in l2_hit_ids.iter().enumerate() {
+                let ok = l2.copy_into_temp_slot(id as usize, &l2_tmp_pools, local)?;
+                if !ok {
+                    return Err(Error::Contract("L2 prefill hit disappeared unexpectedly"));
+                }
+            }
+            let l2_arrays = l2_tmp_pools.iter().map(|p| p.array().clone()).collect();
+            let (l2_w13, l2_w2) =
+                build_projections(self.layer.spec, l2_arrays, self.global.clone())?;
+            let z_l2 = eval_sorted_routes(
+                stream,
+                flat,
+                hidden,
+                &l2_w13,
+                &l2_w2,
+                &mut l2_routes,
+                pf,
+                eval_subset,
+            )?;
+            stream.async_eval(std::slice::from_ref(&z_l2))?;
+            for (pos, r) in l2_routes.iter().enumerate() {
+                inv[r.orig_pos] = (row_offset + pos) as u32;
+            }
+            row_offset += l2_routes.len();
+            z_parts.push(z_l2);
+        }
+
+        // 3. Stream remaining cold disk misses through a temporary slot pool.
+        if !disk_ids.is_empty() {
+            self.stats
+                .prefill_overflow_reads
+                .set(self.stats.prefill_overflow_reads.get() + disk_ids.len() as u64);
+            let (ov_pools, ov_w13, ov_w2) = self.read_temp_slot_pools(&disk_ids)?;
+            for &id in &l2_seed_ids {
+                if !slots.is_resident(id as usize) {
+                    let local_slot = disk_local_map[id as usize] as usize;
+                    l2.demote_from_pools(&ov_pools, id as usize, local_slot)?;
+                    slots.record_prefill_l2(id as usize, counts[id as usize]);
+                }
+            }
+            let z_disk = eval_sorted_routes(
+                stream,
+                flat,
+                hidden,
+                &ov_w13,
+                &ov_w2,
+                &mut disk_routes,
+                pf,
+                eval_subset,
+            )?;
+            for (pos, r) in disk_routes.iter().enumerate() {
+                inv[r.orig_pos] = (row_offset + pos) as u32;
+            }
+            z_parts.push(z_disk);
+        }
+
+        let z_all = if z_parts.len() == 1 {
+            z_parts.pop().unwrap()
+        } else {
+            let refs: Vec<&Array> = z_parts.iter().collect();
+            Array::concat(&refs, 0)?
         };
-        Ok((
-            projection(g13)?,
-            projection(g2)?,
-            Array::from_u32(stream, indices.shape(), &local)?,
-        ))
+        let inv_arr = Array::from_u32(stream, &[total], &inv)?;
+        Ok(StreamedMoeOutput {
+            z: z_all,
+            inv: Some(inv_arr),
+            w2_global_scale,
+        })
     }
 }
 
@@ -168,5 +1409,60 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn auto_slot_capacities_scale_with_memory_and_allocate_by_entropy() -> Result<()> {
+        let resident = 7_178_004_480usize;
+        let expert_bytes = 17_915_904usize;
+        // 96 GiB M5 Ultra (~77.76 GiB Metal working set, 96 GiB physical RAM)
+        let m5_l1 = auto_l1_avg_slots(83_494_174_720, resident, NUM_LAYERS, expert_bytes);
+        assert!((68..=74).contains(&m5_l1), "got l1={m5_l1}");
+        let m5_l2 = auto_l2_avg_slots(
+            103_079_215_104,
+            resident,
+            m5_l1 * NUM_LAYERS * expert_bytes,
+            m5_l1,
+            NUM_LAYERS,
+            expert_bytes,
+        );
+        assert!((14..=22).contains(&m5_l2), "got l2={m5_l2}");
+
+        let (l1_caps, l2_caps) = plan_layer_capacities(NUM_LAYERS, m5_l1, m5_l2, false)?;
+        assert_eq!(l1_caps.iter().sum::<usize>(), m5_l1 * NUM_LAYERS);
+        assert_eq!(l2_caps.iter().sum::<usize>(), m5_l2 * NUM_LAYERS);
+        // High-entropy early layer (L3) gets significantly more slots than narrow L42.
+        assert!(l1_caps[3] + l2_caps[3] > (l1_caps[42] + l2_caps[42]) * 2);
+
+        // 16 GiB Mac safely falls back to 0 L1 and 0 L2 (uncached direct streaming).
+        let m16_l1 = auto_l1_avg_slots(12_884_901_888, resident, NUM_LAYERS, expert_bytes);
+        assert_eq!(m16_l1, 0);
+        let m16_l2 = auto_l2_avg_slots(17_179_869_184, resident, 0, 0, NUM_LAYERS, expert_bytes);
+        assert_eq!(m16_l2, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn l2_victim_cache_tracks_capacity_and_evicts_oldest() {
+        let mut l2 = L2VictimCache::new(2, 64);
+        assert_eq!(l2.free_len(), 2);
+        assert!(!l2.contains(10));
+
+        let b1 = l2.take_buffer_for_insert().unwrap();
+        assert_eq!(b1.len(), 64);
+        l2.tick += 1;
+        l2.entries.insert(10, (l2.tick, b1));
+        assert_eq!(l2.free_len(), 1);
+
+        let b2 = l2.take_buffer_for_insert().unwrap();
+        l2.tick += 1;
+        l2.entries.insert(20, (l2.tick, b2));
+        assert_eq!(l2.free_len(), 0);
+
+        // Third insert reuses buffer from oldest entry (10).
+        let b3 = l2.take_buffer_for_insert().unwrap();
+        assert_eq!(b3.len(), 64);
+        assert!(!l2.contains(10));
+        assert!(l2.contains(20));
     }
 }
