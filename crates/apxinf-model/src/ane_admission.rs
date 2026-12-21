@@ -574,6 +574,12 @@ mod tests {
                 }),
                 "{error}"
             );
+            if !unknown {
+                assert!(
+                    error.contains("reduce_max") && error.contains("Cpu"),
+                    "the refusal must name the operation and the placement it chose: {error}"
+                );
+            }
         }
     }
 
