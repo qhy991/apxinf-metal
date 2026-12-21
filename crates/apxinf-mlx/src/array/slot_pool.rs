@@ -163,6 +163,15 @@ impl SlotArray {
         slot_slice.swap_with_slice(other);
         Ok(())
     }
+
+    /// Expose the whole backing buffer as a read-only byte slice (for sequential
+    /// serialization into a persistent L3 cache). Caller guarantees no in-flight
+    /// GPU writer mutates this allocation.
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.host_ptr` covers `self.capacity * self.row_stride` bytes
+        // for the lifetime of `self.array`.
+        unsafe { std::slice::from_raw_parts(self.host_ptr, self.capacity * self.row_stride) }
+    }
 }
 
 /// One row read from an immutable shard file into one slot of a [`SlotArray`].
@@ -171,6 +180,68 @@ pub struct SlotWrite<'a> {
     pub source_row: u32,
     pub target: &'a SlotArray,
     pub target_slot: usize,
+}
+
+/// One raw byte-offset read into one slot of a [`SlotArray`] (used for 4 KiB-aligned
+/// L3 NVMe cache reads directly into unified Metal memory without bounce copies).
+pub struct SlotExtentRead<'a> {
+    pub file: usize,
+    pub source_offset: usize,
+    pub target: &'a SlotArray,
+    pub target_slot: usize,
+}
+
+/// `F_NOCACHE` positional writer for persisting 4 KiB-aligned cache records to
+/// local NVMe without polluting the OS page cache.
+pub struct DirectWriter {
+    raw: ffi::Handle,
+    capacity: usize,
+}
+
+// SAFETY: `DirectWriter` wraps a POSIX file descriptor accessed solely via
+// positional `pwrite(2)` calls; moving it to a dedicated background writer
+// thread is safe.
+unsafe impl Send for DirectWriter {}
+
+impl Drop for DirectWriter {
+    fn drop(&mut self) {
+        // SAFETY: sole owner; closed once on drop.
+        unsafe { ffi::apx_mlx_direct_writer_free(self.raw) }
+    }
+}
+
+impl DirectWriter {
+    /// Open or create a sparse `F_NOCACHE` backing file sized to `capacity_bytes`.
+    pub fn open(path: &std::path::Path, capacity_bytes: usize) -> Result<Self> {
+        if capacity_bytes == 0 {
+            return Err(Error::Contract("direct writer requires non-zero capacity"));
+        }
+        let cpath =
+            CString::new(path.as_os_str().as_bytes()).map_err(|_| error("NUL in writer path"))?;
+        let mut raw = ptr::null_mut();
+        check(unsafe {
+            ffi::apx_mlx_direct_writer_open(cpath.as_ptr(), capacity_bytes, &mut raw)
+        })?;
+        Ok(Self {
+            raw,
+            capacity: capacity_bytes,
+        })
+    }
+
+    /// Write `src` at `offset` via `F_NOCACHE` `pwrite(2)`.
+    pub fn pwrite_at(&self, offset: usize, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if offset > self.capacity || src.len() > self.capacity - offset {
+            return Err(Error::Contract(
+                "direct write exceeds backing file capacity",
+            ));
+        }
+        check(unsafe {
+            ffi::apx_mlx_direct_writer_pwrite(self.raw, offset, src.as_ptr(), src.len())
+        })
+    }
 }
 
 /// Read-only `F_NOCACHE` file handles for direct 4 KiB-aligned shard reads.
@@ -383,6 +454,74 @@ impl DirectFiles {
         reads.sort_unstable_by_key(|r| (r.file, r.source_offset));
         // SAFETY: every destination pointer is validated in bounds and disjoint,
         // all `SlotArray`s are borrowed for the duration of this synchronous call.
+        check(unsafe {
+            ffi::apx_mlx_direct_files_read(self.raw, reads.as_ptr(), reads.len(), lanes)
+        })?;
+        Ok(())
+    }
+
+    /// Populate disjoint slots of preallocated [`SlotArray`]s directly from
+    /// explicit byte offsets in open files (e.g. a 4 KiB-aligned L3 NVMe store).
+    /// Large 4 KiB-aligned extents (> 2 MiB) are striped into 2 MiB sub-reads
+    /// so even a single-expert decode miss saturates all NVMe I/O lanes.
+    pub fn fill_slot_extents(&self, extents: &[SlotExtentRead<'_>], lanes: usize) -> Result<()> {
+        const STRIPE_BYTES: usize = 2 * 1024 * 1024;
+        const ALIGN_4K: usize = 4096;
+        if extents.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::with_capacity(extents.len());
+        let mut reads = Vec::with_capacity(extents.len() * 2);
+        for ext in extents {
+            let &file_len = self
+                .lengths
+                .get(ext.file)
+                .ok_or(Error::Contract("unknown direct file index"))?;
+            let stride = ext.target.row_stride;
+            if ext.target_slot >= ext.target.capacity
+                || ext.source_offset > file_len
+                || stride > file_len - ext.source_offset
+            {
+                return Err(Error::Contract("slot extent read out of bounds"));
+            }
+            if !seen.insert((ext.target.host_ptr as usize, ext.target_slot)) {
+                return Err(Error::Contract("duplicate slot extent destination"));
+            }
+            let dest_offset = ext
+                .target_slot
+                .checked_mul(stride)
+                .ok_or(Error::Contract("slot destination offset overflow"))?;
+            // SAFETY: bounds and disjointness validated above.
+            let dest_ptr = unsafe { ext.target.host_ptr.add(dest_offset) };
+            let can_stripe = lanes > 1
+                && stride > STRIPE_BYTES
+                && ext.source_offset.is_multiple_of(ALIGN_4K)
+                && stride.is_multiple_of(ALIGN_4K)
+                && (dest_ptr as usize).is_multiple_of(ALIGN_4K);
+            if can_stripe {
+                let mut off = 0usize;
+                while off < stride {
+                    let chunk = STRIPE_BYTES.min(stride - off);
+                    // SAFETY: `off + chunk <= stride`, within the validated disjoint slot.
+                    let ptr = unsafe { dest_ptr.add(off) };
+                    reads.push(ffi::DirectRead {
+                        file: ext.file,
+                        source_offset: ext.source_offset + off,
+                        bytes: chunk,
+                        dest_ptr: ptr,
+                    });
+                    off += chunk;
+                }
+            } else {
+                reads.push(ffi::DirectRead {
+                    file: ext.file,
+                    source_offset: ext.source_offset,
+                    bytes: stride,
+                    dest_ptr,
+                });
+            }
+        }
+        reads.sort_unstable_by_key(|r| (r.file, r.source_offset));
         check(unsafe {
             ffi::apx_mlx_direct_files_read(self.raw, reads.as_ptr(), reads.len(), lanes)
         })?;

@@ -22,26 +22,26 @@ pub mod moe_qmv;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod quantized;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
-pub use quantized::Quantized;
-#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
-pub use array::{
-    file_rows::{FileRows, MetalFiles},
-    slot_pool::{
-        physical_memory_size, recommended_working_set_size, DirectFiles, SlotArray, SlotWrite,
-        DEFAULT_DIRECT_IO_LANES,
-    },
-    DEFAULT_CACHE_LIMIT_BYTES,
-};
-#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use array::{
     clear_cache, load_safetensors, loaded_library_path, memory_stats, reset_peak_memory,
     runtime_version, set_cache_limit, set_memory_limit, Array, Compiled, MemoryStats, MetalKernel,
     MlxDType, QuantMode, Stream, StreamCounters, TemplateArg,
 };
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub use array::{
+    file_rows::{FileRows, MetalFiles},
+    slot_pool::{
+        physical_memory_size, recommended_working_set_size, DirectFiles, DirectWriter, SlotArray,
+        SlotExtentRead, SlotWrite, DEFAULT_DIRECT_IO_LANES,
+    },
+    DEFAULT_CACHE_LIMIT_BYTES,
+};
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use backend::{greedy_token_arrays, MlxBackend};
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use device_caps::MetalDeviceCaps;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub use quantized::Quantized;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub mod fusions;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]

@@ -59,6 +59,18 @@ extern "C" {
         count: usize,
         lanes: usize,
     ) -> i32;
+    pub fn apx_mlx_direct_writer_open(
+        path: *const c_char,
+        capacity_bytes: usize,
+        out: *mut Handle,
+    ) -> i32;
+    pub fn apx_mlx_direct_writer_free(writer: Handle);
+    pub fn apx_mlx_direct_writer_pwrite(
+        writer: Handle,
+        offset: usize,
+        src: *const u8,
+        bytes: usize,
+    ) -> i32;
     pub fn apx_mlx_loaded_library_path(out: *mut *const c_char) -> i32;
     pub fn apx_mlx_stream_new(gpu: i32, index: i32, out: *mut Handle) -> i32;
     pub fn apx_mlx_stream_free(stream: Handle);

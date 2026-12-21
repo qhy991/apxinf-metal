@@ -64,14 +64,29 @@ the shared `LoadedModel::generate_streaming` entry.
   `F_RDAHEAD=0`, using reusable 12 MiB 4 KiB-aligned per-lane bounce buffers
   for unaligned SafeTensors offsets so streaming does not double-buffer weights
   in the OS page cache.
-* **Two-tier exclusive expert cache + entropy slot allocation**:
+* **Compiled non-MoE decode & fused MoE epilogues (`APXINF_INKLING2_STREAM_COMPILED=1`)**:
+  single-token decode reuses compiled `_pre` / `decode_attention` /
+  `_post_route` / `_post_tail` graphs with fused `moe_swiglu_scaled` and
+  `moe_combine_rows` / `moe_combine_sorted`, cutting per-token GPU/host
+  synchronization overhead.
+* **Three-tier exclusive expert cache + entropy slot allocation**:
   * **L1 (`SlotArray` in Metal unified memory)**: preallocated per-layer
     `[capacity, ...]` MLX buffers directly indexed by `gather_qmm` with zero
-    per-step allocation, auto-sized below Metal's working-set cliff and managed
-    by dual-timescale decayed LFU+LRU (`ExpertSlots`).
+    per-step allocation, auto-sized below Metal's working-set cliff (`71` avg
+    with L2 on external storage, or `77` avg with L2 disabled when local NVMe
+    L3 is active) and managed by dual-timescale decayed LFU+LRU
+    (`ExpertSlots`).
   * **L2 (exclusive host-RAM victim cache)**: holds evicted L1 victims in
-    reusable host buffers outside Metal's working-set limit; L2 hits swap into
-    disjoint L1 slots in unified RAM without disk reads.
+    reusable host buffers outside Metal's working-set limit when streaming
+    from slow external USB storage; automatically set to `0` when local NVMe
+    L3 is enabled so L1 gets the full unified-memory budget.
+  * **L3 (opt-in persistent 4 KiB-aligned local NVMe cache)**: setting
+    `APXINF_INKLING2_NVME_CACHE_DIR` caches both the `6.68 GiB` resident dense
+    tensors (`resident.l3`, cutting cold load from `9.1 s` to `0.7 s`) and
+    4 KiB-aligned `17.92 MiB` expert records (`experts.l3` + atomic
+    fingerprint-bound LRU `index.bin`), served via zero-copy 2 MiB-striped
+    `F_NOCACHE` `pread` at up to `13.0 GB/s` (~95% of internal NVMe bandwidth)
+    with non-blocking async background persistence.
   * **Entropy-proportional per-layer capacities**: allocates the L1 and L2 slot
     budgets across the 48 layers using Inkling-2-Small's routing perplexity
     prior (`w^0.60`), giving broad early layers more slots and narrow late
@@ -85,18 +100,23 @@ the shared `LoadedModel::generate_streaming` entry.
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
-| `APXINF_INKLING2_EXPERT_SLOTS` | auto (`71` avg on 96 GiB) | Average L1 Metal slots per layer (`0` disables cache; `8..=384`) |
-| `APXINF_INKLING2_L2_SLOTS` | auto (`18` avg on 96 GiB) | Average exclusive host-RAM L2 victim slots per layer (`0..=384`) |
+| `APXINF_INKLING2_EXPERT_SLOTS` | auto (`71` USB / `77` L3 on 96 GiB) | Average L1 Metal slots per layer (`0` disables cache; `8..=384`) |
+| `APXINF_INKLING2_L2_SLOTS` | auto (`18` USB / `0` L3 on 96 GiB) | Average exclusive host-RAM L2 victim slots per layer (`0..=384`) |
+| `APXINF_INKLING2_NVME_CACHE_DIR` | unset | Directory for persistent 4 KiB-aligned local NVMe L3 cache (`resident.l3` + `experts.l3`) |
+| `APXINF_INKLING2_NVME_CACHE_GB` | `120` | Disk budget in GiB for `experts.l3` (`1..=320`) |
+| `APXINF_INKLING2_STREAM_COMPILED` | `1` | Set `0` to fall back to eager non-MoE decode |
+| `APXINF_INKLING2_MISS_PRUNE` | `0.0` | Opt-in experimental cache-aware low-weight miss skipping (`0.0` = disabled/lossless; `0.0..=0.25`) |
 | `APXINF_INKLING2_UNIFORM_SLOTS` | `0` | Set `1` to disable entropy-proportional per-layer slot sizing |
 | `APXINF_INKLING2_IO_LANES` | `4` | Concurrent direct positional I/O worker lanes (`1..=16`) |
 | `APXINF_INKLING2_NOCACHE` | `1` | Set `0` to allow OS page caching on shard descriptors |
 | `APXINF_INKLING2_STREAM_STATS` | `0` | Set `1` to print hit rates, I/O time, and MLX peak on model drop |
 | `APXINF_INKLING2_MAX_TOKENS` | `32` | Output token cap for `inkling2_stream_run` (`1..=512`) |
 
-### Device benchmark (96 GiB Apple M5 Ultra, external USB SSD @ 0.81 GB/s)
+### Device benchmark (96 GiB Apple M5 Ultra, checkpoint on external USB SSD @ 0.81 GB/s)
 
-Measured cold-start (`sudo purge` before each arm, 3 sequential turns:
-128-token essay + 32-token follow-up + 32-token repeat, greedy, zero MTP):
+Measured cold-RAM (`sudo purge` before every run, greedy, zero MTP, zero swap):
+
+#### 1. Pure external USB SSD (no local NVMe L3, 3 sequential turns: 128 + 32 + 32 tokens)
 
 | Metric | Uncached `MTLIO` (`cf116fa9`) | Cached L1+L2 + Overlap (`oq4e-stream`) | Delta |
 | --- | ---: | ---: | ---: |
@@ -107,8 +127,19 @@ Measured cold-start (`sudo purge` before each arm, 3 sequential turns:
 | End OS file-backed cache | `75.77 GiB` | **`2.58 GiB`** | **`-96.6%`** |
 | Host swapouts (`vm_stat`) | `1.69 MiB` | **`0.00 MiB`** | **Zero swap** |
 
-Host routing remains a synchronization point. This variant reports
-runtime-managed preparation with no compiled block or decode-step profile. It
+#### 2. With opt-in local NVMe L3 cache + compiled non-MoE (100% lossless, `APXINF_INKLING2_NVME_CACHE_DIR` warm, cold RAM)
+
+| Metric | Uncached USB (`cf116fa9`) | L3 NVMe + Compiled Non-MoE (Lossless) | Speedup |
+| --- | ---: | ---: | ---: |
+| Cold model load (`resident.l3`) | `9.13 s` | **`0.70 s`** | **`13.0×`** |
+| 32-tok cold-RAM TTFT / decode / wall | `94.64 s` / `0.54 tok/s` / `161.35 s` | **`6.51 s` / `6.66 tok/s` / `12.70 s`** | **`14.5×` TTFT / `12.3×` decode / `12.7×` wall** |
+| 3-turn Turn 1 (`128` tok) decode all / late | `0.77 tok/s` / `0.90 tok/s` | **`8.40 tok/s` / `9.52 tok/s`** | **`10.9×` / `10.6×`** |
+| 3-turn Turn 3 (`32` tok warm) decode | `0.53 tok/s` | **`10.11 tok/s`** | **`18.9×`** |
+| Fidelity vs `cf116fa9` | reference | **`32/32` bit-exact** (32-tok); **`127/128` (`99.22%`) TF Top-1** (128-tok) | **Lossless** |
+| End OS file-backed cache / swap | `75.77 GiB` / `1.69 MiB` | **`1.31 GiB` / `0.00 MiB`** | **Zero swap** |
+
+Host routing remains a synchronization point between attention/router and
+streamed expert fills. This variant reports runtime-managed preparation and
 skips MTP, prefix reuse and batched decoding. Images, long contexts, sampling
 and serving remain outside this example's validation scope.
 

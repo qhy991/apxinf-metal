@@ -106,6 +106,14 @@ struct SharedConstants {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StreamRouteKey {
+    layer_idx: usize,
+    n_blocks: usize,
+    has_messages: bool,
+    fused_gate: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PreKey {
     layer_idx: usize,
     exact: bool,
@@ -345,6 +353,8 @@ pub struct MetalInkling2 {
     cache: ModelCache,
     pre_compiled: RefCell<HashMap<PreKey, Compiled>>,
     post_compiled: RefCell<HashMap<PostKey, Compiled>>,
+    stream_route_compiled: RefCell<HashMap<StreamRouteKey, Compiled>>,
+    stream_tail_compiled: RefCell<HashMap<usize, Compiled>>,
     lhs_cache: RefCell<HashMap<(usize, usize), Array>>,
     draft: Option<DSparkDraft>,
     draft_state: Option<DraftState>,
@@ -439,12 +449,7 @@ fn softcapped_swiglu_eager(gate: &Array, up: &Array, gcap: &Array, ucap: &Array)
     g_cap.mul(&g.sigmoid()?)?.mul(&u_cap)?.cast(dtype)
 }
 
-fn static_conv_eager(
-    x: &Array,
-    w: &Array,
-    state: &Array,
-    scale: f32,
-) -> Result<(Array, Array)> {
+fn static_conv_eager(x: &Array, w: &Array, state: &Array, scale: f32) -> Result<(Array, Array)> {
     let stream = x.stream();
     let xf = x.cast(MlxDType::F32)?;
     let k = *w.shape().last().unwrap();
@@ -456,7 +461,9 @@ fn static_conv_eager(
         .reshape(&[1, 1, w.shape()[0]])?
         .mul(&xp.slice_axis(1, 0, length)?)?;
     for j in 1..k {
-        let tap = w32.slice_axis(1, j, j + 1)?.reshape(&[1, 1, w.shape()[0]])?;
+        let tap = w32
+            .slice_axis(1, j, j + 1)?
+            .reshape(&[1, 1, w.shape()[0]])?;
         acc = acc.add(&tap.mul(&xp.slice_axis(1, j, j + length)?)?)?;
     }
     let s = Array::scalar(stream, scale, MlxDType::F32)?;
@@ -492,7 +499,9 @@ fn dynamic_conv_eager(
         let win = xp
             .slice_axis(1, start, start + length)?
             .reshape(&[b, length, heads, hd])?;
-        let sw_lag = sw32.slice_axis(0, lag, lag + 1)?.reshape(&[1, 1, heads, hd])?;
+        let sw_lag = sw32
+            .slice_axis(0, lag, lag + 1)?
+            .reshape(&[1, 1, heads, hd])?;
         let d_lag = dyn5
             .slice_axis(4, lag, lag + 1)?
             .reshape(&[b, length, heads, 1])?;
@@ -527,7 +536,9 @@ fn mix_messages(
     let use16 = w16.is_some() && !prefill && (rows == 1 || exact);
 
     let z = if prefill && length > COMPILED_MAX_TOKENS {
-        kernels.glue.prefill_mix_head_opt(x, message, 1e-6, dedup_x)?
+        kernels
+            .glue
+            .prefill_mix_head_opt(x, message, 1e-6, dedup_x)?
     } else if rows == 1 || exact {
         kernels.glue.prefill_mix_head(x, message, 1e-6)?
     } else {
@@ -671,9 +682,13 @@ fn layer_pre_compiled_body(
                 _ => unreachable!(),
             };
             let stacked = mixed3.reshape(&[3 * b, length, hidden])?;
-            let normed = kernels
-                .glue
-                .rms_norm_fused(&stacked, Some(attn_norm), layer.rms_eps, dtype, None)?;
+            let normed = kernels.glue.rms_norm_fused(
+                &stacked,
+                Some(attn_norm),
+                layer.rms_eps,
+                dtype,
+                None,
+            )?;
             xq = normed.slice_axis(0, 0, b)?;
             xk = Some(normed.slice_axis(0, b, 2 * b)?);
             xv = Some(normed.slice_axis(0, 2 * b, 3 * b)?);
@@ -694,23 +709,29 @@ fn layer_pre_compiled_body(
             xq = kernels
                 .glue
                 .rms_norm_fused(&mq, Some(q_norm), layer.rms_eps, dtype, None)?;
-            xk = Some(
-                kernels
-                    .glue
-                    .rms_norm_fused(&mk, Some(k_norm), layer.rms_eps, dtype, None)?,
-            );
-            xv = Some(
-                kernels
-                    .glue
-                    .rms_norm_fused(&mv, Some(v_norm), layer.rms_eps, dtype, None)?,
-            );
+            xk =
+                Some(
+                    kernels
+                        .glue
+                        .rms_norm_fused(&mk, Some(k_norm), layer.rms_eps, dtype, None)?,
+                );
+            xv =
+                Some(
+                    kernels
+                        .glue
+                        .rms_norm_fused(&mv, Some(v_norm), layer.rms_eps, dtype, None)?,
+                );
         }
     } else {
         match &layer.attn_layout {
             AttnLayoutWeights::Sliding { attn_norm, .. } => {
-                xq = kernels
-                    .glue
-                    .rms_norm_fused(&xq, Some(attn_norm), layer.rms_eps, dtype, None)?;
+                xq = kernels.glue.rms_norm_fused(
+                    &xq,
+                    Some(attn_norm),
+                    layer.rms_eps,
+                    dtype,
+                    None,
+                )?;
             }
             AttnLayoutWeights::Full {
                 q_norm,
@@ -806,14 +827,17 @@ fn layer_pre_compiled_body(
                     } else {
                         let proj = if w_bf16.dtype() == MlxDType::BF16 && b == 1 {
                             let x2 = xs.reshape(&[3 * length, hidden])?;
-                            kernels
-                                .gemv
-                                .wide_gemv(w_bf16, &x2)?
-                                .reshape(&[3, length, w_bf16.shape()[0]])?
+                            kernels.gemv.wide_gemv(w_bf16, &x2)?.reshape(&[
+                                3,
+                                length,
+                                w_bf16.shape()[0],
+                            ])?
                         } else if exact && length > 1 {
                             let mut cols = Vec::with_capacity(length);
                             for t in 0..length {
-                                cols.push(in_proj.apply(&xs.slice_axis(1, t, t + 1)?.contiguous()?)?);
+                                cols.push(
+                                    in_proj.apply(&xs.slice_axis(1, t, t + 1)?.contiguous()?)?,
+                                );
                             }
                             let refs: Vec<&Array> = cols.iter().collect();
                             Array::concat(&refs, 1)?
@@ -1001,9 +1025,9 @@ fn layer_post_compiled_body(
     let gated = if fused_gate {
         out.clone()
     } else {
-        let flat = out
-            .transpose(&[0, 2, 1, 3])?
-            .reshape(&[b, length, layer.n_heads * layer.head_dim])?;
+        let flat =
+            out.transpose(&[0, 2, 1, 3])?
+                .reshape(&[b, length, layer.n_heads * layer.head_dim])?;
         flat.cast(MlxDType::F32)?
             .mul(&gate.cast(MlxDType::F32)?.sigmoid()?)?
             .cast(gate.dtype())?
@@ -1042,9 +1066,7 @@ fn layer_post_compiled_body(
     if let Some(msgs) = messages {
         let ctrl = layer.loop_ctrl.as_ref().unwrap();
         let x_in = y.reshape(&[1, b, length, hidden])?;
-        let msg_in = msgs
-            .slice_axis(2, 3, 4)?
-            .reshape(&[1, b, length, hidden])?;
+        let msg_in = msgs.slice_axis(2, 3, 4)?.reshape(&[1, b, length, hidden])?;
         y = mix_messages(
             &x_in,
             &msg_in,
@@ -1217,11 +1239,7 @@ fn layer_post_compiled_body(
             &z,
             &weights,
             &inds,
-            if nv2 {
-                w2.global_scale.as_ref()
-            } else {
-                None
-            },
+            if nv2 { w2.global_scale.as_ref() } else { None },
             if nv2 { Some(&consts.nvfp4_inv) } else { None },
         )?
         .reshape(&[b, length, hidden])?;
@@ -1255,6 +1273,135 @@ fn layer_post_compiled_body(
     } else {
         Ok(vec![out_h, x2_win, x3_win])
     }
+}
+
+/// Compiled post-attention-to-router subgraph for single-token streamed decode (`L=1`).
+/// Produces `[flat, inds, weights, residual, x2_1, x2_2, x2_3]` with zero host sync.
+#[allow(clippy::too_many_arguments)]
+fn layer_stream_route_compiled_body(
+    layer: &LayerWeights,
+    kernels: &Inkling2Kernels,
+    out: &Array,
+    gate: &Array,
+    h: &Array,
+    mlp_blocks: &[Array],
+    s2: &[Array; 3],
+    messages: Option<&Array>,
+    fused_gate: bool,
+) -> Result<Vec<Array>> {
+    let dtype = h.dtype();
+    let (b, length, hidden) = (h.shape()[0], h.shape()[1], h.shape()[2]);
+
+    let gated = if fused_gate {
+        out.clone()
+    } else {
+        let flat =
+            out.transpose(&[0, 2, 1, 3])?
+                .reshape(&[b, length, layer.n_heads * layer.head_dim])?;
+        flat.cast(MlxDType::F32)?
+            .mul(&gate.cast(MlxDType::F32)?.sigmoid()?)?
+            .cast(gate.dtype())?
+    };
+    let a = layer.o_proj.apply_exact(&gated, false, &kernels.gemv)?;
+
+    let (residual, x2_win) = kernels.glue.conv_fused_ex(
+        &a,
+        &layer.attn_conv,
+        s2,
+        layer.conv_scale,
+        None,
+        0,
+        ConvFusedEpilogue::ResidualStart {
+            h,
+            boundary: layer.is_boundary,
+        },
+        0,
+        false,
+    )?;
+    let r_n = residual.fast_rms_norm_unweighted(1e-6)?;
+
+    let mut y = kernels
+        .banded
+        .attn_res_mix(
+            mlp_blocks,
+            &r_n,
+            &layer.mlp_input_query,
+            layer.attn_res_scale,
+            true,
+        )?
+        .slice_axis(2, 0, 1)?
+        .reshape(&[b, length, hidden])?;
+    if let Some(msgs) = messages {
+        let ctrl = layer.loop_ctrl.as_ref().unwrap();
+        let x_in = y.reshape(&[1, b, length, hidden])?;
+        let msg_in = msgs.slice_axis(2, 3, 4)?.reshape(&[1, b, length, hidden])?;
+        y = mix_messages(
+            &x_in,
+            &msg_in,
+            &ctrl.down_mlp_f32,
+            &ctrl.gf_mlp_f32,
+            ctrl.mlp_bf16.as_ref(),
+            false,
+            false,
+            false,
+            None,
+            kernels,
+        )?
+        .reshape(&[b, length, hidden])?;
+    }
+    let xm = kernels
+        .glue
+        .rms_norm_fused(&y, Some(&layer.mlp_norm), layer.rms_eps, dtype, None)?;
+    let flat = xm.reshape(&[b * length, hidden])?;
+    let rwt = layer.router_weight.transpose(&[1, 0])?;
+    let router_logits = flat.cast(MlxDType::F32)?.matmul(&rwt)?;
+    let (inds, weights) = kernels.moe.route_topk(
+        &router_logits,
+        &layer.router_bias,
+        layer.top_k,
+        layer.route_scale,
+    )?;
+
+    Ok(vec![
+        flat,
+        inds,
+        weights,
+        residual,
+        x2_win.slice_axis(1, 1, 2)?,
+        x2_win.slice_axis(1, 2, 3)?,
+        x2_win.slice_axis(1, 3, 4)?,
+    ])
+}
+
+/// Compiled post-MoE `mlp_conv` + residual epilogue for single-token streamed decode (`L=1`).
+fn layer_stream_tail_compiled_body(
+    layer: &LayerWeights,
+    kernels: &Inkling2Kernels,
+    m: &Array,
+    residual: &Array,
+    s3: &[Array; 3],
+) -> Result<Vec<Array>> {
+    let dtype = m.dtype();
+    let (out_h, x3_win) = kernels.glue.conv_fused_ex(
+        m,
+        &layer.mlp_conv,
+        s3,
+        layer.conv_scale,
+        None,
+        0,
+        ConvFusedEpilogue::ResidualOut {
+            res: residual,
+            out_dtype: dtype,
+        },
+        0,
+        false,
+    )?;
+    Ok(vec![
+        out_h,
+        x3_win.slice_axis(1, 1, 2)?,
+        x3_win.slice_axis(1, 2, 3)?,
+        x3_win.slice_axis(1, 3, 4)?,
+    ])
 }
 
 impl MetalInkling2 {
@@ -1322,19 +1469,21 @@ impl MetalInkling2 {
             &window_per_layer,
             quant_global_q8,
         );
-        let core_start = config.text_config.loop_config.as_ref().map(|lc| lc.core_start);
+        let core_start = config
+            .text_config
+            .loop_config
+            .as_ref()
+            .map(|lc| lc.core_start);
 
         let draft = if streamed {
             None
         } else {
             DSparkDraft::load_if_present(&stream, dir, &config, &weights)?
         };
-        let disable_mtp = std::env::var_os("APXINF_INKLING2_DISABLE_MTP")
-            .is_some_and(|v| v == "1");
+        let disable_mtp = std::env::var_os("APXINF_INKLING2_DISABLE_MTP").is_some_and(|v| v == "1");
         let mtp_enabled = draft.is_some() && !disable_mtp;
 
-        let adaptive = std::env::var_os("APXINF_INKLING2_ADAPTIVE")
-            .map_or(true, |v| v != "0");
+        let adaptive = std::env::var_os("APXINF_INKLING2_ADAPTIVE").map_or(true, |v| v != "0");
         let adaptive_row_ms = std::env::var("APXINF_INKLING2_ADAPTIVE_ROW_MS")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
@@ -1356,7 +1505,7 @@ impl MetalInkling2 {
         // contexts do not fall off `use_rows_in_tg` and re-read KV cache.
         let gqa = (config.text_config.num_attention_heads
             / config.text_config.num_key_value_heads.max(1))
-            .max(1);
+        .max(1);
         let default_wide_max = (1024 / (32 * gqa))
             .saturating_sub(1)
             .clamp(1, VERIFY_MAX_ROWS - 1);
@@ -1388,7 +1537,9 @@ impl MetalInkling2 {
         }
 
         // Warm screen_argmax Metal pipelines for active verify shapes at load time.
-        if let (Some(screen), Some(w_bf16)) = (&weights.verify_screen, weights.lm_head.dense_weight()) {
+        if let (Some(screen), Some(w_bf16)) =
+            (&weights.verify_screen, weights.lm_head.dense_weight())
+        {
             let h_dim = w_bf16.shape()[1];
             for &rows in &warm_rows {
                 let z = Array::zeros(&stream, &[rows, h_dim], w_bf16.dtype())?;
@@ -1416,6 +1567,8 @@ impl MetalInkling2 {
             cache,
             pre_compiled: RefCell::new(HashMap::new()),
             post_compiled: RefCell::new(HashMap::new()),
+            stream_route_compiled: RefCell::new(HashMap::new()),
+            stream_tail_compiled: RefCell::new(HashMap::new()),
             lhs_cache: RefCell::new(HashMap::new()),
             draft,
             draft_state: None,
@@ -1530,11 +1683,13 @@ impl MetalInkling2 {
 
         let messages = if let Some((b_blocks, b_part)) = bank {
             let lmq = layer.loop_message_query.as_ref().unwrap();
-            Some(
-                self.kernels
-                    .banded
-                    .attn_res_mix(b_blocks, b_part, lmq, layer.attn_res_scale, true)?,
-            )
+            Some(self.kernels.banded.attn_res_mix(
+                b_blocks,
+                b_part,
+                lmq,
+                layer.attn_res_scale,
+                true,
+            )?)
         } else {
             None
         };
@@ -1613,7 +1768,10 @@ impl MetalInkling2 {
                 visit_cache.kv.update_and_fetch_q8(&kq, &ks, &vq, &vs)?;
             let base = keys_q8.shape()[2] - length;
             let n_first = base + 1;
-            if exact && n_first >= XATTN_MIN_KEYS && 32 * (layer.n_heads / layer.n_kv) * length <= 1024 {
+            if exact
+                && n_first >= XATTN_MIN_KEYS
+                && 32 * (layer.n_heads / layer.n_kv) * length <= 1024
+            {
                 let o = self.kernels.banded.verify_attention_exact_q8(
                     &q,
                     &keys_q8,
@@ -1630,11 +1788,23 @@ impl MetalInkling2 {
                 )?;
                 (o, true)
             } else {
-                let keys = self.kernels.banded.kv_dequantize_q8(&keys_q8, &k_sc, q.dtype())?;
-                let values = self.kernels.banded.kv_dequantize_q8(&vals_q8, &v_sc, q.dtype())?;
+                let keys = self
+                    .kernels
+                    .banded
+                    .kv_dequantize_q8(&keys_q8, &k_sc, q.dtype())?;
+                let values = self
+                    .kernels
+                    .banded
+                    .kv_dequantize_q8(&vals_q8, &v_sc, q.dtype())?;
                 if !exact && length == 1 {
                     let o = self.kernels.banded.decode_attention(
-                        &q, &keys, &values, &rel, &sink, layer.attn_scale, layer.window,
+                        &q,
+                        &keys,
+                        &values,
+                        &rel,
+                        &sink,
+                        layer.attn_scale,
+                        layer.window,
                     )?;
                     (o, false)
                 } else {
@@ -1647,7 +1817,10 @@ impl MetalInkling2 {
                             let ks = keys.slice_axis(2, base + t, base + t + 1)?;
                             let vp = values.slice_axis(2, 0, base + 1)?;
                             let vs = values.slice_axis(2, base + t, base + t + 1)?;
-                            (Array::concat(&[&kp, &ks], 2)?, Array::concat(&[&vp, &vs], 2)?)
+                            (
+                                Array::concat(&[&kp, &ks], 2)?,
+                                Array::concat(&[&vp, &vs], 2)?,
+                            )
                         } else {
                             let s_t = base + t + 1;
                             (keys.slice_axis(2, 0, s_t)?, values.slice_axis(2, 0, s_t)?)
@@ -1655,7 +1828,13 @@ impl MetalInkling2 {
                         let rt = rel.slice_axis(1, t, t + 1)?;
                         let st = sink.slice_axis(1, t, t + 1)?;
                         outs.push(self.kernels.banded.decode_attention(
-                            &qt, &kt, &vt, &rt, &st, layer.attn_scale, layer.window,
+                            &qt,
+                            &kt,
+                            &vt,
+                            &rt,
+                            &st,
+                            layer.attn_scale,
+                            layer.window,
                         )?);
                     }
                     let refs: Vec<&Array> = outs.iter().collect();
@@ -1665,25 +1844,7 @@ impl MetalInkling2 {
         } else {
             let (keys, values) = visit_cache.kv.update_and_fetch(&k, &v)?;
             if !exact && length == 1 {
-            let o = self.kernels.banded.decode_attention(
-                &q,
-                &keys,
-                &values,
-                &rel,
-                &sink,
-                layer.attn_scale,
-                layer.window,
-            )?;
-            (o, false)
-        } else {
-            let base = keys.shape()[2] - length;
-            let n_first = if layer.window > 0 {
-                (base + 1).min(layer.window)
-            } else {
-                base + 1
-            };
-            if n_first >= XATTN_MIN_KEYS {
-                let o = self.kernels.banded.verify_attention_exact_tree(
+                let o = self.kernels.banded.decode_attention(
                     &q,
                     &keys,
                     &values,
@@ -1691,44 +1852,65 @@ impl MetalInkling2 {
                     &sink,
                     layer.attn_scale,
                     layer.window,
-                    base,
-                    XATTN_BLOCKS,
-                    true,
-                    Some(&gate),
-                    !layer.sliding,
-                    tree_alts,
                 )?;
-                (o, true)
+                (o, false)
             } else {
-                let mut outs = Vec::with_capacity(length);
-                let k_main = length.saturating_sub(tree_alts);
-                for t in 0..length {
-                    let qt = q.slice_axis(2, t, t + 1)?;
-                    let (kt, vt) = if tree_alts > 0 && t >= k_main {
-                        let kp = keys.slice_axis(2, 0, base + 1)?;
-                        let ks = keys.slice_axis(2, base + t, base + t + 1)?;
-                        let vp = values.slice_axis(2, 0, base + 1)?;
-                        let vs = values.slice_axis(2, base + t, base + t + 1)?;
-                        (Array::concat(&[&kp, &ks], 2)?, Array::concat(&[&vp, &vs], 2)?)
-                    } else {
-                        let s_t = base + t + 1;
-                        (keys.slice_axis(2, 0, s_t)?, values.slice_axis(2, 0, s_t)?)
-                    };
-                    let rt = rel.slice_axis(1, t, t + 1)?;
-                    let st = sink.slice_axis(1, t, t + 1)?;
-                    outs.push(self.kernels.banded.decode_attention(
-                        &qt,
-                        &kt,
-                        &vt,
-                        &rt,
-                        &st,
+                let base = keys.shape()[2] - length;
+                let n_first = if layer.window > 0 {
+                    (base + 1).min(layer.window)
+                } else {
+                    base + 1
+                };
+                if n_first >= XATTN_MIN_KEYS {
+                    let o = self.kernels.banded.verify_attention_exact_tree(
+                        &q,
+                        &keys,
+                        &values,
+                        &rel,
+                        &sink,
                         layer.attn_scale,
                         layer.window,
-                    )?);
+                        base,
+                        XATTN_BLOCKS,
+                        true,
+                        Some(&gate),
+                        !layer.sliding,
+                        tree_alts,
+                    )?;
+                    (o, true)
+                } else {
+                    let mut outs = Vec::with_capacity(length);
+                    let k_main = length.saturating_sub(tree_alts);
+                    for t in 0..length {
+                        let qt = q.slice_axis(2, t, t + 1)?;
+                        let (kt, vt) = if tree_alts > 0 && t >= k_main {
+                            let kp = keys.slice_axis(2, 0, base + 1)?;
+                            let ks = keys.slice_axis(2, base + t, base + t + 1)?;
+                            let vp = values.slice_axis(2, 0, base + 1)?;
+                            let vs = values.slice_axis(2, base + t, base + t + 1)?;
+                            (
+                                Array::concat(&[&kp, &ks], 2)?,
+                                Array::concat(&[&vp, &vs], 2)?,
+                            )
+                        } else {
+                            let s_t = base + t + 1;
+                            (keys.slice_axis(2, 0, s_t)?, values.slice_axis(2, 0, s_t)?)
+                        };
+                        let rt = rel.slice_axis(1, t, t + 1)?;
+                        let st = sink.slice_axis(1, t, t + 1)?;
+                        outs.push(self.kernels.banded.decode_attention(
+                            &qt,
+                            &kt,
+                            &vt,
+                            &rt,
+                            &st,
+                            layer.attn_scale,
+                            layer.window,
+                        )?);
+                    }
+                    let refs: Vec<&Array> = outs.iter().collect();
+                    (Array::concat(&refs, 2)?, false)
                 }
-                let refs: Vec<&Array> = outs.iter().collect();
-                (Array::concat(&refs, 2)?, false)
-            }
             }
         };
 
@@ -1744,7 +1926,11 @@ impl MetalInkling2 {
             n_blocks: blocks.len(),
             has_messages: messages.is_some(),
             fused_gate,
-            expert_dedup: if exact && length >= slot_m4_min_rows() { self.expert_dedup } else { 0 },
+            expert_dedup: if exact && length >= slot_m4_min_rows() {
+                self.expert_dedup
+            } else {
+                0
+            },
             tree_alts,
             batch_ind: false,
         };
@@ -1782,22 +1968,8 @@ impl MetalInkling2 {
                     let blks = &inp[9..9 + n_blk];
                     let msg_in = if has_msg { Some(&inp[9 + n_blk]) } else { None };
                     layer_post_compiled_body(
-                        &layer_c,
-                        &consts_c,
-                        &kernels_c,
-                        out_in,
-                        gate_in,
-                        h_in,
-                        blks,
-                        &s2_in,
-                        &s3_in,
-                        msg_in,
-                        exact,
-                        fused_gate,
-                        &lhs13,
-                        &lhs2,
-                        dedup_gpu,
-                        tree_alts,
+                        &layer_c, &consts_c, &kernels_c, out_in, gate_in, h_in, blks, &s2_in,
+                        &s3_in, msg_in, exact, fused_gate, &lhs13, &lhs2, dedup_gpu, tree_alts,
                         false,
                     )
                 })?;
@@ -1808,16 +1980,10 @@ impl MetalInkling2 {
 
         let out_h = post_outs[0].clone();
         if !exact && length == 1 {
-            visit_cache.conv[0] = ConvSlotState::Rows([
-                pre_outs.remove(7),
-                pre_outs.remove(7),
-                pre_outs.remove(7),
-            ]);
-            visit_cache.conv[1] = ConvSlotState::Rows([
-                pre_outs.remove(7),
-                pre_outs.remove(7),
-                pre_outs.remove(7),
-            ]);
+            visit_cache.conv[0] =
+                ConvSlotState::Rows([pre_outs.remove(7), pre_outs.remove(7), pre_outs.remove(7)]);
+            visit_cache.conv[1] =
+                ConvSlotState::Rows([pre_outs.remove(7), pre_outs.remove(7), pre_outs.remove(7)]);
             visit_cache.conv[2] = ConvSlotState::Rows([
                 post_outs[1].clone(),
                 post_outs[2].clone(),
@@ -1847,6 +2013,285 @@ impl MetalInkling2 {
         Ok(out_h)
     }
 
+    /// Compiled single-token decode visit for streamed experts (`oq4e-stream`).
+    /// Compiles `_pre`, `_post_route` (o_proj + conv + AttnRes + norm + router),
+    /// and `_post_tail` (mlp_conv + residual) while bridging only the MoE stage
+    /// through `StreamedExperts::run_moe` with fused SwiGLU and combine kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer_streamed_compiled(
+        &self,
+        layer: &Rc<LayerWeights>,
+        h: &Array,
+        blocks: &mut Vec<Array>,
+        visit_cache: &mut VisitCache,
+        bank: Option<(&[Array], &Array)>,
+        tau: Option<&Array>,
+    ) -> Result<Array> {
+        let stream = self.stream();
+        let (b, length, hidden) = (h.shape()[0], h.shape()[1], h.shape()[2]);
+        let s0 = visit_cache.conv[0].as_rows(stream, layer.dkv)?;
+        let s1 = visit_cache.conv[1].as_rows(stream, layer.dkv)?;
+        let s2 = visit_cache.conv[2].as_rows(stream, hidden)?;
+        let s3 = visit_cache.conv[3].as_rows(stream, hidden)?;
+
+        let messages = if let Some((b_blocks, b_part)) = bank {
+            let lmq = layer.loop_message_query.as_ref().unwrap();
+            Some(self.kernels.banded.attn_res_mix(
+                b_blocks,
+                b_part,
+                lmq,
+                layer.attn_res_scale,
+                true,
+            )?)
+        } else {
+            None
+        };
+
+        // 1. Compiled `_pre` (shared with resident path).
+        let pre_key = PreKey {
+            layer_idx: layer.layer_idx,
+            exact: false,
+            seq_len: length,
+            n_blocks: blocks.len(),
+            has_messages: messages.is_some(),
+            has_tau: tau.is_some(),
+            tree_alts: 0,
+            batch_ind: false,
+        };
+        let mut pre_inputs = Vec::with_capacity(9 + blocks.len());
+        pre_inputs.push(h.clone());
+        pre_inputs.extend(s0.iter().cloned());
+        pre_inputs.extend(s1.iter().cloned());
+        pre_inputs.extend(blocks.iter().cloned());
+        if let Some(t) = tau {
+            pre_inputs.push(t.clone());
+        }
+        if let Some(m) = &messages {
+            pre_inputs.push(m.clone());
+        }
+        let mut pre_outs = {
+            let mut map = self.pre_compiled.borrow_mut();
+            let compiled = if let Some(c) = map.get(&pre_key) {
+                c
+            } else {
+                let layer_c = layer.clone();
+                let consts_c = self.consts.clone();
+                let kernels_c = self.kernels.clone();
+                let n_blk = pre_key.n_blocks;
+                let has_tau = pre_key.has_tau;
+                let has_msg = pre_key.has_messages;
+                let c = Compiled::new(stream, 13, move |inp| {
+                    let h_in = &inp[0];
+                    let ks_in = [inp[1].clone(), inp[2].clone(), inp[3].clone()];
+                    let vs_in = [inp[4].clone(), inp[5].clone(), inp[6].clone()];
+                    let blks = &inp[7..7 + n_blk];
+                    let mut idx = 7 + n_blk;
+                    let tau_in = if has_tau {
+                        let t = &inp[idx];
+                        idx += 1;
+                        Some(t)
+                    } else {
+                        None
+                    };
+                    let msg_in = if has_msg { Some(&inp[idx]) } else { None };
+                    layer_pre_compiled_body(
+                        &layer_c, &consts_c, &kernels_c, h_in, blks, &ks_in, &vs_in, tau_in,
+                        msg_in, false, 0, false,
+                    )
+                })?;
+                map.entry(pre_key).or_insert(c)
+            };
+            compiled.call(&pre_inputs)?
+        };
+
+        let q = pre_outs[0].clone();
+        let k = pre_outs[1].clone();
+        let v = pre_outs[2].clone();
+        let rel = pre_outs[3].clone();
+        let gate = pre_outs[4].clone();
+        let sink = pre_outs[5].clone();
+        let h_n = pre_outs[6].clone();
+
+        // 2. Eager KV cache update + fused decode attention.
+        let (keys, values) = visit_cache.kv.update_and_fetch(&k, &v)?;
+        let attn_out = self.kernels.banded.decode_attention(
+            &q,
+            &keys,
+            &values,
+            &rel,
+            &sink,
+            layer.attn_scale,
+            layer.window,
+        )?;
+        if layer.is_boundary {
+            blocks.push(h_n);
+        }
+
+        // 3. Compiled `_post_route` (attn gate -> o_proj -> attn_conv -> AttnRes -> router).
+        let route_key = StreamRouteKey {
+            layer_idx: layer.layer_idx,
+            n_blocks: blocks.len(),
+            has_messages: messages.is_some(),
+            fused_gate: false,
+        };
+        let mut route_inputs = Vec::with_capacity(7 + blocks.len());
+        route_inputs.push(attn_out);
+        route_inputs.push(gate);
+        route_inputs.push(h.clone());
+        route_inputs.extend(s2.iter().cloned());
+        route_inputs.extend(blocks.iter().cloned());
+        if let Some(m) = &messages {
+            route_inputs.push(m.clone());
+        }
+        let route_outs = {
+            let mut map = self.stream_route_compiled.borrow_mut();
+            let compiled = if let Some(c) = map.get(&route_key) {
+                c
+            } else {
+                let layer_c = layer.clone();
+                let kernels_c = self.kernels.clone();
+                let n_blk = route_key.n_blocks;
+                let has_msg = route_key.has_messages;
+                let c = Compiled::new(stream, 7, move |inp| {
+                    let out_in = &inp[0];
+                    let gate_in = &inp[1];
+                    let h_in = &inp[2];
+                    let s2_in = [inp[3].clone(), inp[4].clone(), inp[5].clone()];
+                    let blks = &inp[6..6 + n_blk];
+                    let msg_in = if has_msg { Some(&inp[6 + n_blk]) } else { None };
+                    layer_stream_route_compiled_body(
+                        &layer_c, &kernels_c, out_in, gate_in, h_in, blks, &s2_in, msg_in, false,
+                    )
+                })?;
+                map.entry(route_key).or_insert(c)
+            };
+            compiled.call(&route_inputs)?
+        };
+
+        let flat = &route_outs[0];
+        let inds = &route_outs[1];
+        let weights = &route_outs[2];
+        let residual = &route_outs[3];
+
+        // 4. Streamed MoE with fused softcapped SwiGLU + fused combine.
+        let LayerExperts::Streamed(experts) = &layer.experts else {
+            return Err(Error::Contract(
+                "run_layer_streamed_compiled requires streamed experts",
+            ));
+        };
+        let eval_moe_subset = |w13: &crate::metal_inkling2::weights::ExpertProjWeight,
+                               w2: &crate::metal_inkling2::weights::ExpertProjWeight,
+                               xe: &Array,
+                               slot_idx: &Array,
+                               expert_idx: &Array,
+                               sorted: bool,
+                               _is_pf: bool|
+         -> Result<Array> {
+            let y13 = w13.gather_qmm(xe, None, slot_idx, sorted)?;
+            let nv13 = w13.mode == QuantMode::Nvfp4;
+            let act = self.kernels.moe.moe_swiglu_scaled(
+                &y13,
+                expert_idx,
+                if nv13 {
+                    w13.global_scale.as_ref()
+                } else {
+                    None
+                },
+                if nv13 {
+                    Some(&self.consts.nvfp4_inv)
+                } else {
+                    None
+                },
+                &self.consts.gcap,
+                &self.consts.ucap,
+            )?;
+            w2.gather_qmm(&act, None, slot_idx, sorted)
+        };
+        let moe_out = experts.run_moe(stream, flat, inds, weights, false, eval_moe_subset)?;
+        let (eff_inds, eff_weights) = moe_out
+            .effective_route
+            .as_ref()
+            .map(|(i, w)| (i, w))
+            .unwrap_or((inds, weights));
+        let m_flat = if let Some(inv) = &moe_out.inv {
+            let s2_opt = if let Some(gs) = &moe_out.w2_global_scale {
+                let flat_i = eff_inds.reshape(&[eff_inds.numel()])?;
+                let gathered = gs.take(&flat_i, 0)?.reshape(eff_inds.shape())?;
+                Some(gathered.mul(&self.consts.nvfp4_inv)?)
+            } else {
+                None
+            };
+            self.kernels
+                .moe
+                .moe_combine_sorted(&moe_out.z, inv, eff_weights, s2_opt.as_ref())?
+        } else {
+            let nv2 = moe_out.w2_global_scale.is_some();
+            self.kernels.moe.moe_combine_rows(
+                &moe_out.z,
+                eff_weights,
+                eff_inds,
+                moe_out.w2_global_scale.as_ref(),
+                if nv2 {
+                    Some(&self.consts.nvfp4_inv)
+                } else {
+                    None
+                },
+            )?
+        };
+        let m = m_flat.reshape(&[b, length, hidden])?;
+
+        // 5. Compiled `_post_tail` (fused mlp_conv + residual finish).
+        let tail_inputs = [
+            m,
+            residual.clone(),
+            s3[0].clone(),
+            s3[1].clone(),
+            s3[2].clone(),
+        ];
+        let tail_outs = {
+            let mut map = self.stream_tail_compiled.borrow_mut();
+            let compiled = if let Some(c) = map.get(&layer.layer_idx) {
+                c
+            } else {
+                let layer_c = layer.clone();
+                let kernels_c = self.kernels.clone();
+                let c = Compiled::new(stream, 4, move |inp| {
+                    let s3_in = [inp[2].clone(), inp[3].clone(), inp[4].clone()];
+                    layer_stream_tail_compiled_body(&layer_c, &kernels_c, &inp[0], &inp[1], &s3_in)
+                })?;
+                map.entry(layer.layer_idx).or_insert(c)
+            };
+            compiled.call(&tail_inputs)?
+        };
+
+        let out_h = tail_outs[0].clone();
+        // Launch GPU evaluation of this layer's MoE + tail immediately so Metal
+        // runs concurrently while the host prepares the next layer's compiled graph.
+        stream.async_eval(&[
+            out_h.clone(),
+            tail_outs[1].clone(),
+            tail_outs[2].clone(),
+            tail_outs[3].clone(),
+        ])?;
+
+        visit_cache.conv[0] =
+            ConvSlotState::Rows([pre_outs.remove(7), pre_outs.remove(7), pre_outs.remove(7)]);
+        visit_cache.conv[1] =
+            ConvSlotState::Rows([pre_outs.remove(7), pre_outs.remove(7), pre_outs.remove(7)]);
+        visit_cache.conv[2] = ConvSlotState::Rows([
+            route_outs[4].clone(),
+            route_outs[5].clone(),
+            route_outs[6].clone(),
+        ]);
+        visit_cache.conv[3] = ConvSlotState::Rows([
+            tail_outs[1].clone(),
+            tail_outs[2].clone(),
+            tail_outs[3].clone(),
+        ]);
+        visit_cache.verify_windows = None;
+        Ok(out_h)
+    }
+
     /// Eager prefill/general forward for a single layer visit (`L > 1` chunked prefill or unallocated KV).
     #[allow(clippy::too_many_arguments)]
     fn run_layer_eager(
@@ -1871,11 +2316,13 @@ impl MetalInkling2 {
 
         let messages = if let Some((b_blocks, b_part)) = bank {
             let lmq = layer.loop_message_query.as_ref().unwrap();
-            Some(
-                self.kernels
-                    .banded
-                    .attn_res_mix(b_blocks, b_part, lmq, layer.attn_res_scale, true)?,
-            )
+            Some(self.kernels.banded.attn_res_mix(
+                b_blocks,
+                b_part,
+                lmq,
+                layer.attn_res_scale,
+                true,
+            )?)
         } else {
             None
         };
@@ -1892,10 +2339,10 @@ impl MetalInkling2 {
             (h.clone(), None, None, None)
         } else {
             let q_w = layer.attn_input_query.as_ref().unwrap();
-            let mixed = self
-                .kernels
-                .banded
-                .attn_res_mix(blocks, &h_n, q_w, layer.attn_res_scale, true)?;
+            let mixed =
+                self.kernels
+                    .banded
+                    .attn_res_mix(blocks, &h_n, q_w, layer.attn_res_scale, true)?;
             if layer.sliding {
                 let x0 = mixed.slice_axis(2, 0, 1)?.reshape(&[b, length, hidden])?;
                 (x0, None, None, Some(mixed))
@@ -1984,9 +2431,13 @@ impl MetalInkling2 {
                 AttnLayoutWeights::Sliding { attn_norm, .. } => {
                     if messages.is_none() {
                         xq = if pf {
-                            self.kernels
-                                .glue
-                                .rms_norm_fused(&xq, Some(attn_norm), layer.rms_eps, dtype, None)?
+                            self.kernels.glue.rms_norm_fused(
+                                &xq,
+                                Some(attn_norm),
+                                layer.rms_eps,
+                                dtype,
+                                None,
+                            )?
                         } else {
                             xq.fast_rms_norm(&attn_norm.cast(xq.dtype())?, layer.rms_eps)?
                                 .cast(dtype)?
@@ -2195,18 +2646,20 @@ impl MetalInkling2 {
         let k4 = k.reshape(&[b, length, layer.n_kv, layer.head_dim])?;
         let r4 = r.reshape(&[b, length, layer.n_heads, layer.d_rel])?;
         let (q_c, k_c, r_c, v_n) = if pf {
-            let qc = self
-                .kernels
-                .glue
-                .l2_clip_fused(&q4, &layer.q_scale, &self.consts.qk_clip, tau)?;
-            let kc = self
-                .kernels
-                .glue
-                .l2_clip_fused(&k4, &self.consts.one_f32, &self.consts.qk_clip, None)?;
-            let rc = self
-                .kernels
-                .glue
-                .l2_clip_fused(&r4, &layer.r_scale, &self.consts.r_clip, tau)?;
+            let qc =
+                self.kernels
+                    .glue
+                    .l2_clip_fused(&q4, &layer.q_scale, &self.consts.qk_clip, tau)?;
+            let kc = self.kernels.glue.l2_clip_fused(
+                &k4,
+                &self.consts.one_f32,
+                &self.consts.qk_clip,
+                None,
+            )?;
+            let rc =
+                self.kernels
+                    .glue
+                    .l2_clip_fused(&r4, &layer.r_scale, &self.consts.r_clip, tau)?;
             let vn = self.kernels.glue.rms_norm_fused(
                 &v.reshape(&[b, length, layer.n_kv, layer.head_dim])?,
                 None,
@@ -2239,13 +2692,20 @@ impl MetalInkling2 {
             let (vq, vs) = self.kernels.banded.kv_quantize_q8(&vt)?;
             let (keys_q8, k_sc, vals_q8, v_sc) =
                 visit_cache.kv.update_and_fetch_q8(&kq, &ks, &vq, &vs)?;
-            let dk = self.kernels.banded.kv_dequantize_q8(&keys_q8, &k_sc, kt.dtype())?;
-            let dv = self.kernels.banded.kv_dequantize_q8(&vals_q8, &v_sc, vt.dtype())?;
+            let dk = self
+                .kernels
+                .banded
+                .kv_dequantize_q8(&keys_q8, &k_sc, kt.dtype())?;
+            let dv = self
+                .kernels
+                .banded
+                .kv_dequantize_q8(&vals_q8, &v_sc, vt.dtype())?;
             (dk, dv)
         } else {
-            visit_cache
-                .kv
-                .update_and_fetch(&k_c.transpose(&[0, 2, 1, 3])?, &v_n.transpose(&[0, 2, 1, 3])?)?
+            visit_cache.kv.update_and_fetch(
+                &k_c.transpose(&[0, 2, 1, 3])?,
+                &v_n.transpose(&[0, 2, 1, 3])?,
+            )?
         };
         let attn_out = self.kernels.banded.banded_sink_attention(
             &q_c.transpose(&[0, 2, 1, 3])?,
@@ -2264,9 +2724,11 @@ impl MetalInkling2 {
         let gated = if pf {
             self.kernels.glue.prefill_gate_out(&attn_out, &gate)?
         } else {
-            let flat = attn_out
-                .transpose(&[0, 2, 1, 3])?
-                .reshape(&[b, length, layer.n_heads * layer.head_dim])?;
+            let flat = attn_out.transpose(&[0, 2, 1, 3])?.reshape(&[
+                b,
+                length,
+                layer.n_heads * layer.head_dim,
+            ])?;
             flat.cast(MlxDType::F32)?
                 .mul(&gate.cast(MlxDType::F32)?.sigmoid()?)?
                 .cast(gate.dtype())?
@@ -2310,9 +2772,7 @@ impl MetalInkling2 {
         if let Some(msgs) = &messages {
             let ctrl = layer.loop_ctrl.as_ref().unwrap();
             let x_in = y.reshape(&[1, b, length, hidden])?;
-            let msg_in = msgs
-                .slice_axis(2, 3, 4)?
-                .reshape(&[1, b, length, hidden])?;
+            let msg_in = msgs.slice_axis(2, 3, 4)?.reshape(&[1, b, length, hidden])?;
             let rms_arg = if pf {
                 mlp_tail_rms = true;
                 Some((&layer.mlp_norm, None, layer.rms_eps, dtype))
@@ -2336,9 +2796,13 @@ impl MetalInkling2 {
         let xm = if mlp_tail_rms {
             y
         } else if pf {
-            self.kernels
-                .glue
-                .rms_norm_fused(&y, Some(&layer.mlp_norm), layer.rms_eps, dtype, None)?
+            self.kernels.glue.rms_norm_fused(
+                &y,
+                Some(&layer.mlp_norm),
+                layer.rms_eps,
+                dtype,
+                None,
+            )?
         } else {
             y.fast_rms_norm(&layer.mlp_norm.cast(y.dtype())?, layer.rms_eps)?
                 .cast(dtype)?
@@ -2373,7 +2837,11 @@ impl MetalInkling2 {
                     } else {
                         None
                     },
-                    if nv13 { Some(&self.consts.nvfp4_inv) } else { None },
+                    if nv13 {
+                        Some(&self.consts.nvfp4_inv)
+                    } else {
+                        None
+                    },
                     &self.consts.gcap,
                     &self.consts.ucap,
                 )?
@@ -2403,56 +2871,70 @@ impl MetalInkling2 {
         };
 
         let do_sort = inds.numel() >= 64;
-        let (z, inv, w2_global_scale) = match &layer.experts {
+        let (z, inv, w2_global_scale, effective_route) = match &layer.experts {
             LayerExperts::Resident { w13, w2 } => {
                 let (xe, idx, inv) = if do_sort {
                     let flat_idx = inds.reshape(&[inds.numel()])?;
                     let order = flat_idx.argsort(0)?;
                     let inv_order = order.argsort(0)?;
-                    let tok_idx = order
-                        .floor_divide(&Array::from_u32(stream, &[], &[layer.top_k as u32])?)?;
+                    let tok_idx = order.floor_divide(&Array::from_u32(
+                        stream,
+                        &[],
+                        &[layer.top_k as u32],
+                    )?)?;
                     let xe_s = flat
                         .take(&tok_idx, 0)?
                         .reshape(&[inds.numel(), 1, hidden])?;
                     let idx_s = flat_idx.take(&order, 0)?;
                     (xe_s, idx_s, Some(inv_order))
                 } else {
-                    (flat.reshape(&[b * length, 1, 1, hidden])?, inds.clone(), None)
+                    (
+                        flat.reshape(&[b * length, 1, 1, hidden])?,
+                        inds.clone(),
+                        None,
+                    )
                 };
                 let z = eval_moe_subset(w13, w2, &xe, &idx, &idx, do_sort, pf)?;
-                (z, inv, w2.global_scale.clone())
+                (z, inv, w2.global_scale.clone(), None)
             }
             LayerExperts::Streamed(experts) => {
-                let out = experts.run_moe(stream, &flat, &inds, pf, eval_moe_subset)?;
-                (out.z, out.inv, out.w2_global_scale)
+                let out = experts.run_moe(stream, &flat, &inds, &weights, pf, eval_moe_subset)?;
+                (out.z, out.inv, out.w2_global_scale, out.effective_route)
             }
         };
 
+        let (eff_inds, eff_weights) = effective_route
+            .as_ref()
+            .map(|(i, w)| (i, w))
+            .unwrap_or((&inds, &weights));
+        let eff_k = eff_inds.shape()[1];
         let s2_opt = if let Some(gs) = &w2_global_scale {
-            let flat_i = inds.reshape(&[inds.numel()])?;
-            let gathered = gs.take(&flat_i, 0)?.reshape(inds.shape())?;
+            let flat_i = eff_inds.reshape(&[eff_inds.numel()])?;
+            let gathered = gs.take(&flat_i, 0)?.reshape(eff_inds.shape())?;
             Some(gathered.mul(&self.consts.nvfp4_inv)?)
         } else {
             None
         };
         let m_flat = if pf && do_sort {
-            self.kernels
-                .moe
-                .moe_combine_sorted(&z, inv.as_ref().unwrap(), &weights, s2_opt.as_ref())?
+            self.kernels.moe.moe_combine_sorted(
+                &z,
+                inv.as_ref().unwrap(),
+                eff_weights,
+                s2_opt.as_ref(),
+            )?
         } else {
             let z_u = if let Some(inv_o) = inv {
-                z.take(&inv_o, 0)?
-                    .reshape(&[b * length, layer.top_k, hidden])?
+                z.take(&inv_o, 0)?.reshape(&[b * length, eff_k, hidden])?
             } else {
-                z.reshape(&[b * length, layer.top_k, hidden])?
+                z.reshape(&[b * length, eff_k, hidden])?
             };
             let w_eff = if let Some(s2_p) = s2_opt {
-                weights.mul(&s2_p)?
+                eff_weights.mul(&s2_p)?
             } else {
-                weights
+                eff_weights.clone()
             };
             z_u.cast(MlxDType::F32)?
-                .mul(&w_eff.reshape(&[b * length, layer.top_k, 1])?)?
+                .mul(&w_eff.reshape(&[b * length, eff_k, 1])?)?
                 .sum(&[1], false)?
                 .cast(dtype)?
         };
@@ -2466,7 +2948,9 @@ impl MetalInkling2 {
             static_conv_eager(&m, &layer.mlp_conv, &s3, layer.conv_scale)?
         };
         let out_h = if pf {
-            self.kernels.glue.prefill_residual_out(&residual, &m_c, dtype)?
+            self.kernels
+                .glue
+                .prefill_residual_out(&residual, &m_c, dtype)?
         } else {
             residual.add(&m_c.cast(MlxDType::F32)?)?.cast(dtype)?
         };
@@ -2508,11 +2992,10 @@ impl MetalInkling2 {
         exact_verify: bool,
         tree_alts: usize,
     ) -> Result<(Array, Vec<Array>)> {
-        let mut h = self
-            .weights
-            .embed
-            .embed(tokens)?
-            .fast_rms_norm(&self.weights.embed_norm, self.config.text_config.rms_norm_eps)?;
+        let mut h = self.weights.embed.embed(tokens)?.fast_rms_norm(
+            &self.weights.embed_norm,
+            self.config.text_config.rms_norm_eps,
+        )?;
         let length = h.shape()[1];
         // Compiled resident blocks cannot capture host routing or file I/O.
         let compiled = !self.is_streamed() && self.cache.visits[0].kv.is_allocated();
@@ -2525,6 +3008,13 @@ impl MetalInkling2 {
         };
         let last_visit = self.schedule.len() - 1;
         let num_visits = self.schedule.len();
+        let use_streamed_compiled = self.is_streamed()
+            && self.cache.visits[0].kv.is_allocated()
+            && !exact_verify
+            && length == 1
+            && std::env::var("APXINF_INKLING2_STREAM_COMPILED")
+                .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true);
         // Cache full-attention `log_tau` once per step (shared by all 8 full visits).
         let step_tau: Option<Array> = if self.config.text_config.log_scaling_n_floor > 0 {
             Some(log_tau(
@@ -2599,8 +3089,24 @@ impl MetalInkling2 {
                     false,
                     0,
                 )
+            } else if use_streamed_compiled {
+                self.run_layer_streamed_compiled(
+                    &layer,
+                    &h,
+                    &mut blocks,
+                    &mut visit_cache,
+                    bank_ref,
+                    layer_tau,
+                )
             } else {
-                self.run_layer_eager(&layer, &h, &mut blocks, &mut visit_cache, bank_ref, layer_tau)
+                self.run_layer_eager(
+                    &layer,
+                    &h,
+                    &mut blocks,
+                    &mut visit_cache,
+                    bank_ref,
+                    layer_tau,
+                )
             };
             self.cache.visits[visit] = visit_cache;
             h = res?;
@@ -2618,11 +3124,20 @@ impl MetalInkling2 {
         let x = self
             .kernels
             .banded
-            .attn_res_mix(&blocks, &h_n, &self.weights.final_input_query, final_scale, true)?
+            .attn_res_mix(
+                &blocks,
+                &h_n,
+                &self.weights.final_input_query,
+                final_scale,
+                true,
+            )?
             .slice_axis(2, 0, 1)?
             .reshape(h.shape())?;
         let out = x
-            .fast_rms_norm(&self.weights.norm.cast(x.dtype())?, self.config.text_config.rms_norm_eps)?
+            .fast_rms_norm(
+                &self.weights.norm.cast(x.dtype())?,
+                self.config.text_config.rms_norm_eps,
+            )?
             .cast(h.dtype())?;
         if tap_visits.contains(&num_visits) {
             captured.insert(num_visits, out.clone());
@@ -2730,7 +3245,9 @@ impl MetalInkling2 {
         emit.push(bonus);
 
         if !self.cache.mtp_partial_rollback(a, k)? {
-            return Err(Error::Other("MTP verify rollback found no conv windows".into()));
+            return Err(Error::Other(
+                "MTP verify rollback found no conv windows".into(),
+            ));
         }
         let kept_rows = rows.slice_axis(1, 0, a + 1)?;
         if let (Some(draft), Some(dstate)) = (&self.draft, &mut self.draft_state) {
@@ -2908,12 +3425,9 @@ impl MetalInkling2 {
                 0.0
             };
 
-            let xm = Array::random_normal(
-                &[r, h_dim],
-                MlxDType::F32,
-                &Array::random_key(&stream, 42)?,
-            )?
-            .cast(MlxDType::BF16)?;
+            let xm =
+                Array::random_normal(&[r, h_dim], MlxDType::F32, &Array::random_key(&stream, 42)?)?
+                    .cast(MlxDType::BF16)?;
             xm.eval()?;
             let mut layer_routed = Vec::with_capacity(self.schedule.len());
             for &(lidx, _) in &self.schedule {
@@ -2943,10 +3457,7 @@ impl MetalInkling2 {
                         let nv13 = w13.mode == QuantMode::Nvfp4;
                         let nv2 = w2.mode == QuantMode::Nvfp4;
                         let (gs13, c13) = if nv13 {
-                            (
-                                w13.global_scale.as_ref(),
-                                Some(&self.consts.nvfp4_inv),
-                            )
+                            (w13.global_scale.as_ref(), Some(&self.consts.nvfp4_inv))
                         } else {
                             (None, None)
                         };
@@ -3099,10 +3610,14 @@ impl MetalInkling2 {
                 top_p,
                 seed,
             } => {
-                let toks = self
-                    .kernels
-                    .gemv
-                    .sample_gumbel_rows(&l2, seed, pos, temperature, top_k, top_p)?;
+                let toks = self.kernels.gemv.sample_gumbel_rows(
+                    &l2,
+                    seed,
+                    pos,
+                    temperature,
+                    top_k,
+                    top_p,
+                )?;
                 Ok(toks[0] as u32)
             }
         }
@@ -3218,7 +3733,9 @@ impl MetalInkling2 {
     ) -> Result<(Vec<u32>, u32, MtpCycleStats, Option<PrefetchedDraft>)> {
         let k = proposals.len();
         if k == 0 || k >= VERIFY_MAX_ROWS {
-            return Err(Error::Contract("verify cycle needs 1..VERIFY_MAX_ROWS proposals"));
+            return Err(Error::Contract(
+                "verify cycle needs 1..VERIFY_MAX_ROWS proposals",
+            ));
         }
         let t0 = Instant::now();
         let stream = self.stream().clone();
@@ -3313,7 +3830,9 @@ impl MetalInkling2 {
                 emit.push(bonus);
 
                 if !self.cache.mtp_partial_rollback(a, k)? {
-                    return Err(Error::Other("MTP verify rollback found no conv windows".into()));
+                    return Err(Error::Other(
+                        "MTP verify rollback found no conv windows".into(),
+                    ));
                 }
                 if let (Some(draft), Some(dstate)) = (&self.draft, &mut self.draft_state) {
                     let kept_rows = rows.slice_axis(1, 0, a + 1)?;
@@ -3417,7 +3936,9 @@ impl MetalInkling2 {
                     return Err(Error::Other("MTP tree alt commit failed".into()));
                 }
             } else if !self.cache.mtp_partial_rollback(a, total_drafts)? {
-                return Err(Error::Other("MTP verify rollback found no conv windows".into()));
+                return Err(Error::Other(
+                    "MTP verify rollback found no conv windows".into(),
+                ));
             }
             if let (Some(draft), Some(dstate)) = (&self.draft, &mut self.draft_state) {
                 let kept_rows = if alt_hit {
@@ -3543,7 +4064,9 @@ impl MetalInkling2 {
                 return Err(Error::Other("MTP tree alt commit failed".into()));
             }
         } else if !self.cache.mtp_partial_rollback(a, total_drafts)? {
-            return Err(Error::Other("MTP verify rollback found no conv windows".into()));
+            return Err(Error::Other(
+                "MTP verify rollback found no conv windows".into(),
+            ));
         }
 
         let prefetched = if fell_back || alt_hit {
@@ -3625,7 +4148,8 @@ impl MetalInkling2 {
         self.reset();
         let n_prompt = token_ids.len();
         let stream = self.stream().clone();
-        self.cache.reserve_capacity(&stream, n_prompt + 256, MlxDType::BF16)?;
+        self.cache
+            .reserve_capacity(&stream, n_prompt + 256, MlxDType::BF16)?;
 
         let mut i = 0usize;
         while i + PREFILL_STEP < n_prompt {
@@ -3676,7 +4200,11 @@ impl MetalInkling2 {
         if run_mtp {
             let (ring_slots, tap_ids, depth) = {
                 let d = self.draft.as_ref().unwrap();
-                (d.ring_slots, d.target_layer_ids.clone(), self.mtp_depth.min(d.depth))
+                (
+                    d.ring_slots,
+                    d.target_layer_ids.clone(),
+                    self.mtp_depth.min(d.depth),
+                )
             };
             let keep_from = n_prompt.saturating_sub(ring_slots);
             self.draft_state = Some(self.draft.as_ref().unwrap().new_state(&stream, keep_from)?);
@@ -3958,7 +4486,11 @@ impl MetalInkling2 {
         if run_mtp {
             let (ring_slots, tap_ids, depth) = {
                 let d = self.draft.as_ref().unwrap();
-                (d.ring_slots, d.target_layer_ids.clone(), self.mtp_depth.min(d.depth))
+                (
+                    d.ring_slots,
+                    d.target_layer_ids.clone(),
+                    self.mtp_depth.min(d.depth),
+                )
             };
             let keep_from = n_prompt.saturating_sub(ring_slots);
             self.draft_state = Some(self.draft.as_ref().unwrap().new_state(&stream, keep_from)?);
@@ -4117,9 +4649,10 @@ impl MetalInkling2 {
     /// capture exact 48x4 short-conv states at prefill boundaries so restoring
     /// a cached prefix reproduces both KV and short-conv states exactly.
     fn prefix_cache_enabled(&self) -> bool {
-        !self.is_streamed() && std::env::var("APXINF_INKLING2_PREFIX_CACHE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+        !self.is_streamed()
+            && std::env::var("APXINF_INKLING2_PREFIX_CACHE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
     }
 
     /// Record an evaluated short-conv checkpoint at exact token offset `pos`.
@@ -4347,8 +4880,7 @@ impl<'a> Inkling2MtpSequence<'a> {
         } else {
             None
         };
-        let chain_steps = if self.sampling.is_gpu_chainable()
-            && (self.model.adaptive || !is_greedy)
+        let chain_steps = if self.sampling.is_gpu_chainable() && (self.model.adaptive || !is_greedy)
         {
             self.model.draft_chain_steps.min(self.stats.depth)
         } else {
@@ -4417,9 +4949,13 @@ impl TokenSequence for Inkling2MtpSequence<'_> {
                  tpc={:?} screen_fallbacks={} median_cycle_ms={:?} failed={}",
                 self.emitted,
                 stats.cycles.len(),
-                stats.tokens_per_cycle().map(|v| (v * 1000.0).round() / 1000.0),
+                stats
+                    .tokens_per_cycle()
+                    .map(|v| (v * 1000.0).round() / 1000.0),
                 stats.screen_fallbacks,
-                stats.median_cycle_ms().map(|v| (v * 1000.0).round() / 1000.0),
+                stats
+                    .median_cycle_ms()
+                    .map(|v| (v * 1000.0).round() / 1000.0),
                 self.failed,
             );
             if self.model.ngram > 0 {
@@ -4450,7 +4986,11 @@ impl Drop for Inkling2MtpSequence<'_> {
 }
 
 impl LlmTrait for MetalInkling2 {
-    fn load(_config: ModelConfig, _weights: HashMap<String, Tensor>, _device: Device) -> Result<Self>
+    fn load(
+        _config: ModelConfig,
+        _weights: HashMap<String, Tensor>,
+        _device: Device,
+    ) -> Result<Self>
     where
         Self: Sized,
     {
@@ -4521,7 +5061,7 @@ impl LlmTrait for MetalInkling2 {
                 self.cache.reset();
             }
             self.conv_checkpoints.clear();
-        self.prompt_swa_snapshot = None;
+            self.prompt_swa_snapshot = None;
             0
         };
         self.last_prefix_reuse = reuse;
@@ -4531,7 +5071,8 @@ impl LlmTrait for MetalInkling2 {
             .planned_tokens
             .unwrap_or(n_prompt + 256)
             .max(n_prompt + 16);
-        self.cache.reserve_capacity(&stream, reserve, MlxDType::BF16)?;
+        self.cache
+            .reserve_capacity(&stream, reserve, MlxDType::BF16)?;
 
         let capture_mtp = self.mtp_enabled && self.draft.is_some();
         let (keep_from, tap_ids) = if capture_mtp {
@@ -4773,7 +5314,6 @@ impl LlmTrait for MetalInkling2 {
     }
 }
 
-
 /// Independent per-request cache state for P2 continuous batching (`B = 2..8`
 /// concurrent ragged-length requests sharing Dense BF16, LM-Head, and cross-request
 /// deduplicated `slot_m4` MoE expert loads).
@@ -4808,7 +5348,8 @@ impl MetalInkling2 {
             .map(|v| v.eq_ignore_ascii_case("q8") || v == "8")
             .unwrap_or(false);
         let n_kv_per_layer: Vec<usize> = self.weights.layers.iter().map(|l| l.n_kv).collect();
-        let head_dim_per_layer: Vec<usize> = self.weights.layers.iter().map(|l| l.head_dim).collect();
+        let head_dim_per_layer: Vec<usize> =
+            self.weights.layers.iter().map(|l| l.head_dim).collect();
         let window_per_layer: Vec<usize> = self
             .weights
             .layers
@@ -4836,10 +5377,14 @@ impl MetalInkling2 {
         max_new_tokens: usize,
     ) -> Result<u32> {
         if self.is_streamed() {
-            return Err(Error::Contract("oq4e-stream requires a single text request"));
+            return Err(Error::Contract(
+                "oq4e-stream requires a single text request",
+            ));
         }
         if prompt_ids.is_empty() {
-            return Err(Error::Contract("prefill_batch_slot requires non-empty prompt"));
+            return Err(Error::Contract(
+                "prefill_batch_slot requires non-empty prompt",
+            ));
         }
         let stream = self.stream().clone();
         std::mem::swap(&mut self.cache, &mut slot.cache);
@@ -4891,7 +5436,9 @@ impl MetalInkling2 {
         tokens: &[u32],
     ) -> Result<Vec<u32>> {
         if self.is_streamed() {
-            return Err(Error::Contract("oq4e-stream requires a single text request"));
+            return Err(Error::Contract(
+                "oq4e-stream requires a single text request",
+            ));
         }
         let batch = slots.len();
         if batch == 0 || batch != tokens.len() || batch > VERIFY_MAX_ROWS {
@@ -4901,11 +5448,10 @@ impl MetalInkling2 {
         }
         let stream = self.stream().clone();
         let tok_arr = Array::from_u32(&stream, &[1, batch], tokens)?;
-        let mut h = self
-            .weights
-            .embed
-            .embed(&tok_arr)?
-            .fast_rms_norm(&self.weights.embed_norm, self.config.text_config.rms_norm_eps)?;
+        let mut h = self.weights.embed.embed(&tok_arr)?.fast_rms_norm(
+            &self.weights.embed_norm,
+            self.config.text_config.rms_norm_eps,
+        )?;
         let hidden_dim = h.shape()[2];
 
         let offsets: Vec<usize> = slots.iter().map(|s| s.cache.offset()).collect();
@@ -4959,10 +5505,26 @@ impl MetalInkling2 {
             };
 
             // Stack per-request 3-row ShortConv states into [B, C] for fused single-launch conv.
-            let mut s0_rows: [Vec<Array>; 3] = [Vec::with_capacity(batch), Vec::with_capacity(batch), Vec::with_capacity(batch)];
-            let mut s1_rows: [Vec<Array>; 3] = [Vec::with_capacity(batch), Vec::with_capacity(batch), Vec::with_capacity(batch)];
-            let mut s2_rows: [Vec<Array>; 3] = [Vec::with_capacity(batch), Vec::with_capacity(batch), Vec::with_capacity(batch)];
-            let mut s3_rows: [Vec<Array>; 3] = [Vec::with_capacity(batch), Vec::with_capacity(batch), Vec::with_capacity(batch)];
+            let mut s0_rows: [Vec<Array>; 3] = [
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+            ];
+            let mut s1_rows: [Vec<Array>; 3] = [
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+            ];
+            let mut s2_rows: [Vec<Array>; 3] = [
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+            ];
+            let mut s3_rows: [Vec<Array>; 3] = [
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+                Vec::with_capacity(batch),
+            ];
             for slot in slots.iter() {
                 let vc = &slot.cache.visits[visit];
                 let r0 = vc.conv[0].as_rows(&stream, layer.dkv)?;
@@ -5087,15 +5649,33 @@ impl MetalInkling2 {
                     let (vq, vs) = self.kernels.banded.kv_quantize_q8(&vb)?;
                     let (keys_q8, k_sc, vals_q8, v_sc) =
                         vc.kv.update_and_fetch_q8(&kq, &ks, &vq, &vs)?;
-                    let keys = self.kernels.banded.kv_dequantize_q8(&keys_q8, &k_sc, qb.dtype())?;
-                    let values = self.kernels.banded.kv_dequantize_q8(&vals_q8, &v_sc, qb.dtype())?;
+                    let keys = self
+                        .kernels
+                        .banded
+                        .kv_dequantize_q8(&keys_q8, &k_sc, qb.dtype())?;
+                    let values =
+                        self.kernels
+                            .banded
+                            .kv_dequantize_q8(&vals_q8, &v_sc, qb.dtype())?;
                     self.kernels.banded.decode_attention(
-                        &qb, &keys, &values, &rb, &sb, layer.attn_scale, layer.window,
+                        &qb,
+                        &keys,
+                        &values,
+                        &rb,
+                        &sb,
+                        layer.attn_scale,
+                        layer.window,
                     )?
                 } else {
                     let (keys, values) = vc.kv.update_and_fetch(&kb, &vb)?;
                     self.kernels.banded.decode_attention(
-                        &qb, &keys, &values, &rb, &sb, layer.attn_scale, layer.window,
+                        &qb,
+                        &keys,
+                        &values,
+                        &rb,
+                        &sb,
+                        layer.attn_scale,
+                        layer.window,
                     )?
                 };
                 attn_parts.push(ob);
@@ -5119,7 +5699,11 @@ impl MetalInkling2 {
                 n_blocks: blocks.len(),
                 has_messages: messages.is_some(),
                 fused_gate: false,
-                expert_dedup: if batch >= slot_m4_min_rows() { self.expert_dedup } else { 0 },
+                expert_dedup: if batch >= slot_m4_min_rows() {
+                    self.expert_dedup
+                } else {
+                    0
+                },
                 tree_alts: 0,
                 batch_ind: true,
             };
@@ -5155,8 +5739,8 @@ impl MetalInkling2 {
                         let blks = &inp[9..9 + n_blk];
                         let msg_in = if has_msg { Some(&inp[9 + n_blk]) } else { None };
                         layer_post_compiled_body(
-                            &layer_c, &consts_c, &kernels_c, out_in, gate_in, h_in, blks,
-                            &s2_in, &s3_in, msg_in, true, false, &lhs13, &lhs2, dedup_gpu, 0, true,
+                            &layer_c, &consts_c, &kernels_c, out_in, gate_in, h_in, blks, &s2_in,
+                            &s3_in, msg_in, true, false, &lhs13, &lhs2, dedup_gpu, 0, true,
                         )
                     })?;
                     map.entry(post_key).or_insert(c)

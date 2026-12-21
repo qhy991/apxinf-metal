@@ -329,3 +329,68 @@ int apx_mlx_direct_files_read(void *files, const ApxMlxDirectRead *reads,
     }
     return 0;
 }
+
+typedef struct {
+    int fd;
+    size_t capacity;
+} ApxMlxDirectWriter;
+
+int apx_mlx_direct_writer_open(const char *path, size_t capacity_bytes, void **out) {
+    if (!path || !capacity_bytes || !out)
+        return apx_mlx_io_fail("invalid direct writer arguments");
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) return apx_mlx_io_fail(strerror(errno));
+    if (fcntl(fd, F_NOCACHE, 1) == -1) {
+        int err = errno;
+        close(fd);
+        return apx_mlx_io_fail(strerror(err));
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        return apx_mlx_io_fail(strerror(err));
+    }
+    if ((size_t)st.st_size != capacity_bytes) {
+        if (ftruncate(fd, (off_t)capacity_bytes) != 0) {
+            int err = errno;
+            close(fd);
+            return apx_mlx_io_fail(strerror(err));
+        }
+    }
+    ApxMlxDirectWriter *w = calloc(1, sizeof(*w));
+    if (!w) {
+        close(fd);
+        return apx_mlx_io_fail("out of memory allocating direct writer");
+    }
+    w->fd = fd;
+    w->capacity = capacity_bytes;
+    *out = w;
+    return 0;
+}
+
+void apx_mlx_direct_writer_free(void *writer) {
+    if (!writer) return;
+    ApxMlxDirectWriter *w = (ApxMlxDirectWriter *)writer;
+    if (w->fd >= 0) close(w->fd);
+    free(w);
+}
+
+int apx_mlx_direct_writer_pwrite(void *writer, size_t offset, const uint8_t *src, size_t bytes) {
+    if (!writer || !src || !bytes)
+        return apx_mlx_io_fail("invalid direct write arguments");
+    ApxMlxDirectWriter *w = (ApxMlxDirectWriter *)writer;
+    if (offset > w->capacity || bytes > w->capacity - offset)
+        return apx_mlx_io_fail("direct write exceeds file capacity");
+    size_t done = 0;
+    while (done < bytes) {
+        ssize_t n = pwrite(w->fd, src + done, bytes - done, (off_t)(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return apx_mlx_io_fail(strerror(errno));
+        }
+        if (n == 0) return apx_mlx_io_fail("short direct write");
+        done += (size_t)n;
+    }
+    return 0;
+}

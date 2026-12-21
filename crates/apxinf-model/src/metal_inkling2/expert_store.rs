@@ -21,6 +21,7 @@
 //!    disk misses into strictly disjoint victim slots.
 
 mod checkpoint;
+mod l3_nvme;
 mod slots;
 
 use super::{config::QuantSpec, weights::ExpertProjWeight, Config};
@@ -31,6 +32,7 @@ use apxinf_mlx::{
 };
 pub(super) use checkpoint::validate_config;
 use checkpoint::{Layer, Layout};
+use l3_nvme::{checkpoint_fingerprint, load_or_cache_resident, L3NvmeCache};
 use slots::{allocate_layer_capacities, ExpertSlots, Fill, Phase, RouteSlot};
 use std::{
     cell::{Cell, RefCell},
@@ -44,10 +46,18 @@ const EXPERTS: usize = 384;
 const TOP_K: usize = 8;
 const NUM_LAYERS: usize = 48;
 const DEFAULT_IO_LANES: usize = 4;
-/// Safety headroom reserved below Metal's `recommendedMaxWorkingSetSize` for
-/// KV cache, activations, MLX allocator cache limit, and Metal residency margin
-/// (avoids the ~70 GiB Metal residency scheduling cliff on 96 GiB Apple Silicon).
+const DEFAULT_L3_NVME_CACHE_GB: usize = 128;
+/// Safety headroom reserved below Metal's `recommendedMaxWorkingSetSize` when
+/// L2 host-RAM cache is also active (pure external SSD mode).
 const DEFAULT_L1_HEADROOM_BYTES: usize = 14_500 * 1024 * 1024;
+/// Tighter L1 headroom when L3 NVMe replaces L2 host RAM (`L2 = 0`), allowing
+/// ~77 L1 slots/layer (~69.5 GiB MLX peak, safely below the ~71.2 GiB cliff).
+const L3_L1_HEADROOM_BYTES: usize = 9_500 * 1024 * 1024;
+/// Minimum experts kept per decode layer when opt-in `APXINF_INKLING2_MISS_PRUNE`
+/// skips low-weight cold misses.
+const MISS_PRUNE_MIN_KEEP: usize = 4;
+/// Minimum fraction of original routing weight mass preserved when pruning misses.
+const MISS_PRUNE_MIN_WEIGHT_FRAC: f32 = 0.65;
 /// Safety headroom reserved below physical RAM (`84%` cap minus this margin)
 /// when sizing the optional exclusive host-RAM L2 victim cache.
 const DEFAULT_L2_OS_MARGIN_BYTES: usize = 2_500 * 1024 * 1024;
@@ -89,12 +99,14 @@ struct StreamStatsInner {
     decode_l1_hits: Cell<u64>,
     decode_l2_hits: Cell<u64>,
     decode_disk_misses: Cell<u64>,
+    decode_pruned_misses: Cell<u64>,
     decode_overlaps: Cell<u64>,
     prefill_fills: Cell<u64>,
     prefill_overflow_reads: Cell<u64>,
     io_ns: Cell<u64>,
     route_sync_ns: Cell<u64>,
     gpu_build_ns: Cell<u64>,
+    l3: Option<Rc<L3NvmeCache>>,
     report_on_drop: bool,
 }
 
@@ -118,8 +130,28 @@ impl Drop for StreamStatsInner {
             0.0
         };
         let mem = apxinf_mlx::memory_stats().ok();
+        let l3_summary = if let Some(l3) = &self.l3 {
+            let (h, m, w, d) = l3.stats_snapshot();
+            format!(
+                " l3_nvme={}/{} (hits={}/{} writes={} dropped={})",
+                l3.populated_slots(),
+                l3.max_slots(),
+                h,
+                h + m,
+                w,
+                d
+            )
+        } else {
+            String::new()
+        };
+        let pruned = self.decode_pruned_misses.get();
+        let pruned_str = if pruned > 0 {
+            format!(" pruned_misses={pruned}")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "inkling2-stream stats: l1_slots={} ({:.2} GiB) l2_slots={} ({:.2} GiB) lanes={} decode_ram_hits={}/{} ({:.1}%, l1={:.1}%, l2={}) disk_misses={} overlaps={} prefill_fills={} prefill_overflow={} io={:.2}s route_sync={:.2}s gpu_build={:.2}s mlx_peak={:.2}GiB",
+            "inkling2-stream stats: l1_slots={} ({:.2} GiB) l2_slots={} ({:.2} GiB) lanes={} decode_ram_hits={}/{} ({:.1}%, l1={:.1}%, l2={}) disk_misses={}{} overlaps={} prefill_fills={} prefill_overflow={} io={:.2}s route_sync={:.2}s gpu_build={:.2}s mlx_peak={:.2}GiB{}",
             self.l1_total_slots,
             self.l1_pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             self.l2_total_slots,
@@ -131,6 +163,7 @@ impl Drop for StreamStatsInner {
             l1_pct,
             l2,
             disk,
+            pruned_str,
             self.decode_overlaps.get(),
             self.prefill_fills.get(),
             self.prefill_overflow_reads.get(),
@@ -138,6 +171,7 @@ impl Drop for StreamStatsInner {
             self.route_sync_ns.get() as f64 / 1e9,
             self.gpu_build_ns.get() as f64 / 1e9,
             mem.map_or(0.0, |m| m.peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+            l3_summary,
         );
     }
 }
@@ -289,11 +323,17 @@ pub(super) struct StreamedMoeOutput {
     pub z: Array,
     pub inv: Option<Array>,
     pub w2_global_scale: Option<Array>,
+    /// Optional pruned/renormalized `(inds, weights)` when opt-in
+    /// `APXINF_INKLING2_MISS_PRUNE` skips low-weight cold misses.
+    pub effective_route: Option<(Array, Array)>,
 }
 
 pub(super) struct StreamedExperts {
+    layer_idx: usize,
     files: Rc<DirectFiles>,
+    l3: Option<Rc<L3NvmeCache>>,
     io_lanes: usize,
+    miss_prune_threshold: f32,
     layer: Layer,
     global: Option<(Array, Array)>,
     cache: Option<RefCell<LayerSlotCache>>,
@@ -308,13 +348,29 @@ fn auto_l1_avg_slots(
     num_layers: usize,
     expert_bytes_per_layer: usize,
 ) -> usize {
+    auto_l1_avg_slots_with_headroom(
+        working_set_bytes,
+        resident_bytes,
+        num_layers,
+        expert_bytes_per_layer,
+        DEFAULT_L1_HEADROOM_BYTES,
+    )
+}
+
+fn auto_l1_avg_slots_with_headroom(
+    working_set_bytes: usize,
+    resident_bytes: usize,
+    num_layers: usize,
+    expert_bytes_per_layer: usize,
+    headroom_bytes: usize,
+) -> usize {
     let slot_cost = match num_layers.checked_mul(expert_bytes_per_layer) {
         Some(v) if v > 0 => v,
         _ => return 0,
     };
     let available = working_set_bytes
         .saturating_sub(resident_bytes)
-        .saturating_sub(DEFAULT_L1_HEADROOM_BYTES);
+        .saturating_sub(headroom_bytes);
     let slots = (available / slot_cost).min(EXPERTS);
     if slots < TOP_K {
         0
@@ -439,10 +495,94 @@ fn env_flag(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
 }
 
+fn resolve_miss_prune_threshold() -> Result<f32> {
+    let Ok(raw) = std::env::var("APXINF_INKLING2_MISS_PRUNE") else {
+        return Ok(0.0);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0.0);
+    }
+    let val = trimmed
+        .parse::<f32>()
+        .map_err(|_| Error::Other(format!("invalid APXINF_INKLING2_MISS_PRUNE `{trimmed}`")))?;
+    if !val.is_finite() || !(0.0..=0.25).contains(&val) {
+        return Err(Error::Contract(
+            "APXINF_INKLING2_MISS_PRUNE must be within 0.0..=0.25",
+        ));
+    }
+    Ok(val)
+}
+
+/// Drop only cold disk-miss experts whose normalized routing weight is below
+/// `threshold`, while always keeping all resident hits, at least `MISS_PRUNE_MIN_KEEP`
+/// experts, and at least `MISS_PRUNE_MIN_WEIGHT_FRAC` of total routing weight.
+/// Returns `None` when nothing is pruned; otherwise returns `(kept_ids, renorm_weights, pruned_count)`.
+fn prune_low_weight_misses(
+    ids: &[u32],
+    weights: &[f32],
+    is_ram_hit: impl Fn(usize) -> bool,
+    threshold: f32,
+) -> Option<(Vec<u32>, Vec<f32>, usize)> {
+    if threshold <= 0.0 || ids.len() != weights.len() || ids.len() <= MISS_PRUNE_MIN_KEEP {
+        return None;
+    }
+    let total_w: f32 = weights.iter().copied().sum();
+    if !(total_w > 0.0) || !total_w.is_finite() {
+        return None;
+    }
+
+    // Collect candidate disk-miss indices with relative weight below threshold,
+    // sorted lightest-first so we always prune the least significant experts first.
+    let mut prunable: Vec<(usize, f32)> = ids
+        .iter()
+        .zip(weights.iter())
+        .enumerate()
+        .filter(|&(_, (&id, &w))| !is_ram_hit(id as usize) && (w / total_w) < threshold)
+        .map(|(i, (_, &w))| (i, w))
+        .collect();
+    if prunable.is_empty() {
+        return None;
+    }
+    prunable.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let mut dropped = vec![false; ids.len()];
+    let mut kept_count = ids.len();
+    let mut kept_w = total_w;
+    let mut pruned_count = 0usize;
+    for (idx, w) in prunable {
+        if kept_count <= MISS_PRUNE_MIN_KEEP {
+            break;
+        }
+        let next_w = kept_w - w;
+        if next_w / total_w < MISS_PRUNE_MIN_WEIGHT_FRAC {
+            break;
+        }
+        dropped[idx] = true;
+        kept_count -= 1;
+        kept_w = next_w;
+        pruned_count += 1;
+    }
+    if pruned_count == 0 {
+        return None;
+    }
+    let scale = total_w / kept_w;
+    let mut kept_ids = Vec::with_capacity(kept_count);
+    let mut renorm_w = Vec::with_capacity(kept_count);
+    for i in 0..ids.len() {
+        if !dropped[i] {
+            kept_ids.push(ids[i]);
+            renorm_w.push(weights[i] * scale);
+        }
+    }
+    Some((kept_ids, renorm_w, pruned_count))
+}
+
 fn resolve_slot_capacities(
     resident_bytes: usize,
     num_layers: usize,
     expert_bytes_per_layer: usize,
+    has_l3_nvme: bool,
 ) -> Result<(Vec<usize>, Vec<usize>)> {
     let avg_l1 = if let Some(requested) = parse_env_usize("APXINF_INKLING2_EXPERT_SLOTS")? {
         if requested == 0 {
@@ -456,7 +596,18 @@ fn resolve_slot_capacities(
         }
     } else {
         let ws = recommended_working_set_size().unwrap_or(0);
-        auto_l1_avg_slots(ws, resident_bytes, num_layers, expert_bytes_per_layer)
+        let headroom = if has_l3_nvme {
+            L3_L1_HEADROOM_BYTES
+        } else {
+            DEFAULT_L1_HEADROOM_BYTES
+        };
+        auto_l1_avg_slots_with_headroom(
+            ws,
+            resident_bytes,
+            num_layers,
+            expert_bytes_per_layer,
+            headroom,
+        )
     };
 
     let l1_total_bytes = avg_l1
@@ -471,6 +622,10 @@ fn resolve_slot_capacities(
             ));
         }
         requested
+    } else if has_l3_nvme {
+        // When fast local NVMe L3 (~13 GB/s) backs misses, skip L2 host-RAM
+        // victim copies/page-faults and devote the headroom to a larger Metal L1.
+        0
     } else {
         let phys = physical_memory_size().unwrap_or(0);
         auto_l2_avg_slots(
@@ -547,6 +702,7 @@ pub(super) fn load(
 ) -> Result<(HashMap<String, Array>, Vec<StreamedExperts>)> {
     let layout = Layout::scan(dir, config)?;
     let io_lanes = resolve_io_lanes()?;
+    let miss_prune_threshold = resolve_miss_prune_threshold()?;
     let nocache = match std::env::var("APXINF_INKLING2_NOCACHE") {
         Ok(v) if matches!(v.trim(), "0" | "false" | "no" | "off") => false,
         _ => true,
@@ -557,36 +713,76 @@ pub(super) fn load(
         nocache,
     )?);
 
-    // Load resident dense text tensors through F_NOCACHE direct I/O so the
-    // 6.68 GiB resident load does not leave dead file-backed pages in OS RAM.
-    let mut fixed = HashMap::with_capacity(layout.resident.len());
-    for chunk in layout.resident.chunks(64) {
-        let fields: Vec<_> = chunk
-            .iter()
-            .map(|(_, t)| {
-                let mut field = t.clone();
-                field.shape.insert(0, 1);
-                field
-            })
-            .collect();
-        let arrays = files.read_rows(&fields, &[0], io_lanes)?;
-        for ((name, t), array) in chunk.iter().zip(arrays) {
-            fixed.insert(name.clone(), array.reshape(&t.shape)?);
-        }
-    }
-
     let expert_bytes_per_layer = layout
         .layers
         .first()
         .map(|l| l.fields.iter().map(field_row_bytes).sum::<usize>())
         .unwrap_or(0);
+
+    let nvme_cache_dir = std::env::var("APXINF_INKLING2_NVME_CACHE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (mut fixed, l3) = if let Some(dir_str) = nvme_cache_dir {
+        let cache_dir = Path::new(&dir_str);
+        let cache_gb = match parse_env_usize("APXINF_INKLING2_NVME_CACHE_GB")? {
+            Some(gb) if (1..=320).contains(&gb) => gb,
+            Some(_) => {
+                return Err(Error::Contract(
+                    "APXINF_INKLING2_NVME_CACHE_GB must be within 1..=320",
+                ));
+            }
+            None => DEFAULT_L3_NVME_CACHE_GB,
+        };
+        let fp = checkpoint_fingerprint(
+            &layout.paths,
+            layout.info.resident_bytes,
+            layout.info.expert_bytes,
+            expert_bytes_per_layer,
+        )?;
+        let fixed =
+            load_or_cache_resident(stream, cache_dir, fp, &layout.resident, &files, io_lanes)?;
+        let l3 = Rc::new(L3NvmeCache::open(
+            stream,
+            cache_dir,
+            cache_gb,
+            expert_bytes_per_layer,
+            fp,
+            layout.layers.len(),
+            EXPERTS,
+        )?);
+        (fixed, Some(l3))
+    } else {
+        // Load resident dense text tensors through F_NOCACHE direct I/O so the
+        // 6.68 GiB resident load does not leave dead file-backed pages in OS RAM.
+        let mut fixed = HashMap::with_capacity(layout.resident.len());
+        for chunk in layout.resident.chunks(64) {
+            let fields: Vec<_> = chunk
+                .iter()
+                .map(|(_, t)| {
+                    let mut field = t.clone();
+                    field.shape.insert(0, 1);
+                    field
+                })
+                .collect();
+            let arrays = files.read_rows(&fields, &[0], io_lanes)?;
+            for ((name, t), array) in chunk.iter().zip(arrays) {
+                fixed.insert(name.clone(), array.reshape(&t.shape)?);
+            }
+        }
+        (fixed, None)
+    };
+
     let (l1_caps, l2_caps) = resolve_slot_capacities(
         layout.info.resident_bytes,
         layout.layers.len(),
         expert_bytes_per_layer,
+        l3.is_some(),
     )?;
     let l1_total_slots: usize = l1_caps.iter().sum();
     let l2_total_slots: usize = l2_caps.iter().sum();
+
     let stats = Rc::new(StreamStatsInner {
         l1_total_slots,
         l2_total_slots,
@@ -596,12 +792,14 @@ pub(super) fn load(
         decode_l1_hits: Cell::new(0),
         decode_l2_hits: Cell::new(0),
         decode_disk_misses: Cell::new(0),
+        decode_pruned_misses: Cell::new(0),
         decode_overlaps: Cell::new(0),
         prefill_fills: Cell::new(0),
         prefill_overflow_reads: Cell::new(0),
         io_ns: Cell::new(0),
         route_sync_ns: Cell::new(0),
         gpu_build_ns: Cell::new(0),
+        l3: l3.clone(),
         report_on_drop: env_flag("APXINF_INKLING2_STREAM_STATS"),
     });
 
@@ -645,8 +843,11 @@ pub(super) fn load(
             None
         };
         experts.push(StreamedExperts {
+            layer_idx: i,
             files: Rc::clone(&files),
+            l3: l3.clone(),
             io_lanes,
+            miss_prune_threshold,
             layer,
             global,
             cache,
@@ -748,20 +949,41 @@ impl StreamedExperts {
         let disk_misses = disk_fills.len();
         if !disk_fills.is_empty() {
             let t0 = Instant::now();
-            let mut slot_writes = Vec::with_capacity(disk_fills.len() * self.layer.fields.len());
-            for fill in &disk_fills {
-                let source_row = u32::try_from(fill.expert)
-                    .map_err(|_| Error::Contract("expert id overflow"))?;
-                for (field, pool) in self.layer.fields.iter().zip(pools.iter()) {
-                    slot_writes.push(SlotWrite {
-                        tensor: field,
-                        source_row,
-                        target: pool,
-                        target_slot: fill.slot,
-                    });
+            let mut source_fills: Vec<Fill> = Vec::with_capacity(disk_fills.len());
+            if let Some(l3) = &self.l3 {
+                let reqs: Vec<(usize, usize)> =
+                    disk_fills.iter().map(|f| (f.expert, f.slot)).collect();
+                let hit_flags = l3.fill_hits(self.layer_idx, pools, &reqs, self.io_lanes)?;
+                for (fill, hit) in disk_fills.into_iter().zip(hit_flags) {
+                    if !hit {
+                        source_fills.push(fill);
+                    }
+                }
+            } else {
+                source_fills = disk_fills;
+            }
+            if !source_fills.is_empty() {
+                let mut slot_writes =
+                    Vec::with_capacity(source_fills.len() * self.layer.fields.len());
+                for fill in &source_fills {
+                    let source_row = u32::try_from(fill.expert)
+                        .map_err(|_| Error::Contract("expert id overflow"))?;
+                    for (field, pool) in self.layer.fields.iter().zip(pools.iter()) {
+                        slot_writes.push(SlotWrite {
+                            tensor: field,
+                            source_row,
+                            target: pool,
+                            target_slot: fill.slot,
+                        });
+                    }
+                }
+                self.files.fill_slots(&slot_writes, self.io_lanes)?;
+                if let Some(l3) = &self.l3 {
+                    for fill in &source_fills {
+                        l3.enqueue_from_pools(self.layer_idx, fill.expert, pools, fill.slot)?;
+                    }
                 }
             }
-            self.files.fill_slots(&slot_writes, self.io_lanes)?;
             let elapsed = t0.elapsed().as_nanos() as u64;
             self.stats
                 .io_ns
@@ -772,12 +994,54 @@ impl StreamedExperts {
 
     fn read_temp_slot_pools(
         &self,
+        stream: &Stream,
         unique: &[u32],
     ) -> Result<(Vec<SlotArray>, ExpertProjWeight, ExpertProjWeight)> {
         let t0 = Instant::now();
-        let pools = self
-            .files
-            .read_rows_as_slots(&self.layer.fields, unique, self.io_lanes)?;
+        let pools = if let Some(l3) = &self.l3 {
+            let mut pools = Vec::with_capacity(self.layer.fields.len());
+            for field in &self.layer.fields {
+                pools.push(SlotArray::alloc(
+                    stream,
+                    unique.len(),
+                    &field.shape[1..],
+                    field.dtype,
+                )?);
+            }
+            let reqs: Vec<(usize, usize)> = unique
+                .iter()
+                .enumerate()
+                .map(|(slot, &id)| (id as usize, slot))
+                .collect();
+            let hit_flags = l3.fill_hits(self.layer_idx, &pools, &reqs, self.io_lanes)?;
+            let mut source_reqs: Vec<(u32, usize)> = Vec::new();
+            for ((&id, hit), slot) in unique.iter().zip(hit_flags).zip(0usize..) {
+                if !hit {
+                    source_reqs.push((id, slot));
+                }
+            }
+            if !source_reqs.is_empty() {
+                let mut writes = Vec::with_capacity(source_reqs.len() * self.layer.fields.len());
+                for &(id, slot) in &source_reqs {
+                    for (field, pool) in self.layer.fields.iter().zip(pools.iter()) {
+                        writes.push(SlotWrite {
+                            tensor: field,
+                            source_row: id,
+                            target: pool,
+                            target_slot: slot,
+                        });
+                    }
+                }
+                self.files.fill_slots(&writes, self.io_lanes)?;
+                for &(id, slot) in &source_reqs {
+                    l3.enqueue_from_pools(self.layer_idx, id as usize, &pools, slot)?;
+                }
+            }
+            pools
+        } else {
+            self.files
+                .read_rows_as_slots(&self.layer.fields, unique, self.io_lanes)?
+        };
         let elapsed = t0.elapsed().as_nanos() as u64;
         self.stats
             .io_ns
@@ -787,13 +1051,14 @@ impl StreamedExperts {
         Ok((pools, w13, w2))
     }
 
-    /// Execute one streamed MoE layer using two-tier exclusive resident slots,
+    /// Execute one streamed MoE layer using three-tier resident/NVMe slots,
     /// direct `F_NOCACHE` fills, and async GPU/IO hit/miss overlap.
     pub(super) fn run_moe<F>(
         &self,
         stream: &Stream,
         flat: &Array,
         indices: &Array,
+        weights: &Array,
         pf: bool,
         mut eval_subset: F,
     ) -> Result<StreamedMoeOutput>
@@ -808,8 +1073,13 @@ impl StreamedExperts {
             bool,
         ) -> Result<Array>,
     {
+        let n_tokens = flat.shape()[0];
         let t_sync = Instant::now();
-        let raw_ids = indices.to_u32_vec()?;
+        let raw_ids = if n_tokens == 1 {
+            indices.to_u32_vec_ready()?
+        } else {
+            indices.to_u32_vec()?
+        };
         self.stats.route_sync_ns.set(
             self.stats
                 .route_sync_ns
@@ -819,7 +1089,6 @@ impl StreamedExperts {
         if raw_ids.is_empty() || raw_ids.iter().any(|&id| id as usize >= EXPERTS) {
             return Err(Error::Contract("invalid Small router output"));
         }
-        let n_tokens = flat.shape()[0];
         let hidden = flat.shape()[1];
         let top_k = indices.shape()[1];
         let total = raw_ids.len();
@@ -845,6 +1114,7 @@ impl StreamedExperts {
                 stream,
                 flat,
                 indices,
+                weights,
                 &raw_ids,
                 hidden,
                 cache_cell,
@@ -904,7 +1174,7 @@ impl StreamedExperts {
                 .prefill_overflow_reads
                 .set(self.stats.prefill_overflow_reads.get() + unique.len() as u64);
         }
-        let (_pools, w13, w2) = self.read_temp_slot_pools(&unique)?;
+        let (_pools, w13, w2) = self.read_temp_slot_pools(stream, &unique)?;
         if raw_ids.len() >= 64 {
             let mut routes: Vec<RouteEntry> = raw_ids
                 .iter()
@@ -936,6 +1206,7 @@ impl StreamedExperts {
                 z,
                 inv: Some(inv_arr),
                 w2_global_scale,
+                effective_route: None,
             })
         } else {
             let xe = flat.reshape(&[n_tokens, 1, 1, hidden])?;
@@ -945,6 +1216,7 @@ impl StreamedExperts {
                 z,
                 inv: None,
                 w2_global_scale,
+                effective_route: None,
             })
         }
     }
@@ -955,6 +1227,7 @@ impl StreamedExperts {
         stream: &Stream,
         flat: &Array,
         indices: &Array,
+        weights: &Array,
         raw_ids: &[u32],
         hidden: usize,
         cache_cell: &RefCell<LayerSlotCache>,
@@ -972,7 +1245,6 @@ impl StreamedExperts {
             bool,
         ) -> Result<Array>,
     {
-        let ids_usize: Vec<usize> = raw_ids.iter().map(|&id| id as usize).collect();
         let xe = flat.reshape(&[1, 1, 1, hidden])?;
         let mut cache = cache_cell.borrow_mut();
         let LayerSlotCache {
@@ -982,6 +1254,36 @@ impl StreamedExperts {
             slots,
             l2,
         } = &mut *cache;
+
+        // Opt-in cache-aware low-weight miss skipping (default threshold 0.0 = disabled/lossless).
+        let mut effective_route: Option<(Array, Array)> = None;
+        let active_ids: Vec<u32> = if self.miss_prune_threshold > 0.0
+            && raw_ids
+                .iter()
+                .any(|&id| !slots.is_resident(id as usize) && !l2.contains(id as usize))
+        {
+            let raw_w = weights.to_f32_vec_ready()?;
+            if let Some((kept_ids, renorm_w, pruned)) = prune_low_weight_misses(
+                raw_ids,
+                &raw_w,
+                |id| slots.is_resident(id) || l2.contains(id),
+                self.miss_prune_threshold,
+            ) {
+                self.stats
+                    .decode_pruned_misses
+                    .set(self.stats.decode_pruned_misses.get() + pruned as u64);
+                let k_len = kept_ids.len();
+                let eff_inds = Array::from_u32(stream, &[1, k_len], &kept_ids)?;
+                let eff_w = Array::from_f32(stream, &[1, k_len], &renorm_w)?;
+                effective_route = Some((eff_inds, eff_w));
+                kept_ids
+            } else {
+                raw_ids.to_vec()
+            }
+        } else {
+            raw_ids.to_vec()
+        };
+        let ids_usize: Vec<usize> = active_ids.iter().map(|&id| id as usize).collect();
 
         // Only split into async hit compute + miss fill when at least one
         // missing expert actually requires a slow disk read (not an L2 RAM hit).
@@ -1051,7 +1353,7 @@ impl StreamedExperts {
             let zh_flat = zh.reshape(&[m_hit, hidden])?;
             let zm_flat = zm.reshape(&[m_miss, hidden])?;
             let z_all = Array::concat(&[&zh_flat, &zm_flat], 0)?;
-            let mut inv = vec![0u32; raw_ids.len()];
+            let mut inv = vec![0u32; active_ids.len()];
             for (pos, h) in split.hits.iter().enumerate() {
                 inv[h.index] = pos as u32;
             }
@@ -1063,15 +1365,18 @@ impl StreamedExperts {
                 z: z_all,
                 inv: Some(inv_arr),
                 w2_global_scale,
+                effective_route,
             })
         } else {
+            let eff_inds_ref = effective_route.as_ref().map(|(i, _)| i).unwrap_or(indices);
             let slot_ids: Vec<u32> = split.slots.iter().map(|&s| s as u32).collect();
-            let slot_arr = Array::from_u32(stream, indices.shape(), &slot_ids)?;
-            let z = eval_subset(w13, w2, &xe, &slot_arr, indices, false, false)?;
+            let slot_arr = Array::from_u32(stream, eff_inds_ref.shape(), &slot_ids)?;
+            let z = eval_subset(w13, w2, &xe, &slot_arr, eff_inds_ref, false, false)?;
             Ok(StreamedMoeOutput {
                 z,
                 inv: None,
                 w2_global_scale,
+                effective_route,
             })
         }
     }
@@ -1199,6 +1504,7 @@ impl StreamedExperts {
                     z,
                     inv: Some(inv_arr),
                     w2_global_scale,
+                    effective_route: None,
                 });
             } else {
                 let mapped: Vec<u32> = raw_ids.iter().map(|&id| l1_slot_map[id as usize]).collect();
@@ -1209,6 +1515,7 @@ impl StreamedExperts {
                     z,
                     inv: None,
                     w2_global_scale,
+                    effective_route: None,
                 });
             }
         }
@@ -1341,7 +1648,7 @@ impl StreamedExperts {
             self.stats
                 .prefill_overflow_reads
                 .set(self.stats.prefill_overflow_reads.get() + disk_ids.len() as u64);
-            let (ov_pools, ov_w13, ov_w2) = self.read_temp_slot_pools(&disk_ids)?;
+            let (ov_pools, ov_w13, ov_w2) = self.read_temp_slot_pools(stream, &disk_ids)?;
             for &id in &l2_seed_ids {
                 if !slots.is_resident(id as usize) {
                     let local_slot = disk_local_map[id as usize] as usize;
@@ -1376,6 +1683,7 @@ impl StreamedExperts {
             z: z_all,
             inv: Some(inv_arr),
             w2_global_scale,
+            effective_route: None,
         })
     }
 }
@@ -1464,5 +1772,22 @@ mod tests {
         assert_eq!(b3.len(), 64);
         assert!(!l2.contains(10));
         assert!(l2.contains(20));
+    }
+
+    #[test]
+    fn prune_low_weight_misses_keeps_hits_and_renormalizes_mass() {
+        let ids = [10, 20, 30, 40, 50, 60, 70, 80];
+        let weights = [2.4, 1.8, 1.2, 0.9, 0.6, 0.5, 0.35, 0.25];
+        let orig_sum: f32 = weights.iter().sum();
+        // Experts 10..60 are RAM hits, 70 (4.4%) and 80 (3.1%) are cold misses.
+        let (kept, renorm, pruned) =
+            prune_low_weight_misses(&ids, &weights, |id| id <= 60, 0.08).unwrap();
+        assert_eq!(pruned, 2);
+        assert_eq!(kept, vec![10, 20, 30, 40, 50, 60]);
+        let new_sum: f32 = renorm.iter().sum();
+        assert!((new_sum - orig_sum).abs() < 1e-4);
+
+        // When all experts are RAM hits, nothing is pruned.
+        assert!(prune_low_weight_misses(&ids, &weights, |_| true, 0.20).is_none());
     }
 }

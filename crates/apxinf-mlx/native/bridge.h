@@ -45,6 +45,9 @@ int apx_mlx_direct_files_open(const char *const *paths, size_t count, int nocach
 void apx_mlx_direct_files_free(void *files);
 int apx_mlx_direct_files_read(void *files, const ApxMlxDirectRead *reads,
                               size_t count, size_t lanes);
+int apx_mlx_direct_writer_open(const char *path, size_t capacity_bytes, void **out);
+void apx_mlx_direct_writer_free(void *writer);
+int apx_mlx_direct_writer_pwrite(void *writer, size_t offset, const uint8_t *src, size_t bytes);
 int apx_mlx_array_clone(const void* array, void** out);
 void apx_mlx_array_free(void* array);
 int apx_mlx_array_info(const void* array, int32_t* shape, size_t capacity, size_t* rank, int32_t* dtype);
