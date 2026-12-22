@@ -14,13 +14,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use apxinf_tokenizer::{ChatMessage, Tokenizer};
     use std::{io::Write, path::Path, time::Instant};
 
-    const USAGE: &str = "inkling2_stream_run (--inspect | --run) CHECKPOINT [PROMPT]\n\
+    const USAGE: &str = "inkling2_stream_run (--inspect | --run | --pack-l3) CHECKPOINT [PROMPT | CACHE_DIR]\n\
         --inspect checks headers and tokenization only\n\
-        --run starts a single greedy Metal request with up to 32 output tokens";
+        --run starts a single greedy Metal request (default 32 tokens, APXINF_INKLING2_MAX_TOKENS up to 4096)\n\
+        --pack-l3 CHECKPOINT CACHE_DIR packs 100% of resident and routed expert weights into a 4 KiB-aligned local NVMe L3 store";
     const PROMPT: &str = "Write a detailed essay about the history of the Roman Empire.";
     let args: Vec<_> = std::env::args().skip(1).collect();
     if matches!(args.as_slice(), [help] if help == "--help" || help == "-h") {
         println!("{USAGE}");
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--pack-l3") {
+        if args.len() != 3 {
+            return Err(USAGE.into());
+        }
+        let dir = Path::new(&args[1]);
+        let cache_dir = Path::new(&args[2]);
+        let cache_gb = std::env::var("APXINF_INKLING2_NVME_CACHE_GB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(320);
+        let t0 = Instant::now();
+        let summary = metal_inkling2::pack_l3_nvme(dir, cache_dir, cache_gb)?;
+        println!(
+            "Packed L3 NVMe store in {:.1} s: {} resident bytes, {}/{} experts",
+            t0.elapsed().as_secs_f64(),
+            summary.resident_bytes,
+            summary.populated_experts,
+            summary.total_experts
+        );
         return Ok(());
     }
     if !(2..=3).contains(&args.len()) || !matches!(args[0].as_str(), "--inspect" | "--run") {
@@ -61,6 +83,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..LoadOptions::default()
         },
     )?;
+    let max_tokens = match std::env::var("APXINF_INKLING2_MAX_TOKENS") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let parsed = raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid APXINF_INKLING2_MAX_TOKENS `{raw}`"))?;
+            if !(1..=4096).contains(&parsed) {
+                return Err("APXINF_INKLING2_MAX_TOKENS must be within 1..=4096".into());
+            }
+            parsed
+        }
+        _ => 32,
+    };
     let mut seen = Vec::new();
     let mut emitted = String::new();
     let mut first = None;
@@ -68,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let (ids, _) = model.generate_streaming(
         LlmInput::text(&input),
-        32,
+        max_tokens,
         |id| {
             let now = start.elapsed();
             first.get_or_insert(now);

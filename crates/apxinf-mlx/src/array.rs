@@ -1,4 +1,5 @@
 pub(crate) mod file_rows;
+pub(crate) mod slot_pool;
 
 use crate::{ffi, MetalDeviceCaps};
 use apxinf_core::{Error, Result};
@@ -473,6 +474,18 @@ impl Array {
             .chunks_exact(4)
             .map(|x| f32::from_ne_bytes(x.try_into().unwrap()))
             .collect())
+    }
+    /// Fast `f32` vector readback for an already-evaluated contiguous `F32` array.
+    pub fn to_f32_vec_ready(&self) -> Result<Vec<f32>> {
+        if self.dtype() == MlxDType::F32 {
+            Ok(self
+                .to_bytes_ready()?
+                .chunks_exact(4)
+                .map(|x| f32::from_ne_bytes(x.try_into().unwrap()))
+                .collect())
+        } else {
+            self.to_f32_vec()
+        }
     }
     pub fn to_u32_scalar(&self) -> Result<u32> {
         if self.numel() != 1 {

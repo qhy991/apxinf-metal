@@ -9,7 +9,7 @@ pub mod cache;
 pub mod config;
 pub mod draft;
 mod expert_store;
-pub use expert_store::{inspect_streaming, StreamingInfo};
+pub use expert_store::{inspect_streaming, pack_l3_nvme, L3PackSummary, StreamingInfo};
 pub mod model;
 mod ngram;
 pub mod weights;

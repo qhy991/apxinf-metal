@@ -43,13 +43,21 @@ system memory or swap limit. Stop if memory pressure or swap grows.
 
 ```sh
 "$example" --run "$MODEL" 'Write a detailed essay about the history of the Roman Empire.'
+
+# Optional one-time full local NVMe packing (~314 GiB: 6.68 GiB resident.l3 + all 18,432 experts.l3):
+"$example" --pack-l3 "$MODEL" /path/to/local-nvme-l3-dir
+
+# Subsequent runs auto-detect the full packed store (read-only, zero external-SSD reads):
+APXINF_INKLING2_NVME_CACHE_DIR=/path/to/local-nvme-l3-dir \
+APXINF_INKLING2_MAX_TOKENS=4096 \
+  "$example" --run "$MODEL" 'Write a detailed essay about the history of the Roman Empire.'
 ```
 
-This runs one greedy request with at most 128 input tokens and 32 output
-tokens. The example prints the answer, token IDs and time to first token
-after loading. Decode rate uses the intervals between successive token
-callbacks. There is no rate for fewer than two tokens. In Rust, use
-`AutoModel::load_model` on `Device::Metal(0)` with
+`--run` executes one greedy request with at most 128 input tokens and 32 output
+tokens by default (`APXINF_INKLING2_MAX_TOKENS` up to `4096`). The example prints
+the answer, token IDs and time to first token after loading. Decode rate uses
+the intervals between successive token callbacks. There is no rate for fewer
+than two tokens. In Rust, use `AutoModel::load_model` on `Device::Metal(0)` with
 `LoadOptions.model_variant = Some("oq4e-stream".into())`. The example uses
 the shared `LoadedModel::generate_streaming` entry.
 
@@ -59,26 +67,100 @@ the shared `LoadedModel::generate_streaming` entry.
   scales, embeddings and the output head remain resident. The first 40
   layers use NVFP4 expert rows with group size 16. The last eight use affine
   Q4 rows with group size 64 and per-group biases.
-* Each layer routes eight of 384 experts per token. The host downloads the
-  selected indices, sorts and deduplicates them across the current input
-  rows, and reads only those rows from both projections. Metal I/O fills
-  fresh MLX arrays in groups of at most eight commands and 64 loads per
-  command. A failed read aborts the step. There is no resident fallback.
-* The engine gathers global scales in the same order as the selected experts
-  and remaps the indices to preserve token order and routing probabilities.
-  The existing Metal operations run both projections. The output and final
-  convolution state are evaluated before moving on to the next selection.
-* One full decode step selects about 6.41 GiB of logical expert data. Actual
-  physical reads depend on the system cache. No application expert cache is
-  retained across steps.
+* **Direct 4 KiB-aligned `F_NOCACHE` I/O (`DirectFiles`)**: both the resident
+  text load and streamed expert fills open shards with `F_NOCACHE` and
+  `F_RDAHEAD=0`, using reusable 12 MiB 4 KiB-aligned per-lane bounce buffers
+  for unaligned SafeTensors offsets so streaming does not double-buffer weights
+  in the OS page cache.
+* **Compiled non-MoE decode & split-overlap MoE combine (`APXINF_INKLING2_STREAM_COMPILED=1`)**:
+  single-token decode reuses compiled `_pre` / `decode_attention` /
+  `_post_route` / `_post_tail` graphs with fused `moe_swiglu_scaled` and
+  split `m_hit + m_miss` `moe_combine_rows` overlap (hiding both hit expert
+  GEMMs and hit weighted reduction inside `async_eval` behind NVMe I/O).
+* **Three-tier exclusive expert cache + W-TinyLFU probation + entropy slot allocation**:
+  * **L1 (`SlotArray` in Metal unified memory)**: preallocated per-layer
+    `[capacity, ...]` MLX buffers directly indexed by `gather_qmm` with zero
+    per-step allocation, auto-sized right below Metal's working-set cliff (`71`
+    avg with L2 on external storage, or `82` avg / `3,936` slots with `L2=0`
+    when local NVMe L3 is active on 96 GiB unified RAM) and managed by
+    dual-timescale decayed LFU+LRU with W-TinyLFU probation admission
+    (`ExpertSlots`).
+  * **L2 (exclusive host-RAM victim cache)**: pre-allocated, page-touched host
+    buffers outside Metal's working-set limit using contiguous `memcpy`
+    promotions when streaming from slow external USB storage; automatically set
+    to `0` when local NVMe L3 is enabled so L1 gets the full Metal working-set
+    budget without host-RAM compression.
+  * **L3 (opt-in persistent 4 KiB-aligned local NVMe cache)**: setting
+    `APXINF_INKLING2_NVME_CACHE_DIR` caches both the `6.68 GiB` resident dense
+    tensors (`resident.l3`, cutting cold load from `9.1 s` to `0.7 s`) and
+    4 KiB-aligned `17.92 MiB` expert records (`experts.l3` + atomic
+    fingerprint-bound LRU `index.bin`), served via zero-copy 2 MiB-striped
+    `F_NOCACHE` `pread` at up to `13.0 GB/s` (~95% of internal NVMe bandwidth)
+    with non-blocking async background persistence.
+  * **Entropy-proportional per-layer capacities**: allocates the L1 and L2 slot
+    budgets across the 48 layers using Inkling-2-Small's routing perplexity
+    prior (`w^0.60`), giving broad early layers more slots and narrow late
+    layers fewer slots.
+  * **Prefill cache preservation & hit/miss GPU/I/O overlap**: cold prefill
+    warms free L1/L2 slots; subsequent turns preserve warm L1/L2 decode experts
+    without eviction while overlapping Metal compute (`async_eval`) on resident
+    hits with `F_NOCACHE` reads into strictly disjoint victim slots.
 
-Host routing is a synchronization point. This variant reports runtime-managed
-preparation with no compiled block or decode-step profile. It skips MTP,
-prefix reuse and batched decoding. Images, long contexts, repeated requests,
-sampling and serving are outside this example's validation scope. Before
-promotion, compare real answers and logits against a trusted reference and
-check time to first token, decode intervals, process and allocator peaks,
-swap and repeated requests on the intended Mac.
+### Runtime controls (`oq4e-stream`)
+
+| Environment Variable | Default | Description |
+| --- | --- | --- |
+| `APXINF_INKLING2_EXPERT_SLOTS` | auto (`71` USB / `82` L3 on 96 GiB) | Average L1 Metal slots per layer (`0` disables cache; `8..=384`) |
+| `APXINF_INKLING2_L2_SLOTS` | auto (`18` USB / `0` L3 on 96 GiB) | Average exclusive host-RAM L2 victim slots per layer (`0..=384`) |
+| `APXINF_INKLING2_NVME_CACHE_DIR` | unset | Directory for persistent 4 KiB-aligned local NVMe L3 store (`resident.l3` + `experts.l3`); auto-adopts full `--pack-l3` capacity |
+| `APXINF_INKLING2_NVME_CACHE_GB` | `128` (or existing `index.bin` size) | Disk budget in GiB for `experts.l3` (`1..=320`; `320` holds 100% of all `18,432` experts) |
+| `APXINF_INKLING2_STREAM_COMPILED` | `1` | Set `0` to fall back to eager non-MoE decode |
+| `APXINF_INKLING2_SLOT_POLICY` | `tinylfu` | W-TinyLFU probation admission (`legacy` disables probation) |
+| `APXINF_INKLING2_MISS_PRUNE` | `0.0` | Opt-in cache-aware low-weight miss skipping (`0.0` = disabled/lossless; `0.06` achieves `99.22%` TF Top-1 at `L1=82`; range `0.0..=0.25`) |
+| `APXINF_INKLING2_STREAM_NGRAM` | `0` | Opt-in zero-RAM N-gram copy speculative verify (`0` default off; `1` enables) |
+| `APXINF_INKLING2_UNIFORM_SLOTS` | `0` | Set `1` to disable entropy-proportional per-layer slot sizing |
+| `APXINF_INKLING2_IO_LANES` | `4` | Concurrent direct positional I/O worker lanes (`1..=16`) |
+| `APXINF_INKLING2_NOCACHE` | `1` | Set `0` to allow OS page caching on shard descriptors |
+| `APXINF_INKLING2_STREAM_STATS` | `0` | Set `1` to print hit rates, I/O time, and MLX peak on model drop |
+| `APXINF_INKLING2_MAX_TOKENS` | `32` | Output token cap for `inkling2_stream_run` (`1..=4096`) |
+
+### Device benchmark (96 GiB Apple M5 Ultra, checkpoint on external USB SSD @ 0.81 GB/s)
+
+Measured cold-RAM (`sudo purge` before every run, greedy, zero MTP, zero swap):
+
+#### 1. Pure external USB SSD (no local NVMe L3, 3 sequential turns: 128 + 32 + 32 tokens)
+
+| Metric | Uncached `MTLIO` (`cf116fa9`) | Cached L1+L2 + Overlap (`oq4e-stream`) | Delta |
+| --- | ---: | ---: | ---: |
+| Turn 2 follow-up decode / total | `0.54 tok/s` / `131.74 s` | **`0.80 tok/s` / `100.82 s`** | **`+47.8%` decode / `-23.5%` time** |
+| Turn 3 repeat decode / total | `0.53 tok/s` / `128.31 s` | **`1.09 tok/s` / `85.52 s`** | **`+104.5%` (`2.05×`) decode / `-33.3%` time** |
+| Overall 3-turn wall time | `528.59 s` | **`467.34 s`** | **`-11.6%` (`-61.3 s`)** |
+| External SSD reads (`disk4`) | `368.4 GB` | **`313.3 GB`** | **`-15.0%` (`-55.2 GB`)** |
+| End OS file-backed cache | `75.77 GiB` | **`2.58 GiB`** | **`-96.6%`** |
+| Host swapouts (`vm_stat`) | `1.69 MiB` | **`0.00 MiB`** | **Zero swap** |
+
+#### 2. Full 100% local NVMe L3 store (`--pack-l3`, `18,432/18,432` experts, cold RAM, zero USB reads)
+
+With the bundled 5-layer DSpark MTP drafter (`mtp.safetensors`, cached on local
+NVMe as Q8 `draft_q8.l3` + compiled `L=2..=8` streamed verify + confidence-gated
+`k_min=0` fallback + post-verify rejection demotion + adaptive whole-extent NVMe
+reads + auto `L1=80`, `lanes=12`), structured generation (such as long SVG code)
+achieves `~4.8–5.15 tok/cycle` with zero swap:
+
+| Metric | Uncached USB (`cf116fa9`) | **NVMe L3 No-MTP (`L1=82`, `DISABLE_MTP=1`)** | **NVMe L3 + DSpark MTP Lossless (`MISS_PRUNE=0`)** | **NVMe L3 + DSpark MTP Opt-In Fast (`MISS_PRUNE=0.06`)** |
+| --- | ---: | ---: | ---: | ---: |
+| Cold model load (`resident.l3` + `draft_q8.l3`) | `9.13 s` | `0.72 s` (`12.7×`) | **`0.86–0.93 s` (`9.8–10.6×`)** | **`0.82–0.91 s` (`10.1×`)** |
+| 3-turn prose wall (`128+32+32` tok) | `528.59 s` | `40.20 s` (`13.1×`) | **`39.41 s` (`13.4×`)** | **`35.86 s` (`14.7×`)** |
+| Turn 1 (`128` tok) TTFT / decode (all / late) | `93.48 s` / `0.77 / 0.90 tok/s` | `6.49 s` / `8.63 / 9.79 tok/s` | `6.39 s` / `7.68 / 8.66 tok/s` | **`6.34 s` / `9.09 / 9.64 tok/s`** |
+| Turn 3 (`32` tok warm) TTFT / decode | `70.28 s` / `0.53 tok/s` | `4.32 s` / `12.03 tok/s` | **`4.08 s` / `10.99 tok/s` (`20.7×`)** | **`4.07 s` / `13.96 tok/s` (`26.3×`)** |
+| 128-tok Teacher-Forced Top-1 vs `cf116fa9` | reference | `127/128` (`99.22%`) | **`127/128` (`99.22%`)** | **`126/128` (`98.44%`)** |
+| Long SVG (Pelican on bicycle, full EOS) | — | `9.47 tok/s` (`1,857` tok, `206.3 s`) | **`11.44 tok/s` (`2,277` tok, `tpc=5.15`, valid SVG)** | **`14.68 tok/s` (`1,678` tok, `125.0 s`, `tpc=4.76`, valid SVG)** |
+| MLX peak / swapouts (`vm_stat`) | `—` / `1.69 MiB` | `74.02 GiB` / `0.00 MiB` | **`74.24 GiB` / `0.00 MiB`** | **`74.15 GiB` / `0.00 MiB`** |
+
+Host routing remains a synchronization point between attention/router and
+streamed expert fills. Set `APXINF_INKLING2_DISABLE_MTP=1` to bypass DSpark MTP
+(restoring `L1=82` for purely single-token prose workloads). Images, long
+contexts, sampling and serving remain outside this example's validation scope.
 
 ## Inkling-2-Mini with resident weights
 

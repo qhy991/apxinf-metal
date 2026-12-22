@@ -13,6 +13,13 @@ pub struct FileBatch {
     pub reads: *const FileRead,
     pub count: usize,
 }
+#[repr(C)]
+pub struct DirectRead {
+    pub file: usize,
+    pub source_offset: usize,
+    pub bytes: usize,
+    pub dest_ptr: *mut u8,
+}
 pub type Callback =
     unsafe extern "C" fn(Handle, *const *const c_void, usize, *mut Handle, usize) -> i32;
 extern "C" {
@@ -28,6 +35,41 @@ extern "C" {
         bytes: usize,
         out: *mut Handle,
         buffer: *mut Handle,
+    ) -> i32;
+    pub fn apx_mlx_slot_alloc(
+        shape: *const i32,
+        rank: usize,
+        dtype: i32,
+        bytes: usize,
+        out: *mut Handle,
+        host_ptr: *mut *mut u8,
+    ) -> i32;
+    pub fn apx_mlx_recommended_working_set_size(out: *mut usize) -> i32;
+    pub fn apx_mlx_physical_memory_size(out: *mut usize) -> i32;
+    pub fn apx_mlx_direct_files_open(
+        paths: *const *const c_char,
+        count: usize,
+        nocache: i32,
+        out: *mut Handle,
+    ) -> i32;
+    pub fn apx_mlx_direct_files_free(files: Handle);
+    pub fn apx_mlx_direct_files_read(
+        files: Handle,
+        reads: *const DirectRead,
+        count: usize,
+        lanes: usize,
+    ) -> i32;
+    pub fn apx_mlx_direct_writer_open(
+        path: *const c_char,
+        capacity_bytes: usize,
+        out: *mut Handle,
+    ) -> i32;
+    pub fn apx_mlx_direct_writer_free(writer: Handle);
+    pub fn apx_mlx_direct_writer_pwrite(
+        writer: Handle,
+        offset: usize,
+        src: *const u8,
+        bytes: usize,
     ) -> i32;
     pub fn apx_mlx_loaded_library_path(out: *mut *const c_char) -> i32;
     pub fn apx_mlx_stream_new(gpu: i32, index: i32, out: *mut Handle) -> i32;
