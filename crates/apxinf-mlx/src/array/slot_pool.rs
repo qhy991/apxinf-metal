@@ -472,6 +472,11 @@ impl DirectFiles {
         }
         let mut seen = HashSet::with_capacity(extents.len());
         let mut reads = Vec::with_capacity(extents.len() * 2);
+        // Only split large >2 MiB extents into 2 MiB sub-reads when there are
+        // fewer extents than `2 * lanes` (e.g. single-token decode with 1-2
+        // misses); multi-expert verify batches already have plenty of distinct
+        // extents to saturate all NVMe lanes with whole-extent `pread` calls.
+        let want_stripe = lanes > 1 && extents.len() < lanes.saturating_mul(2);
         for ext in extents {
             let &file_len = self
                 .lengths
@@ -493,7 +498,7 @@ impl DirectFiles {
                 .ok_or(Error::Contract("slot destination offset overflow"))?;
             // SAFETY: bounds and disjointness validated above.
             let dest_ptr = unsafe { ext.target.host_ptr.add(dest_offset) };
-            let can_stripe = lanes > 1
+            let can_stripe = want_stripe
                 && stride > STRIPE_BYTES
                 && ext.source_offset.is_multiple_of(ALIGN_4K)
                 && stride.is_multiple_of(ALIGN_4K)

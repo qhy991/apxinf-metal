@@ -4399,6 +4399,13 @@ impl MetalInkling2 {
                 "MTP verify rollback found no conv windows".into(),
             ));
         }
+        if self.is_streamed() && !alt_hit && a < total_drafts {
+            for layer in &self.weights.layers {
+                if let LayerExperts::Streamed(experts) = &layer.experts {
+                    experts.demote_rejected_misses(a);
+                }
+            }
+        }
 
         let prefetched = if fell_back || alt_hit {
             let ds = self.draft_state.as_mut().unwrap();
@@ -5084,6 +5091,13 @@ struct Inkling2MtpSequence<'a> {
     cal: OnlineCal,
     prefetched: Option<PrefetchedDraft>,
     ng_full: bool,
+    /// Streamed low-acceptance circuit-breaker: after 3 consecutive cycles with
+    /// `k == 0` or `accepted == 0`, skip running the 5-layer DSpark draft for
+    /// 6 pure compiled single-token steps (still capturing taps into the ring)
+    /// so open-ended prose avoids draft GPU + rejected-miss overhead.
+    cooldown_enabled: bool,
+    consec_low: usize,
+    skip_draft_rem: usize,
     failed: bool,
     finished: bool,
 }
@@ -5129,6 +5143,12 @@ impl<'a> Inkling2MtpSequence<'a> {
         } else {
             Vec::new()
         };
+        // Cooldown defaults to OFF so structured SVG/code bursts never lose
+        // speculative momentum; opt-in via `APXINF_INKLING2_MTP_COOLDOWN=1`.
+        let cooldown_enabled = model.is_streamed()
+            && std::env::var("APXINF_INKLING2_MTP_COOLDOWN")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
         let cal = OnlineCal::new(model.adaptive_row_ms, model.is_streamed());
         Ok(Self {
             model,
@@ -5147,6 +5167,9 @@ impl<'a> Inkling2MtpSequence<'a> {
             cal,
             prefetched: None,
             ng_full: false,
+            cooldown_enabled,
+            consec_low: 0,
+            skip_draft_rem: 0,
             failed: false,
             finished: false,
         })
@@ -5180,12 +5203,39 @@ impl<'a> Inkling2MtpSequence<'a> {
             self.stats.depth
         };
         let base_pos = self.emitted as u32;
-        if k == 0 {
+        if k == 0 || self.skip_draft_rem > 0 {
+            let t0 = Instant::now();
             let stream = self.model.stream().clone();
             let tok_arr = Array::from_u32(&stream, &[1, 1], &[anchor])?;
-            let (h1, _) = self.model.forward_backbone(&tok_arr, &[], false)?;
+            let tap_ids = if self.skip_draft_rem > 0 {
+                self.model
+                    .draft
+                    .as_ref()
+                    .map(|d| d.target_layer_ids.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let (h1, taps) = self.model.forward_backbone(&tok_arr, &tap_ids, false)?;
             let l1 = self.model.logits_from_hidden(&h1, false)?;
             let tok = self.model.sample_one_token(&l1, self.sampling, base_pos)?;
+            if !tap_ids.is_empty() {
+                let rows = MetalInkling2::tap_rows(&taps, 0)?;
+                if let (Some(draft), Some(dstate)) =
+                    (&self.model.draft, &mut self.model.draft_state)
+                {
+                    draft.queue(dstate, rows)?;
+                }
+                self.skip_draft_rem -= 1;
+                self.stats.cycles.push(MtpCycleStats {
+                    k: 0,
+                    accepted: 0,
+                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    screen_fallback: false,
+                    phases: None,
+                    copy: false,
+                });
+            }
             self.anchor = Some(tok);
             self.emitted += 1;
             return Ok(GeneratedToken {
@@ -5247,6 +5297,18 @@ impl<'a> Inkling2MtpSequence<'a> {
         };
         if cstats.screen_fallback {
             self.stats.screen_fallbacks += 1;
+        }
+        if self.cooldown_enabled && !cstats.copy {
+            if cstats.k == 0 || cstats.accepted == 0 {
+                self.consec_low += 1;
+                if self.consec_low >= 3 {
+                    self.skip_draft_rem = 6;
+                    self.consec_low = 0;
+                    self.prefetched = None;
+                }
+            } else if cstats.accepted >= 2 {
+                self.consec_low = 0;
+            }
         }
         self.stats.cycles.push(cstats);
         self.anchor = Some(bonus);

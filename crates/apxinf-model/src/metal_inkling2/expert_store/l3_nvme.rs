@@ -694,50 +694,75 @@ impl L3NvmeCache {
         requests: &[(usize, usize)],
         lanes: usize,
     ) -> Result<Vec<bool>> {
-        if requests.is_empty() {
-            return Ok(Vec::new());
+        self.fill_hits_dual(layer_idx, pools, requests, &[], &[], lanes)
+            .map(|(a, _)| a)
+    }
+
+    /// Read L3-resident experts into two disjoint destination pool sets (e.g.,
+    /// per-layer L1 `pools_a` and shared zero-pollution scratch `pools_b`) in
+    /// ONE single parallel `F_NOCACHE` `fill_slot_extents` batch.
+    pub(super) fn fill_hits_dual(
+        &self,
+        layer_idx: usize,
+        pools_a: &[SlotArray],
+        reqs_a: &[(usize, usize)],
+        pools_b: &[SlotArray],
+        reqs_b: &[(usize, usize)],
+        lanes: usize,
+    ) -> Result<(Vec<bool>, Vec<bool>)> {
+        if reqs_a.is_empty() && reqs_b.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
         }
         let guard = self
             .index
             .read()
             .map_err(|_| Error::Other("L3 NVMe index lock poisoned".into()))?;
-        let mut hit_flags = vec![false; requests.len()];
-        let mut extents = Vec::with_capacity(requests.len() * pools.len());
+        let mut flags_a = vec![false; reqs_a.len()];
+        let mut flags_b = vec![false; reqs_b.len()];
+        let mut extents = Vec::with_capacity(
+            reqs_a.len() * pools_a.len() + reqs_b.len() * pools_b.len(),
+        );
         let mut l3_hits = 0u64;
         let mut l3_misses = 0u64;
         let base_key = layer_idx * self.experts_per_layer;
 
-        for (i, &(expert, target_slot)) in requests.iter().enumerate() {
-            let key = base_key + expert;
-            let slot = guard.table[key];
-            if slot != EMPTY_SLOT {
-                hit_flags[i] = true;
-                l3_hits += 1;
-                if !self.fully_packed {
-                    let t = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-                    self.hit_ticks[key].store(t, Ordering::Relaxed);
+        for (pools, reqs, flags) in [
+            (pools_a, reqs_a, flags_a.as_mut_slice()),
+            (pools_b, reqs_b, flags_b.as_mut_slice()),
+        ] {
+            for (i, &(expert, target_slot)) in reqs.iter().enumerate() {
+                let key = base_key + expert;
+                let slot = guard.table[key];
+                if slot != EMPTY_SLOT {
+                    flags[i] = true;
+                    l3_hits += 1;
+                    if !self.fully_packed {
+                        let t = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                        self.hit_ticks[key].store(t, Ordering::Relaxed);
+                    }
+                    let mut offset = (slot as usize) * self.record_bytes;
+                    for pool in pools {
+                        extents.push(SlotExtentRead {
+                            file: 0,
+                            source_offset: offset,
+                            target: pool,
+                            target_slot,
+                        });
+                        offset += pool.row_stride();
+                    }
+                } else {
+                    l3_misses += 1;
                 }
-                let mut offset = (slot as usize) * self.record_bytes;
-                for pool in pools {
-                    extents.push(SlotExtentRead {
-                        file: 0,
-                        source_offset: offset,
-                        target: pool,
-                        target_slot,
-                    });
-                    offset += pool.row_stride();
-                }
-            } else {
-                l3_misses += 1;
             }
         }
+
         if !extents.is_empty() {
             self.reader.fill_slot_extents(&extents, lanes)?;
         }
         drop(guard);
         self.hits.fetch_add(l3_hits, Ordering::Relaxed);
         self.misses.fetch_add(l3_misses, Ordering::Relaxed);
-        Ok(hit_flags)
+        Ok((flags_a, flags_b))
     }
 
     /// Asynchronously persist a freshly fetched expert from `pools` at

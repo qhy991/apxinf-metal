@@ -122,6 +122,39 @@ impl ExpertSlots {
         self.usage.get(expert).and_then(|u| u.slot)
     }
 
+    /// True if `expert` has proven recent/ghost history (`sustained >= 0.45`)
+    /// justifying L1 admission instead of a zero-pollution scratch bypass.
+    pub(super) fn has_ghost_history(&self, expert: usize) -> bool {
+        self.usage
+            .get(expert)
+            .is_some_and(|u| u.decayed(self.step).1 >= 0.45)
+    }
+
+    /// Record a first-time cold miss that bypassed L1 via the shared scratch
+    /// pool. Updates ghost history (`sustained += 0.50`) without evicting any
+    /// L1 slot so a prompt second occurrence promotes immediately into L1.
+    pub(super) fn record_ghost_miss(&mut self, expert: usize) {
+        if let Some(usage) = self.usage.get_mut(expert) {
+            let (recent, sustained) = usage.decayed(self.step);
+            usage.recent = recent + 0.10;
+            usage.sustained = sustained + 0.50;
+            usage.last = self.step;
+        }
+    }
+
+    /// Demote newly admitted L1 experts that were only requested by rejected
+    /// speculative draft tokens so they are evicted first on the next miss.
+    pub(super) fn demote_rejected(&mut self, experts: &[usize]) {
+        for &id in experts {
+            if let Some(usage) = self.usage.get_mut(id) {
+                if usage.slot.is_some() {
+                    usage.recent = 0.0;
+                    usage.sustained = 0.0;
+                }
+            }
+        }
+    }
+
     /// Record dampened prefill usage for an overflow expert seeded directly into L2.
     pub(super) fn record_prefill_l2(&mut self, expert: usize, count: u32) {
         if let Some(usage) = self.usage.get_mut(expert) {

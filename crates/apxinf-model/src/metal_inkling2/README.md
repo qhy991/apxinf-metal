@@ -143,18 +143,19 @@ Measured cold-RAM (`sudo purge` before every run, greedy, zero MTP, zero swap):
 
 With the bundled 5-layer DSpark MTP drafter (`mtp.safetensors`, cached on local
 NVMe as Q8 `draft_q8.l3` + compiled `L=2..=8` streamed verify + confidence-gated
-`k_min=0` fallback + auto `L1=80`, `lanes=8`), structured generation (such as
-long SVG code) achieves `~4.8–5.0 tok/cycle` with zero swap:
+`k_min=0` fallback + post-verify rejection demotion + adaptive whole-extent NVMe
+reads + auto `L1=80`, `lanes=12`), structured generation (such as long SVG code)
+achieves `~4.8–5.15 tok/cycle` with zero swap:
 
 | Metric | Uncached USB (`cf116fa9`) | **NVMe L3 No-MTP (`L1=82`, `DISABLE_MTP=1`)** | **NVMe L3 + DSpark MTP Lossless (`MISS_PRUNE=0`)** | **NVMe L3 + DSpark MTP Opt-In Fast (`MISS_PRUNE=0.06`)** |
 | --- | ---: | ---: | ---: | ---: |
-| Cold model load (`resident.l3` + `draft_q8.l3`) | `9.13 s` | `0.73 s` (`12.6×`) | **`0.86 s` (`10.6×`)** | **`0.82–0.91 s` (`10.1×`)** |
-| 3-turn prose wall (`128+32+32` tok) | `528.59 s` | `39.83 s` (`13.3×`) | **`41.96 s` (`12.6×`)** | **`35.86 s` (`14.7×`)** |
-| Turn 1 (`128` tok) TTFT / decode (all / late) | `93.48 s` / `0.77 / 0.90 tok/s` | `6.69 s` / `8.83 / 10.12 tok/s` | `6.25 s` / `7.96 / 9.00 tok/s` | **`6.34 s` / `9.09 / 9.64 tok/s`** |
-| Turn 3 (`32` tok warm) TTFT / decode | `70.28 s` / `0.53 tok/s` | `4.40 s` / `12.47 tok/s` | `4.12 s` / `10.35 tok/s` | **`4.07 s` / `13.96 tok/s` (`26.3×`)** |
+| Cold model load (`resident.l3` + `draft_q8.l3`) | `9.13 s` | `0.72 s` (`12.7×`) | **`0.86–0.93 s` (`9.8–10.6×`)** | **`0.82–0.91 s` (`10.1×`)** |
+| 3-turn prose wall (`128+32+32` tok) | `528.59 s` | `40.20 s` (`13.1×`) | **`39.41 s` (`13.4×`)** | **`35.86 s` (`14.7×`)** |
+| Turn 1 (`128` tok) TTFT / decode (all / late) | `93.48 s` / `0.77 / 0.90 tok/s` | `6.49 s` / `8.63 / 9.79 tok/s` | `6.39 s` / `7.68 / 8.66 tok/s` | **`6.34 s` / `9.09 / 9.64 tok/s`** |
+| Turn 3 (`32` tok warm) TTFT / decode | `70.28 s` / `0.53 tok/s` | `4.32 s` / `12.03 tok/s` | **`4.08 s` / `10.99 tok/s` (`20.7×`)** | **`4.07 s` / `13.96 tok/s` (`26.3×`)** |
 | 128-tok Teacher-Forced Top-1 vs `cf116fa9` | reference | `127/128` (`99.22%`) | **`127/128` (`99.22%`)** | **`126/128` (`98.44%`)** |
-| Long SVG (Pelican on bicycle, full EOS) | — | `9.47 tok/s` (`1,857` tok, `206.3 s`) | **`11.04–12.09 tok/s` (`tpc=5.00`, valid SVG)** | **`14.68 tok/s` (`1,678` tok, `125.0 s`, `tpc=4.76`, valid SVG)** |
-| MLX peak / swapouts (`vm_stat`) | `—` / `1.69 MiB` | `74.38 GiB` / `0.00 MiB` | **`74.24 GiB` / `0.00 MiB`** | **`74.15 GiB` / `0.00 MiB`** |
+| Long SVG (Pelican on bicycle, full EOS) | — | `9.47 tok/s` (`1,857` tok, `206.3 s`) | **`11.44 tok/s` (`2,277` tok, `tpc=5.15`, valid SVG)** | **`14.68 tok/s` (`1,678` tok, `125.0 s`, `tpc=4.76`, valid SVG)** |
+| MLX peak / swapouts (`vm_stat`) | `—` / `1.69 MiB` | `74.02 GiB` / `0.00 MiB` | **`74.24 GiB` / `0.00 MiB`** | **`74.15 GiB` / `0.00 MiB`** |
 
 Host routing remains a synchronization point between attention/router and
 streamed expert fills. Set `APXINF_INKLING2_DISABLE_MTP=1` to bypass DSpark MTP

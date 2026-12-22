@@ -48,7 +48,7 @@ const NUM_LAYERS: usize = 48;
 const DEFAULT_IO_LANES: usize = 4;
 /// Higher default direct-I/O concurrency when backed by local NVMe L3 (`~13 GB/s`),
 /// saturating multi-expert verify batches while keeping external USB at 4 lanes.
-const L3_DEFAULT_IO_LANES: usize = 8;
+const L3_DEFAULT_IO_LANES: usize = 12;
 const DEFAULT_L3_NVME_CACHE_GB: usize = 128;
 /// Safety headroom reserved below Metal's `recommendedMaxWorkingSetSize` when
 /// L2 host-RAM cache is also active (pure external SSD mode).
@@ -165,6 +165,7 @@ struct StreamStatsInner {
     decode_l1_hits: Cell<u64>,
     decode_l2_hits: Cell<u64>,
     decode_disk_misses: Cell<u64>,
+    decode_scratch_bypasses: Cell<u64>,
     decode_pruned_misses: Cell<u64>,
     decode_overlaps: Cell<u64>,
     prefill_fills: Cell<u64>,
@@ -216,8 +217,14 @@ impl Drop for StreamStatsInner {
         } else {
             String::new()
         };
+        let bypasses = self.decode_scratch_bypasses.get();
+        let bypass_str = if bypasses > 0 {
+            format!(" scratch_bypass={bypasses}")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "inkling2-stream stats: l1_slots={} ({:.2} GiB) l2_slots={} ({:.2} GiB) lanes={} decode_ram_hits={}/{} ({:.1}%, l1={:.1}%, l2={}) disk_misses={}{} overlaps={} prefill_fills={} prefill_overflow={} io={:.2}s route_sync={:.2}s gpu_build={:.2}s mlx_peak={:.2}GiB{}",
+            "inkling2-stream stats: l1_slots={} ({:.2} GiB) l2_slots={} ({:.2} GiB) lanes={} decode_ram_hits={}/{} ({:.1}%, l1={:.1}%, l2={}) disk_misses={}{}{} overlaps={} prefill_fills={} prefill_overflow={} io={:.2}s route_sync={:.2}s gpu_build={:.2}s mlx_peak={:.2}GiB{}",
             self.l1_total_slots,
             self.l1_pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             self.l2_total_slots,
@@ -229,6 +236,7 @@ impl Drop for StreamStatsInner {
             l1_pct,
             l2,
             disk,
+            bypass_str,
             pruned_str,
             self.decode_overlaps.get(),
             self.prefill_fills.get(),
@@ -425,6 +433,13 @@ pub(super) struct StreamedMoeOutput {
     pub effective_route: Option<(Array, Array)>,
 }
 
+struct LayerScratchView {
+    pools: Rc<Vec<SlotArray>>,
+    w13: ExpertProjWeight,
+    w2: ExpertProjWeight,
+    capacity: usize,
+}
+
 pub(super) struct StreamedExperts {
     layer_idx: usize,
     files: Rc<DirectFiles>,
@@ -434,6 +449,10 @@ pub(super) struct StreamedExperts {
     layer: Layer,
     global: Option<(Array, Array)>,
     cache: Option<RefCell<LayerSlotCache>>,
+    scratch: Option<LayerScratchView>,
+    /// Newly L1-admitted `(expert_id, min_token_row)` entries from the most
+    /// recent multi-token verify pass, used to demote rejected-only experts.
+    last_verify_admitted: RefCell<Vec<(usize, usize)>>,
     stats: Rc<StreamStatsInner>,
 }
 
@@ -906,6 +925,7 @@ pub(super) fn load(
         decode_l1_hits: Cell::new(0),
         decode_l2_hits: Cell::new(0),
         decode_disk_misses: Cell::new(0),
+        decode_scratch_bypasses: Cell::new(0),
         decode_pruned_misses: Cell::new(0),
         decode_overlaps: Cell::new(0),
         prefill_fills: Cell::new(0),
@@ -916,6 +936,14 @@ pub(super) fn load(
         l3: l3.clone(),
         report_on_drop: env_flag("APXINF_INKLING2_STREAM_STATS"),
     });
+
+    // Scratch bypass defaults to OFF: MoE routing exhibits strong short-term
+    // burst locality (`t -> t+1, t+2`), so admitting 1st-hit misses into L1
+    // via W-TinyLFU probation outperforms bypassing L1 on both prose and SVG.
+    // Kept opt-in (`APXINF_INKLING2_SCRATCH_BYPASS=1`) for ablation.
+    let scratch_enabled = env_flag("APXINF_INKLING2_SCRATCH_BYPASS");
+    const SHARED_SCRATCH_SLOTS: usize = 16;
+    let mut shared_scratch_by_spec: Vec<(QuantSpec, Rc<Vec<SlotArray>>)> = Vec::new();
 
     let num_layers = layout.layers.len();
     let mut experts = Vec::with_capacity(num_layers);
@@ -957,6 +985,37 @@ pub(super) fn load(
         } else {
             None
         };
+        let scratch = if scratch_enabled && cache.is_some() {
+            let pools = if let Some((_, existing)) = shared_scratch_by_spec
+                .iter()
+                .find(|(spec, _)| *spec == layer.spec)
+            {
+                Rc::clone(existing)
+            } else {
+                let mut sp = Vec::with_capacity(layer.fields.len());
+                for field in &layer.fields {
+                    sp.push(SlotArray::alloc(
+                        stream,
+                        SHARED_SCRATCH_SLOTS,
+                        &field.shape[1..],
+                        field.dtype,
+                    )?);
+                }
+                let rc = Rc::new(sp);
+                shared_scratch_by_spec.push((layer.spec, Rc::clone(&rc)));
+                rc
+            };
+            let arrays = pools.iter().map(|p| p.array().clone()).collect();
+            let (w13, w2) = build_projections(layer.spec, arrays, global.clone())?;
+            Some(LayerScratchView {
+                pools,
+                w13,
+                w2,
+                capacity: SHARED_SCRATCH_SLOTS,
+            })
+        } else {
+            None
+        };
         experts.push(StreamedExperts {
             layer_idx: i,
             files: Rc::clone(&files),
@@ -966,6 +1025,8 @@ pub(super) fn load(
             layer,
             global,
             cache,
+            scratch,
+            last_verify_admitted: RefCell::new(Vec::new()),
             stats: Rc::clone(&stats),
         });
     }
@@ -1036,17 +1097,38 @@ where
 }
 
 impl StreamedExperts {
-    /// Populate L1 `pools` for `writes`: satisfy L2 hits in unified RAM first
-    /// (swapping evicted L1 victims into L2 in-place), demote remaining evicted
-    /// victims to L2, and issue one sorted direct `F_NOCACHE` batch for true
-    /// disk misses. Returns `(l2_hits, disk_misses)`.
-    fn fill_layer_slots_with_l2(
+    /// Demote newly L1-admitted experts from the last multi-token verify pass
+    /// that were ONLY requested by rejected draft tokens (`min_tok > accepted`),
+    /// so they are evicted first on the next miss instead of evicting hot L1 experts.
+    pub(super) fn demote_rejected_misses(&self, accepted: usize) {
+        let mut admitted = self.last_verify_admitted.borrow_mut();
+        if admitted.is_empty() {
+            return;
+        }
+        let rejected: Vec<usize> = admitted
+            .drain(..)
+            .filter_map(|(exp, min_tok)| (min_tok > accepted).then_some(exp))
+            .collect();
+        if rejected.is_empty() {
+            return;
+        }
+        if let Some(cache_cell) = &self.cache {
+            cache_cell.borrow_mut().slots.demote_rejected(&rejected);
+        }
+    }
+
+    /// Populate L1 `pools` for `writes` AND optional shared scratch `scratch_reqs`
+    /// (`&[(expert_id, scratch_slot)]`) in ONE single parallel `F_NOCACHE` I/O batch.
+    /// Returns `(l2_hits, disk_misses)` where `disk_misses` includes both L1 and scratch.
+    fn fill_layer_and_scratch_with_l2(
         &self,
         pools: &[SlotArray],
         l2: &mut L2VictimCache,
         writes: &[Fill],
+        scratch_pools: &[SlotArray],
+        scratch_reqs: &[(usize, usize)],
     ) -> Result<(usize, usize)> {
-        if writes.is_empty() {
+        if writes.is_empty() && scratch_reqs.is_empty() {
             return Ok((0, 0));
         }
         let mut l2_hits = 0usize;
@@ -1061,26 +1143,41 @@ impl StreamedExperts {
                 disk_fills.push(fill);
             }
         }
-        let disk_misses = disk_fills.len();
-        if !disk_fills.is_empty() {
+        let disk_misses = disk_fills.len() + scratch_reqs.len();
+        if disk_misses > 0 {
             let t0 = Instant::now();
-            let mut source_fills: Vec<Fill> = Vec::with_capacity(disk_fills.len());
+            let mut source_l1: Vec<Fill> = Vec::with_capacity(disk_fills.len());
+            let mut source_scratch: Vec<(usize, usize)> = Vec::with_capacity(scratch_reqs.len());
             if let Some(l3) = &self.l3 {
-                let reqs: Vec<(usize, usize)> =
+                let reqs_a: Vec<(usize, usize)> =
                     disk_fills.iter().map(|f| (f.expert, f.slot)).collect();
-                let hit_flags = l3.fill_hits(self.layer_idx, pools, &reqs, self.io_lanes)?;
-                for (fill, hit) in disk_fills.into_iter().zip(hit_flags) {
+                let (flags_a, flags_b) = l3.fill_hits_dual(
+                    self.layer_idx,
+                    pools,
+                    &reqs_a,
+                    scratch_pools,
+                    scratch_reqs,
+                    self.io_lanes,
+                )?;
+                for (fill, hit) in disk_fills.into_iter().zip(flags_a) {
                     if !hit {
-                        source_fills.push(fill);
+                        source_l1.push(fill);
+                    }
+                }
+                for (&req, hit) in scratch_reqs.iter().zip(flags_b) {
+                    if !hit {
+                        source_scratch.push(req);
                     }
                 }
             } else {
-                source_fills = disk_fills;
+                source_l1 = disk_fills;
+                source_scratch.extend_from_slice(scratch_reqs);
             }
-            if !source_fills.is_empty() {
-                let mut slot_writes =
-                    Vec::with_capacity(source_fills.len() * self.layer.fields.len());
-                for fill in &source_fills {
+            if !source_l1.is_empty() || !source_scratch.is_empty() {
+                let mut slot_writes = Vec::with_capacity(
+                    (source_l1.len() + source_scratch.len()) * self.layer.fields.len(),
+                );
+                for fill in &source_l1 {
                     let source_row = u32::try_from(fill.expert)
                         .map_err(|_| Error::Contract("expert id overflow"))?;
                     for (field, pool) in self.layer.fields.iter().zip(pools.iter()) {
@@ -1092,10 +1189,25 @@ impl StreamedExperts {
                         });
                     }
                 }
+                for &(exp, sslot) in &source_scratch {
+                    let source_row = u32::try_from(exp)
+                        .map_err(|_| Error::Contract("expert id overflow"))?;
+                    for (field, pool) in self.layer.fields.iter().zip(scratch_pools.iter()) {
+                        slot_writes.push(SlotWrite {
+                            tensor: field,
+                            source_row,
+                            target: pool,
+                            target_slot: sslot,
+                        });
+                    }
+                }
                 self.files.fill_slots(&slot_writes, self.io_lanes)?;
                 if let Some(l3) = &self.l3 {
-                    for fill in &source_fills {
+                    for fill in &source_l1 {
                         l3.enqueue_from_pools(self.layer_idx, fill.expert, pools, fill.slot)?;
+                    }
+                    for &(exp, sslot) in &source_scratch {
+                        l3.enqueue_from_pools(self.layer_idx, exp, scratch_pools, sslot)?;
                     }
                 }
             }
@@ -1105,6 +1217,19 @@ impl StreamedExperts {
                 .set(self.stats.io_ns.get().saturating_add(elapsed));
         }
         Ok((l2_hits, disk_misses))
+    }
+
+    /// Populate L1 `pools` for `writes`: satisfy L2 hits in unified RAM first
+    /// (swapping evicted L1 victims into L2 in-place), demote remaining evicted
+    /// victims to L2, and issue one sorted direct `F_NOCACHE` batch for true
+    /// disk misses. Returns `(l2_hits, disk_misses)`.
+    fn fill_layer_slots_with_l2(
+        &self,
+        pools: &[SlotArray],
+        l2: &mut L2VictimCache,
+        writes: &[Fill],
+    ) -> Result<(usize, usize)> {
+        self.fill_layer_and_scratch_with_l2(pools, l2, writes, &[], &[])
     }
 
     fn read_temp_slot_pools(
@@ -1263,15 +1388,64 @@ impl StreamedExperts {
         };
         let ids_usize: Vec<usize> = active_ids.iter().map(|&id| id as usize).collect();
 
-        let will_hit_disk = ids_usize
+        // Zero-pollution L1 bypass for single-token decode: first-time 1-hit
+        // cold misses (`!resident && !l2 && free==0 && !has_ghost_history`)
+        // read into the shared scratch pool instead of evicting proven hot L1
+        // experts, while recording ghost history so a 2nd hit promotes cleanly.
+        let mut scratch_routes: Vec<(usize, usize, usize)> = Vec::new(); // (orig_idx, expert, scratch_slot)
+        let mut l1_orig_indices: Vec<usize> = Vec::with_capacity(ids_usize.len());
+        let mut l1_ids: Vec<usize> = Vec::with_capacity(ids_usize.len());
+        if let Some(sc) = &self.scratch {
+            if slots.free_len() == 0 {
+                for (idx, &id) in ids_usize.iter().enumerate() {
+                    if !slots.is_resident(id)
+                        && !l2.contains(id)
+                        && !slots.has_ghost_history(id)
+                        && scratch_routes.len() < sc.capacity
+                    {
+                        let sslot = scratch_routes.len();
+                        scratch_routes.push((idx, id, sslot));
+                    } else {
+                        l1_orig_indices.push(idx);
+                        l1_ids.push(id);
+                    }
+                }
+            } else {
+                for (idx, &id) in ids_usize.iter().enumerate() {
+                    l1_orig_indices.push(idx);
+                    l1_ids.push(id);
+                }
+            }
+        } else {
+            for (idx, &id) in ids_usize.iter().enumerate() {
+                l1_orig_indices.push(idx);
+                l1_ids.push(id);
+            }
+        }
+        let scratch_reqs: Vec<(usize, usize)> = scratch_routes
             .iter()
-            .any(|&id| !slots.is_resident(id) && !l2.contains(id));
+            .map(|&(_, exp, sslot)| (exp, sslot))
+            .collect();
+        if !scratch_routes.is_empty() {
+            for &(_, exp, _) in &scratch_routes {
+                slots.record_ghost_miss(exp);
+            }
+            self.stats.decode_scratch_bypasses.set(
+                self.stats.decode_scratch_bypasses.get() + scratch_routes.len() as u64,
+            );
+        }
+
+        let will_hit_disk = !scratch_reqs.is_empty()
+            || l1_ids
+                .iter()
+                .any(|&id| !slots.is_resident(id) && !l2.contains(id));
 
         let mut m_hit: Option<Array> = None;
         let mut step_l2_hits = 0usize;
         let mut step_disk_misses = 0usize;
+        let mut scratch_filled = false;
         let split = slots.ensure_split(
-            &ids_usize,
+            &l1_ids,
             Phase::Decode,
             |hit_routes: &[RouteSlot]| {
                 if will_hit_disk && hit_routes.len() < ids_usize.len() {
@@ -1287,7 +1461,10 @@ impl StreamedExperts {
                     let hit_slots: Vec<u32> = hit_routes.iter().map(|r| r.slot as u32).collect();
                     let hit_experts: Vec<u32> =
                         hit_routes.iter().map(|r| r.expert as u32).collect();
-                    let hit_weights: Vec<f32> = hit_routes.iter().map(|r| w_vec[r.index]).collect();
+                    let hit_weights: Vec<f32> = hit_routes
+                        .iter()
+                        .map(|r| w_vec[l1_orig_indices[r.index]])
+                        .collect();
                     let slot_arr = Array::from_u32(stream, &[1, m_len], &hit_slots)?;
                     let exp_arr = Array::from_u32(stream, &[1, m_len], &hit_experts)?;
                     let w_arr = Array::from_f32(stream, &[1, m_len], &hit_weights)?;
@@ -1310,12 +1487,32 @@ impl StreamedExperts {
                 Ok(())
             },
             |writes| {
-                let (h2, dm) = self.fill_layer_slots_with_l2(pools, l2, writes)?;
+                let sc_pools: &[SlotArray] = self
+                    .scratch
+                    .as_ref()
+                    .map(|s| s.pools.as_slice())
+                    .unwrap_or(&[]);
+                let sc_reqs = if !scratch_filled {
+                    scratch_filled = true;
+                    scratch_reqs.as_slice()
+                } else {
+                    &[]
+                };
+                let (h2, dm) = self.fill_layer_and_scratch_with_l2(
+                    pools, l2, writes, sc_pools, sc_reqs,
+                )?;
                 step_l2_hits += h2;
                 step_disk_misses += dm;
                 Ok(())
             },
         )?;
+        if !scratch_reqs.is_empty() && !scratch_filled {
+            let sc_pools = self.scratch.as_ref().unwrap().pools.as_slice();
+            let (h2, dm) =
+                self.fill_layer_and_scratch_with_l2(pools, l2, &[], sc_pools, &scratch_reqs)?;
+            step_l2_hits += h2;
+            step_disk_misses += dm;
+        }
 
         self.stats
             .decode_l1_hits
@@ -1327,18 +1524,54 @@ impl StreamedExperts {
             .decode_disk_misses
             .set(self.stats.decode_disk_misses.get() + step_disk_misses as u64);
 
-        if let Some(mh) = m_hit {
-            let w_vec = raw_w_cache.as_deref().unwrap();
-            let m_miss = split.misses.len();
-            let miss_slots: Vec<u32> = split.misses.iter().map(|r| r.slot as u32).collect();
-            let miss_experts: Vec<u32> = split.misses.iter().map(|r| r.expert as u32).collect();
-            let miss_weights: Vec<f32> = split.misses.iter().map(|r| w_vec[r.index]).collect();
-            let slot_arr = Array::from_u32(stream, &[1, m_miss], &miss_slots)?;
-            let exp_arr = Array::from_u32(stream, &[1, m_miss], &miss_experts)?;
-            let w_arr = Array::from_f32(stream, &[1, m_miss], &miss_weights)?;
-            let zm = eval_subset(w13, w2, &xe, &slot_arr, &exp_arr, false, false)?;
-            let mm = combine_subset(&zm, &w_arr, &exp_arr, w2_global_scale.as_ref())?;
-            return mh.add(&mm);
+        if !scratch_routes.is_empty() || m_hit.is_some() {
+            let w_vec = match &raw_w_cache {
+                Some(v) => v.as_slice(),
+                None => {
+                    let v = weights.to_f32_vec_ready()?;
+                    raw_w_cache = Some(v);
+                    raw_w_cache.as_deref().unwrap()
+                }
+            };
+            let mut acc = m_hit;
+            if !split.misses.is_empty() {
+                let m_miss = split.misses.len();
+                let miss_slots: Vec<u32> = split.misses.iter().map(|r| r.slot as u32).collect();
+                let miss_experts: Vec<u32> = split.misses.iter().map(|r| r.expert as u32).collect();
+                let miss_weights: Vec<f32> = split
+                    .misses
+                    .iter()
+                    .map(|r| w_vec[l1_orig_indices[r.index]])
+                    .collect();
+                let slot_arr = Array::from_u32(stream, &[1, m_miss], &miss_slots)?;
+                let exp_arr = Array::from_u32(stream, &[1, m_miss], &miss_experts)?;
+                let w_arr = Array::from_f32(stream, &[1, m_miss], &miss_weights)?;
+                let zm = eval_subset(w13, w2, &xe, &slot_arr, &exp_arr, false, false)?;
+                let mm = combine_subset(&zm, &w_arr, &exp_arr, w2_global_scale.as_ref())?;
+                acc = Some(match acc {
+                    Some(prev) => prev.add(&mm)?,
+                    None => mm,
+                });
+            }
+            if !scratch_routes.is_empty() {
+                let sc = self.scratch.as_ref().unwrap();
+                let m_sc = scratch_routes.len();
+                let sc_slots: Vec<u32> = scratch_routes.iter().map(|r| r.2 as u32).collect();
+                let sc_experts: Vec<u32> = scratch_routes.iter().map(|r| r.1 as u32).collect();
+                let sc_weights: Vec<f32> = scratch_routes.iter().map(|r| w_vec[r.0]).collect();
+                let slot_arr = Array::from_u32(stream, &[1, m_sc], &sc_slots)?;
+                let exp_arr = Array::from_u32(stream, &[1, m_sc], &sc_experts)?;
+                let w_arr = Array::from_f32(stream, &[1, m_sc], &sc_weights)?;
+                let zs = eval_subset(&sc.w13, &sc.w2, &xe, &slot_arr, &exp_arr, false, false)?;
+                let ms = combine_subset(&zs, &w_arr, &exp_arr, w2_global_scale.as_ref())?;
+                acc = Some(match acc {
+                    Some(prev) => prev.add(&ms)?,
+                    None => ms,
+                });
+            }
+            if let Some(res) = acc {
+                return Ok(res);
+            }
         }
 
         let (eff_inds_ref, eff_w_ref) = effective_route
@@ -1375,7 +1608,7 @@ impl StreamedExperts {
     {
         let n_tokens = flat.shape()[0];
         let t_sync = Instant::now();
-        let raw_ids = if n_tokens == 1 {
+        let raw_ids = if !pf {
             indices.to_u32_vec_ready()?
         } else {
             indices.to_u32_vec()?
@@ -1842,17 +2075,67 @@ impl StreamedExperts {
             }
 
             let raw_ids = active_raw_ids.as_slice();
+            let mut min_tok = [usize::MAX; EXPERTS];
+            for (p, &id) in raw_ids.iter().enumerate() {
+                let tok = p / top_k;
+                let e = id as usize;
+                if tok < min_tok[e] {
+                    min_tok[e] = tok;
+                }
+            }
             let unique_usize: Vec<usize> = unique.iter().map(|&id| id as usize).collect();
-            let will_hit_disk = unique_usize
-                .iter()
-                .any(|&id| !slots.is_resident(id) && !l2.contains(id));
+
+            // Zero-pollution L1 bypass for multi-token verify: first-time 1-hit
+            // cold misses (`!resident && !l2 && free==0 && !has_ghost_history && count==1`)
+            // read into the shared scratch pool instead of evicting proven hot L1
+            // experts, while recording ghost history for immediate promotion on a 2nd hit.
+            let mut l1_unique: Vec<usize> = Vec::with_capacity(unique_usize.len());
+            let mut scratch_reqs: Vec<(usize, usize)> = Vec::new();
+            let mut scratch_slot_of_exp = [u32::MAX; EXPERTS];
+            if let Some(sc) = &self.scratch {
+                if slots.free_len() == 0 {
+                    for &id in &unique_usize {
+                        if !slots.is_resident(id)
+                            && !l2.contains(id)
+                            && !slots.has_ghost_history(id)
+                            && counts[id] == 1
+                            && scratch_reqs.len() < sc.capacity
+                        {
+                            let sslot = scratch_reqs.len();
+                            scratch_reqs.push((id, sslot));
+                            scratch_slot_of_exp[id] = sslot as u32;
+                        } else {
+                            l1_unique.push(id);
+                        }
+                    }
+                } else {
+                    l1_unique.extend_from_slice(&unique_usize);
+                }
+            } else {
+                l1_unique.extend_from_slice(&unique_usize);
+            }
+            if !scratch_reqs.is_empty() {
+                for &(exp, _) in &scratch_reqs {
+                    slots.record_ghost_miss(exp);
+                }
+                self.stats.decode_scratch_bypasses.set(
+                    self.stats.decode_scratch_bypasses.get() + scratch_reqs.len() as u64,
+                );
+            }
+
+            let will_hit_disk = !scratch_reqs.is_empty()
+                || l1_unique
+                    .iter()
+                    .any(|&id| !slots.is_resident(id) && !l2.contains(id));
 
             let mut z_hit: Option<Array> = None;
             let mut hit_routes_eval: Vec<RouteEntry> = Vec::new();
             let mut step_l2_hits = 0usize;
             let mut step_disk_misses = 0usize;
+            let mut scratch_filled = false;
+            let mut admitted_this_step: Vec<(usize, usize)> = Vec::new();
             let split = slots.ensure_split_weighted(
-                &unique_usize,
+                &l1_unique,
                 Phase::Decode,
                 n_tokens as u64,
                 |id| counts[id].max(1) as f64,
@@ -1901,12 +2184,40 @@ impl StreamedExperts {
                     Ok(())
                 },
                 |writes| {
-                    let (h2, dm) = self.fill_layer_slots_with_l2(pools, l2, writes)?;
+                    for w in writes {
+                        admitted_this_step.push((w.expert, min_tok[w.expert]));
+                    }
+                    let sc_pools: &[SlotArray] = self
+                        .scratch
+                        .as_ref()
+                        .map(|s| s.pools.as_slice())
+                        .unwrap_or(&[]);
+                    let sc_reqs = if !scratch_filled {
+                        scratch_filled = true;
+                        scratch_reqs.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let (h2, dm) = self.fill_layer_and_scratch_with_l2(
+                        pools, l2, writes, sc_pools, sc_reqs,
+                    )?;
                     step_l2_hits += h2;
                     step_disk_misses += dm;
                     Ok(())
                 },
             )?;
+            if !scratch_reqs.is_empty() && !scratch_filled {
+                let sc_pools = self.scratch.as_ref().unwrap().pools.as_slice();
+                let (h2, dm) =
+                    self.fill_layer_and_scratch_with_l2(pools, l2, &[], sc_pools, &scratch_reqs)?;
+                step_l2_hits += h2;
+                step_disk_misses += dm;
+            }
+            {
+                let mut prev = self.last_verify_admitted.borrow_mut();
+                prev.clear();
+                prev.extend_from_slice(&admitted_this_step);
+            }
 
             self.stats
                 .decode_l1_hits
@@ -1918,42 +2229,123 @@ impl StreamedExperts {
                 .decode_disk_misses
                 .set(self.stats.decode_disk_misses.get() + step_disk_misses as u64);
 
-            if let Some(zh) = z_hit {
-                let mut miss_slot_of_exp = [u32::MAX; EXPERTS];
-                for m in &split.misses {
-                    miss_slot_of_exp[m.expert] = m.slot as u32;
-                }
-                let mut miss_routes = Vec::with_capacity(total - hit_routes_eval.len());
-                for (p, &expert) in raw_ids.iter().enumerate() {
-                    let s = miss_slot_of_exp[expert as usize];
-                    if s != u32::MAX {
-                        miss_routes.push(RouteEntry {
-                            orig_pos: p,
-                            tok: (p / top_k) as u32,
-                            slot: s,
-                            expert,
-                        });
+            if z_hit.is_some() || !scratch_reqs.is_empty() {
+                let mut chunks: Vec<Array> = Vec::with_capacity(3);
+                let mut inv = vec![0u32; total];
+                let mut cursor = 0usize;
+                if let Some(zh) = z_hit {
+                    for (pos, r) in hit_routes_eval.iter().enumerate() {
+                        inv[r.orig_pos] = (cursor + pos) as u32;
+                    }
+                    cursor += hit_routes_eval.len();
+                    chunks.push(zh);
+                    // Only L1 misses remain for the L1 pool.
+                    let mut miss_slot_of_exp = [u32::MAX; EXPERTS];
+                    for m in &split.misses {
+                        miss_slot_of_exp[m.expert] = m.slot as u32;
+                    }
+                    let mut miss_routes = Vec::new();
+                    for (p, &expert) in raw_ids.iter().enumerate() {
+                        let s = miss_slot_of_exp[expert as usize];
+                        if s != u32::MAX {
+                            miss_routes.push(RouteEntry {
+                                orig_pos: p,
+                                tok: (p / top_k) as u32,
+                                slot: s,
+                                expert,
+                            });
+                        }
+                    }
+                    if !miss_routes.is_empty() {
+                        let zm = eval_sorted_routes(
+                            stream,
+                            flat,
+                            hidden,
+                            w13,
+                            w2,
+                            &mut miss_routes,
+                            false,
+                            eval_subset,
+                        )?;
+                        for (pos, r) in miss_routes.iter().enumerate() {
+                            inv[r.orig_pos] = (cursor + pos) as u32;
+                        }
+                        cursor += miss_routes.len();
+                        chunks.push(zm);
+                    }
+                } else {
+                    // No overlapped hit chunk: evaluate all L1 hits + L1 misses together.
+                    let mut slot_of_exp = [u32::MAX; EXPERTS];
+                    for (&exp, &slot) in l1_unique.iter().zip(split.slots.iter()) {
+                        slot_of_exp[exp] = slot as u32;
+                    }
+                    let mut l1_routes = Vec::with_capacity(total);
+                    for (p, &expert) in raw_ids.iter().enumerate() {
+                        let s = slot_of_exp[expert as usize];
+                        if s != u32::MAX {
+                            l1_routes.push(RouteEntry {
+                                orig_pos: p,
+                                tok: (p / top_k) as u32,
+                                slot: s,
+                                expert,
+                            });
+                        }
+                    }
+                    if !l1_routes.is_empty() {
+                        let zl = eval_sorted_routes(
+                            stream,
+                            flat,
+                            hidden,
+                            w13,
+                            w2,
+                            &mut l1_routes,
+                            false,
+                            eval_subset,
+                        )?;
+                        for (pos, r) in l1_routes.iter().enumerate() {
+                            inv[r.orig_pos] = (cursor + pos) as u32;
+                        }
+                        cursor += l1_routes.len();
+                        chunks.push(zl);
                     }
                 }
-                let zm = eval_sorted_routes(
-                    stream,
-                    flat,
-                    hidden,
-                    w13,
-                    w2,
-                    &mut miss_routes,
-                    false,
-                    eval_subset,
-                )?;
-                let z_all = Array::concat(&[&zh, &zm], 0)?;
-                let mut inv = vec![0u32; total];
-                let n_hit = hit_routes_eval.len();
-                for (pos, r) in hit_routes_eval.iter().enumerate() {
-                    inv[r.orig_pos] = pos as u32;
+                if !scratch_reqs.is_empty() {
+                    let sc = self.scratch.as_ref().unwrap();
+                    let mut sc_routes = Vec::with_capacity(scratch_reqs.len());
+                    for (p, &expert) in raw_ids.iter().enumerate() {
+                        let s = scratch_slot_of_exp[expert as usize];
+                        if s != u32::MAX {
+                            sc_routes.push(RouteEntry {
+                                orig_pos: p,
+                                tok: (p / top_k) as u32,
+                                slot: s,
+                                expert,
+                            });
+                        }
+                    }
+                    if !sc_routes.is_empty() {
+                        let zs = eval_sorted_routes(
+                            stream,
+                            flat,
+                            hidden,
+                            &sc.w13,
+                            &sc.w2,
+                            &mut sc_routes,
+                            false,
+                            eval_subset,
+                        )?;
+                        for (pos, r) in sc_routes.iter().enumerate() {
+                            inv[r.orig_pos] = (cursor + pos) as u32;
+                        }
+                        chunks.push(zs);
+                    }
                 }
-                for (pos, r) in miss_routes.iter().enumerate() {
-                    inv[r.orig_pos] = (n_hit + pos) as u32;
-                }
+                let z_all = if chunks.len() == 1 {
+                    chunks.pop().unwrap()
+                } else {
+                    let refs: Vec<&Array> = chunks.iter().collect();
+                    Array::concat(&refs, 0)?
+                };
                 let inv_arr = Array::from_u32(stream, &[total], &inv)?;
                 return Ok(StreamedMoeOutput {
                     z: z_all,
@@ -1964,7 +2356,7 @@ impl StreamedExperts {
             }
 
             let mut slot_of_exp = [u32::MAX; EXPERTS];
-            for (&exp, &slot) in unique_usize.iter().zip(split.slots.iter()) {
+            for (&exp, &slot) in l1_unique.iter().zip(split.slots.iter()) {
                 slot_of_exp[exp] = slot as u32;
             }
             let mut routes: Vec<RouteEntry> = raw_ids
