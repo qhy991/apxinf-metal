@@ -2207,37 +2207,29 @@ impl MetalInkling2 {
             )?;
             w2.gather_qmm(&act, None, slot_idx, sorted)
         };
-        let moe_out = experts.run_moe(stream, flat, inds, weights, false, eval_moe_subset)?;
-        let (eff_inds, eff_weights) = moe_out
-            .effective_route
-            .as_ref()
-            .map(|(i, w)| (i, w))
-            .unwrap_or((inds, weights));
-        let m_flat = if let Some(inv) = &moe_out.inv {
-            let s2_opt = if let Some(gs) = &moe_out.w2_global_scale {
-                let flat_i = eff_inds.reshape(&[eff_inds.numel()])?;
-                let gathered = gs.take(&flat_i, 0)?.reshape(eff_inds.shape())?;
-                Some(gathered.mul(&self.consts.nvfp4_inv)?)
-            } else {
-                None
+        let combine_moe_subset =
+            |z: &Array, w: &Array, exp_idx: &Array, w2_gs: Option<&Array>| -> Result<Array> {
+                let nv2 = w2_gs.is_some();
+                self.kernels.moe.moe_combine_rows(
+                    z,
+                    w,
+                    exp_idx,
+                    w2_gs,
+                    if nv2 {
+                        Some(&self.consts.nvfp4_inv)
+                    } else {
+                        None
+                    },
+                )
             };
-            self.kernels
-                .moe
-                .moe_combine_sorted(&moe_out.z, inv, eff_weights, s2_opt.as_ref())?
-        } else {
-            let nv2 = moe_out.w2_global_scale.is_some();
-            self.kernels.moe.moe_combine_rows(
-                &moe_out.z,
-                eff_weights,
-                eff_inds,
-                moe_out.w2_global_scale.as_ref(),
-                if nv2 {
-                    Some(&self.consts.nvfp4_inv)
-                } else {
-                    None
-                },
-            )?
-        };
+        let m_flat = experts.run_moe_decode_combined(
+            stream,
+            flat,
+            inds,
+            weights,
+            eval_moe_subset,
+            combine_moe_subset,
+        )?;
         let m = m_flat.reshape(&[b, length, hidden])?;
 
         // 5. Compiled `_post_tail` (fused mlp_conv + residual finish).
@@ -2267,12 +2259,18 @@ impl MetalInkling2 {
         let out_h = tail_outs[0].clone();
         // Launch GPU evaluation of this layer's MoE + tail immediately so Metal
         // runs concurrently while the host prepares the next layer's compiled graph.
-        stream.async_eval(&[
-            out_h.clone(),
-            tail_outs[1].clone(),
-            tail_outs[2].clone(),
-            tail_outs[3].clone(),
-        ])?;
+        if std::env::var("APXINF_INKLING2_STREAM_LAYER_FLUSH")
+            .ok()
+            .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true)
+        {
+            stream.async_eval(&[
+                out_h.clone(),
+                tail_outs[1].clone(),
+                tail_outs[2].clone(),
+                tail_outs[3].clone(),
+            ])?;
+        }
 
         visit_cache.conv[0] =
             ConvSlotState::Rows([pre_outs.remove(7), pre_outs.remove(7), pre_outs.remove(7)]);
@@ -2292,7 +2290,8 @@ impl MetalInkling2 {
         Ok(out_h)
     }
 
-    /// Eager prefill/general forward for a single layer visit (`L > 1` chunked prefill or unallocated KV).
+    /// Eager prefill/general forward for a single layer visit (`L > 1` chunked prefill,
+    /// streamed speculative verify, or unallocated KV).
     #[allow(clippy::too_many_arguments)]
     fn run_layer_eager(
         &self,
@@ -2302,6 +2301,7 @@ impl MetalInkling2 {
         visit_cache: &mut VisitCache,
         bank: Option<(&[Array], &Array)>,
         tau: Option<&Array>,
+        record_verify_windows: bool,
     ) -> Result<Array> {
         let stream = self.stream();
         let dtype = h.dtype();
@@ -2827,9 +2827,26 @@ impl MetalInkling2 {
                                is_pf: bool|
          -> Result<Array> {
             let y13 = w13.gather_qmm(xe, None, slot_idx, sorted)?;
-            let act = if is_pf && sorted {
-                let nv13 = w13.mode == QuantMode::Nvfp4;
+            let nv13 = w13.mode == QuantMode::Nvfp4;
+            let act = if (is_pf || record_verify_windows) && sorted {
                 self.kernels.moe.prefill_moe_swiglu_v4(
+                    &y13,
+                    expert_idx,
+                    if nv13 {
+                        w13.global_scale.as_ref()
+                    } else {
+                        None
+                    },
+                    if nv13 {
+                        Some(&self.consts.nvfp4_inv)
+                    } else {
+                        None
+                    },
+                    &self.consts.gcap,
+                    &self.consts.ucap,
+                )?
+            } else if record_verify_windows {
+                self.kernels.moe.moe_swiglu_scaled(
                     &y13,
                     expert_idx,
                     if nv13 {
@@ -2915,12 +2932,25 @@ impl MetalInkling2 {
         } else {
             None
         };
-        let m_flat = if pf && do_sort {
-            self.kernels.moe.moe_combine_sorted(
+        let m_flat = if let Some(inv_o) = inv
+            .as_ref()
+            .filter(|_| (pf && do_sort) || record_verify_windows)
+        {
+            self.kernels
+                .moe
+                .moe_combine_sorted(&z, inv_o, eff_weights, s2_opt.as_ref())?
+        } else if record_verify_windows {
+            let nv2 = w2_global_scale.is_some();
+            self.kernels.moe.moe_combine_rows(
                 &z,
-                inv.as_ref().unwrap(),
                 eff_weights,
-                s2_opt.as_ref(),
+                eff_inds,
+                w2_global_scale.as_ref(),
+                if nv2 {
+                    Some(&self.consts.nvfp4_inv)
+                } else {
+                    None
+                },
             )?
         } else {
             let z_u = if let Some(inv_o) = inv {
@@ -2955,6 +2985,16 @@ impl MetalInkling2 {
             residual.add(&m_c.cast(MlxDType::F32)?)?.cast(dtype)?
         };
 
+        let verify_windows = if record_verify_windows {
+            Some([
+                ks_next.clone(),
+                vs_next.clone(),
+                s2_next.clone(),
+                s3_next.clone(),
+            ])
+        } else {
+            None
+        };
         let next_states = [ks_next, vs_next, s2_next, s3_next];
         for (slot, win) in next_states.into_iter().enumerate() {
             let wlen = win.shape()[1];
@@ -2963,14 +3003,14 @@ impl MetalInkling2 {
             } else {
                 win
             };
-            if slot == 3 && self.is_streamed() {
+            if slot == 3 && self.is_streamed() && !record_verify_windows {
                 // Materialize both MoE consumers. The next routing read fences
                 // this stream before the next layer gathers its expert rows.
                 stream.async_eval(&[out_h.clone(), tail.clone()])?;
             }
             visit_cache.conv[slot] = ConvSlotState::Array(tail);
         }
-        visit_cache.verify_windows = None;
+        visit_cache.verify_windows = verify_windows;
         Ok(out_h)
     }
 
@@ -3099,6 +3139,8 @@ impl MetalInkling2 {
                     layer_tau,
                 )
             } else {
+                let record_verify_windows =
+                    self.is_streamed() && exact_verify && length > 1 && length <= VERIFY_MAX_ROWS;
                 self.run_layer_eager(
                     &layer,
                     &h,
@@ -3106,6 +3148,7 @@ impl MetalInkling2 {
                     &mut visit_cache,
                     bank_ref,
                     layer_tau,
+                    record_verify_windows,
                 )
             };
             self.cache.visits[visit] = visit_cache;
@@ -4985,6 +5028,241 @@ impl Drop for Inkling2MtpSequence<'_> {
     }
 }
 
+/// Zero-RAM, bit-exact greedy N-gram copy speculative sequence for streamed
+/// Inkling-2-Small (`oq4e-stream`). When an earlier >=3-token suffix repeats in
+/// history (common in SVG, code, JSON, and structured text), verifies `[anchor,
+/// d_0..d_{k-1}]` in one batched streamed pass and rolls back rejected KV/conv
+/// entries atomically via `mtp_partial_rollback`. On non-repetitive prose where
+/// no N-gram matches, runs the exact single-token compiled decode path with
+/// zero overhead.
+struct StreamNgramSequence<'a> {
+    model: &'a mut MetalInkling2,
+    first_pending: Option<Array>,
+    anchor: Option<u32>,
+    buffer: VecDeque<u32>,
+    hist: Vec<u32>,
+    emitted: usize,
+    max_new: usize,
+    draft_k: usize,
+    draft_k_wide: usize,
+    min_match: usize,
+    ng_full: bool,
+    ngram_cycles: usize,
+    ngram_proposed: usize,
+    ngram_accepted: usize,
+    failed: bool,
+    finished: bool,
+}
+
+impl<'a> StreamNgramSequence<'a> {
+    fn new(model: &'a mut MetalInkling2, first_logits: Array) -> Result<Self> {
+        let v = model.config.text_config.vocab_size;
+        let max_new = model.planned_max_new;
+        let first_pending = first_logits
+            .reshape(&[1, v])?
+            .argmax(-1)?
+            .reshape(&[])?
+            .cast(MlxDType::U32)?;
+        model
+            .stream()
+            .async_eval(std::slice::from_ref(&first_pending))?;
+        let hist = model.cached_prompt_tokens.clone();
+        let draft_k = std::env::var("APXINF_INKLING2_STREAM_NGRAM_K")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&k| (1..=8).contains(&k))
+            .unwrap_or(6);
+        let min_match = std::env::var("APXINF_INKLING2_STREAM_NGRAM_MIN")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&m| (2..=12).contains(&m))
+            .unwrap_or(3);
+        Ok(Self {
+            model,
+            first_pending: Some(first_pending),
+            anchor: None,
+            buffer: VecDeque::new(),
+            hist,
+            emitted: 0,
+            max_new,
+            draft_k,
+            draft_k_wide: (draft_k + 2).min(VERIFY_MAX_ROWS - 1),
+            min_match,
+            ng_full: false,
+            ngram_cycles: 0,
+            ngram_proposed: 0,
+            ngram_accepted: 0,
+            failed: false,
+            finished: false,
+        })
+    }
+
+    fn step(&mut self, lookahead: bool) -> Result<GeneratedToken> {
+        if let Some(first_arr) = self.first_pending.take() {
+            let tok = first_arr.to_u32_scalar()?;
+            self.anchor = Some(tok);
+            self.emitted += 1;
+            return Ok(GeneratedToken {
+                token_id: tok,
+                logprob: None,
+            });
+        }
+        if let Some(tok) = self.buffer.pop_front() {
+            self.emitted += 1;
+            return Ok(GeneratedToken {
+                token_id: tok,
+                logprob: None,
+            });
+        }
+        let anchor = self
+            .anchor
+            .ok_or(Error::Contract("StreamNgramSequence missing anchor"))?;
+        let rem_draft = if !lookahead {
+            0
+        } else if self.max_new > self.emitted + 1 {
+            self.max_new - self.emitted - 1
+        } else if self.max_new == 0 {
+            self.draft_k_wide
+        } else {
+            0
+        };
+        let want = if self.ng_full {
+            self.draft_k_wide
+        } else {
+            self.draft_k
+        }
+        .min(rem_draft)
+        .min(VERIFY_MAX_ROWS - 1);
+
+        let proposals = if want > 0 {
+            ngram_copy_proposal(&self.hist, want, self.min_match, NGRAM_MAX_MATCH)
+        } else {
+            None
+        };
+
+        let stream = self.model.stream().clone();
+        if let Some(props) = proposals {
+            let k = props.len();
+            let need = self.model.cache.offset() + k + 1;
+            if self.model.cache.capacity() < need {
+                self.model
+                    .cache
+                    .reserve_capacity(&stream, need + 64, MlxDType::BF16)?;
+            }
+            let mut batch = Vec::with_capacity(k + 1);
+            batch.push(anchor);
+            batch.extend_from_slice(&props);
+            let ids = Array::from_u32(&stream, &[1, k + 1], &batch)?;
+            let (hidden, _) = self.model.forward_backbone(&ids, &[], true)?;
+            let logits = self.model.logits_from_hidden(&hidden, false)?;
+            let v = self.model.config.text_config.vocab_size;
+            let targets = logits
+                .reshape(&[k + 1, v])?
+                .argmax(-1)?
+                .cast(MlxDType::U32)?
+                .to_u32_vec()?;
+            let mut a = 0usize;
+            while a < k && props[a] == targets[a] {
+                a += 1;
+            }
+            if !self.model.cache.mtp_partial_rollback(a, k)? {
+                return Err(Error::Other(
+                    "streamed N-gram verify rollback found no conv windows".into(),
+                ));
+            }
+            self.ngram_cycles += 1;
+            self.ngram_proposed += k;
+            self.ngram_accepted += a;
+            self.ng_full = a == k;
+
+            let bonus = targets[a];
+            self.anchor = Some(bonus);
+            let first = if a > 0 {
+                for &t in &props[1..a] {
+                    self.buffer.push_back(t);
+                }
+                self.buffer.push_back(bonus);
+                props[0]
+            } else {
+                bonus
+            };
+            self.emitted += 1;
+            return Ok(GeneratedToken {
+                token_id: first,
+                logprob: None,
+            });
+        }
+
+        self.ng_full = false;
+        let need = self.model.cache.offset() + 1;
+        if self.model.cache.capacity() < need {
+            self.model
+                .cache
+                .reserve_capacity(&stream, need + 64, MlxDType::BF16)?;
+        }
+        let ids = Array::from_u32(&stream, &[1, 1], &[anchor])?;
+        let (hidden, _) = self.model.forward_backbone(&ids, &[], false)?;
+        let logits = self.model.logits_from_hidden(&hidden, false)?;
+        let v = self.model.config.text_config.vocab_size;
+        let tok = logits
+            .reshape(&[1, v])?
+            .argmax(-1)?
+            .reshape(&[])?
+            .cast(MlxDType::U32)?
+            .to_u32_scalar()?;
+        self.anchor = Some(tok);
+        self.emitted += 1;
+        Ok(GeneratedToken {
+            token_id: tok,
+            logprob: None,
+        })
+    }
+}
+
+impl TokenSequence for StreamNgramSequence<'_> {
+    fn next(&mut self, lookahead: bool) -> Result<GeneratedToken> {
+        let res = self.step(lookahead);
+        self.failed |= res.is_err();
+        if let Ok(tok) = &res {
+            self.hist.push(tok.token_id);
+        }
+        res
+    }
+
+    fn finish(mut self: Box<Self>, _published: usize) -> Result<()> {
+        let res = self.model.stream().synchronize();
+        if self.ngram_cycles > 0
+            && (decode_trace_enabled()
+                || std::env::var("APXINF_INKLING2_STREAM_STATS")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")))
+        {
+            eprintln!(
+                "inkling2-stream ngram: cycles={} proposed={} accepted={} ({:.1}%) emitted={}",
+                self.ngram_cycles,
+                self.ngram_proposed,
+                self.ngram_accepted,
+                100.0 * self.ngram_accepted as f64 / self.ngram_proposed.max(1) as f64,
+                self.emitted,
+            );
+        }
+        if self.failed {
+            self.model.reset();
+        }
+        self.finished = true;
+        res
+    }
+}
+
+impl Drop for StreamNgramSequence<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.model.stream().synchronize();
+            self.model.reset();
+        }
+    }
+}
+
 impl LlmTrait for MetalInkling2 {
     fn load(
         _config: ModelConfig,
@@ -5241,6 +5519,19 @@ impl LlmTrait for MetalInkling2 {
                         first_arr,
                         MtpSampling::Greedy,
                     )?));
+                }
+                if self.is_streamed()
+                    && std::env::var("APXINF_INKLING2_STREAM_NGRAM")
+                        .ok()
+                        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+                {
+                    if trace {
+                        eprintln!(
+                            "inkling2 decode trace: sequence=stream-ngram selection={:?} max_new={}",
+                            params.selection, self.planned_max_new,
+                        );
+                    }
+                    return Ok(Box::new(StreamNgramSequence::new(self, first_arr)?));
                 }
                 if trace {
                     eprintln!(

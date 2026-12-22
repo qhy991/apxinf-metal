@@ -51,8 +51,8 @@ const DEFAULT_L3_NVME_CACHE_GB: usize = 128;
 /// L2 host-RAM cache is also active (pure external SSD mode).
 const DEFAULT_L1_HEADROOM_BYTES: usize = 14_500 * 1024 * 1024;
 /// Tighter L1 headroom when L3 NVMe replaces L2 host RAM (`L2 = 0`), allowing
-/// ~77 L1 slots/layer (~69.5 GiB MLX peak, safely below the ~71.2 GiB cliff).
-const L3_L1_HEADROOM_BYTES: usize = 9_500 * 1024 * 1024;
+/// ~82 L1 slots/layer (~74.0 GiB MLX peak, safely below the ~75.5 GiB cliff).
+const L3_L1_HEADROOM_BYTES: usize = 5_200 * 1024 * 1024;
 /// Minimum experts kept per decode layer when opt-in `APXINF_INKLING2_MISS_PRUNE`
 /// skips low-weight cold misses.
 const MISS_PRUNE_MIN_KEEP: usize = 4;
@@ -229,24 +229,49 @@ impl Drop for StreamStatsInner {
 
 /// Strictly-exclusive host-RAM victim cache for one layer.
 /// Stores each evicted expert as one contiguous `Vec<u8>` concatenating all
-/// `layer.fields` rows in order. Buffers are allocated lazily up to `capacity`
-/// and reused in-place on eviction.
+/// `layer.fields` rows in order. Buffers are pre-allocated and page-touched at
+/// construction so hot decode L2 promotions use pure vectorized `memcpy`
+/// (~0.2–0.4 ms) with zero OS zero-fill page faults.
 struct L2VictimCache {
     capacity: usize,
     expert_bytes: usize,
     tick: u64,
     entries: HashMap<usize, (u64, Vec<u8>)>,
     free_bufs: Vec<Vec<u8>>,
+    scratch: Vec<u8>,
 }
 
 impl L2VictimCache {
     fn new(capacity: usize, expert_bytes: usize) -> Self {
+        let mut free_bufs = Vec::with_capacity(capacity);
+        let mut scratch = Vec::new();
+        if capacity > 0 && expert_bytes > 0 {
+            // Pre-allocate and touch one byte per 16 KiB Apple Silicon page so
+            // decode-time L2 demotions never trigger kernel zero-fill faults.
+            const PAGE: usize = 16 * 1024;
+            for _ in 0..capacity {
+                let mut buf = vec![0u8; expert_bytes];
+                let mut p = 0usize;
+                while p < expert_bytes {
+                    buf[p] = 0;
+                    p += PAGE;
+                }
+                free_bufs.push(buf);
+            }
+            scratch = vec![0u8; expert_bytes];
+            let mut p = 0usize;
+            while p < expert_bytes {
+                scratch[p] = 0;
+                p += PAGE;
+            }
+        }
         Self {
             capacity,
             expert_bytes,
             tick: 0,
             entries: HashMap::with_capacity(capacity),
-            free_bufs: Vec::new(),
+            free_bufs,
+            scratch,
         }
     }
 
@@ -300,7 +325,8 @@ impl L2VictimCache {
     }
 
     /// Promote `expert` from L2 into L1 `slot`. If `evicted` was occupying
-    /// `slot`, swap its bytes in-place into L2 with zero allocation.
+    /// `slot`, copy the victim out into `self.scratch` and copy the L2 hit in
+    /// using contiguous `memcpy` (~0.4 ms vs ~1.4 ms NVMe), then O(1) swap buffers.
     fn promote_into_l1(
         &mut self,
         pools: &[SlotArray],
@@ -313,12 +339,17 @@ impl L2VictimCache {
         };
         if let Some(ev) = evicted {
             if self.capacity > 0 && ev != expert {
+                if self.scratch.len() != self.expert_bytes {
+                    self.scratch.resize(self.expert_bytes, 0);
+                }
                 let mut offset = 0usize;
                 for pool in pools {
                     let stride = pool.row_stride();
-                    pool.swap_slot_with(slot, &mut buf[offset..offset + stride])?;
+                    pool.read_slot_into(slot, &mut self.scratch[offset..offset + stride])?;
+                    pool.write_slot_from(slot, &buf[offset..offset + stride])?;
                     offset += stride;
                 }
+                std::mem::swap(&mut buf, &mut self.scratch);
                 self.tick = self.tick.wrapping_add(1);
                 self.entries.insert(ev, (self.tick, buf));
                 return Ok(true);
@@ -855,7 +886,8 @@ pub(super) fn load(
         report_on_drop: env_flag("APXINF_INKLING2_STREAM_STATS"),
     });
 
-    let mut experts = Vec::with_capacity(layout.layers.len());
+    let num_layers = layout.layers.len();
+    let mut experts = Vec::with_capacity(num_layers);
     for (i, layer) in layout.layers.into_iter().enumerate() {
         let global = if layer.spec == QuantSpec::NVFP4 {
             let mut scale = |proj: &str| {
@@ -1101,6 +1133,191 @@ impl StreamedExperts {
         let arrays = pools.iter().map(|p| p.array().clone()).collect();
         let (w13, w2) = build_projections(self.layer.spec, arrays, self.global.clone())?;
         Ok((pools, w13, w2))
+    }
+
+    /// Single-token decode fast path that overlaps NOT ONLY hit expert GEMMs
+    /// (`w13+swiglu+w2`) but also hit-side weighted `moe_combine_rows` inside
+    /// `stream.async_eval` before NVMe reads, eliminating post-I/O `concat`,
+    /// `inv`, `gs.take`, and `moe_combine_sorted` overhead.
+    pub(super) fn run_moe_decode_combined<F, C>(
+        &self,
+        stream: &Stream,
+        flat: &Array,
+        indices: &Array,
+        weights: &Array,
+        mut eval_subset: F,
+        mut combine_subset: C,
+    ) -> Result<Array>
+    where
+        F: FnMut(
+            &ExpertProjWeight,
+            &ExpertProjWeight,
+            &Array,
+            &Array,
+            &Array,
+            bool,
+            bool,
+        ) -> Result<Array>,
+        C: FnMut(&Array, &Array, &Array, Option<&Array>) -> Result<Array>,
+    {
+        let t_sync = Instant::now();
+        let raw_ids = indices.to_u32_vec_ready()?;
+        self.stats.route_sync_ns.set(
+            self.stats
+                .route_sync_ns
+                .get()
+                .saturating_add(t_sync.elapsed().as_nanos() as u64),
+        );
+        if raw_ids.is_empty() || raw_ids.iter().any(|&id| id as usize >= EXPERTS) {
+            return Err(Error::Contract("invalid Small router output"));
+        }
+        let hidden = flat.shape()[1];
+        let w2_global_scale = self.global.as_ref().map(|(_, g2)| g2.clone());
+
+        let Some(cache_cell) = &self.cache else {
+            let out = self.run_uncached(
+                stream,
+                flat,
+                indices,
+                &raw_ids,
+                1,
+                hidden,
+                indices.shape()[1],
+                false,
+                w2_global_scale,
+                &mut eval_subset,
+            )?;
+            return combine_subset(&out.z, weights, indices, out.w2_global_scale.as_ref());
+        };
+
+        let xe = flat.reshape(&[1, 1, 1, hidden])?;
+        let mut cache = cache_cell.borrow_mut();
+        let LayerSlotCache {
+            pools,
+            w13,
+            w2,
+            slots,
+            l2,
+        } = &mut *cache;
+
+        let mut raw_w_cache: Option<Vec<f32>> = None;
+        let mut effective_route: Option<(Array, Array)> = None;
+        let active_ids: Vec<u32> = if self.miss_prune_threshold > 0.0
+            && raw_ids
+                .iter()
+                .any(|&id| !slots.is_resident(id as usize) && !l2.contains(id as usize))
+        {
+            let raw_w = weights.to_f32_vec_ready()?;
+            if let Some((kept_ids, renorm_w, pruned)) = prune_low_weight_misses(
+                &raw_ids,
+                &raw_w,
+                |id| slots.is_resident(id) || l2.contains(id),
+                self.miss_prune_threshold,
+            ) {
+                self.stats
+                    .decode_pruned_misses
+                    .set(self.stats.decode_pruned_misses.get() + pruned as u64);
+                let k_len = kept_ids.len();
+                let eff_inds = Array::from_u32(stream, &[1, k_len], &kept_ids)?;
+                let eff_w = Array::from_f32(stream, &[1, k_len], &renorm_w)?;
+                effective_route = Some((eff_inds, eff_w));
+                raw_w_cache = Some(renorm_w);
+                kept_ids
+            } else {
+                raw_w_cache = Some(raw_w);
+                raw_ids
+            }
+        } else {
+            raw_ids
+        };
+        let ids_usize: Vec<usize> = active_ids.iter().map(|&id| id as usize).collect();
+
+        let will_hit_disk = ids_usize
+            .iter()
+            .any(|&id| !slots.is_resident(id) && !l2.contains(id));
+
+        let mut m_hit: Option<Array> = None;
+        let mut step_l2_hits = 0usize;
+        let mut step_disk_misses = 0usize;
+        let split = slots.ensure_split(
+            &ids_usize,
+            Phase::Decode,
+            |hit_routes: &[RouteSlot]| {
+                if will_hit_disk && hit_routes.len() < ids_usize.len() {
+                    let w_vec = match &raw_w_cache {
+                        Some(v) => v.as_slice(),
+                        None => {
+                            let v = weights.to_f32_vec_ready()?;
+                            raw_w_cache = Some(v);
+                            raw_w_cache.as_deref().unwrap()
+                        }
+                    };
+                    let m_len = hit_routes.len();
+                    let hit_slots: Vec<u32> = hit_routes.iter().map(|r| r.slot as u32).collect();
+                    let hit_experts: Vec<u32> =
+                        hit_routes.iter().map(|r| r.expert as u32).collect();
+                    let hit_weights: Vec<f32> = hit_routes.iter().map(|r| w_vec[r.index]).collect();
+                    let slot_arr = Array::from_u32(stream, &[1, m_len], &hit_slots)?;
+                    let exp_arr = Array::from_u32(stream, &[1, m_len], &hit_experts)?;
+                    let w_arr = Array::from_f32(stream, &[1, m_len], &hit_weights)?;
+                    let t_gpu = Instant::now();
+                    let zh = eval_subset(w13, w2, &xe, &slot_arr, &exp_arr, false, false)?;
+                    let mh = combine_subset(&zh, &w_arr, &exp_arr, w2_global_scale.as_ref())?;
+                    // Hide BOTH hit expert GEMMs AND hit weighted combine behind NVMe I/O.
+                    stream.async_eval(std::slice::from_ref(&mh))?;
+                    self.stats.gpu_build_ns.set(
+                        self.stats
+                            .gpu_build_ns
+                            .get()
+                            .saturating_add(t_gpu.elapsed().as_nanos() as u64),
+                    );
+                    m_hit = Some(mh);
+                    self.stats
+                        .decode_overlaps
+                        .set(self.stats.decode_overlaps.get() + 1);
+                }
+                Ok(())
+            },
+            |writes| {
+                let (h2, dm) = self.fill_layer_slots_with_l2(pools, l2, writes)?;
+                step_l2_hits += h2;
+                step_disk_misses += dm;
+                Ok(())
+            },
+        )?;
+
+        self.stats
+            .decode_l1_hits
+            .set(self.stats.decode_l1_hits.get() + split.hits.len() as u64);
+        self.stats
+            .decode_l2_hits
+            .set(self.stats.decode_l2_hits.get() + step_l2_hits as u64);
+        self.stats
+            .decode_disk_misses
+            .set(self.stats.decode_disk_misses.get() + step_disk_misses as u64);
+
+        if let Some(mh) = m_hit {
+            let w_vec = raw_w_cache.as_deref().unwrap();
+            let m_miss = split.misses.len();
+            let miss_slots: Vec<u32> = split.misses.iter().map(|r| r.slot as u32).collect();
+            let miss_experts: Vec<u32> = split.misses.iter().map(|r| r.expert as u32).collect();
+            let miss_weights: Vec<f32> = split.misses.iter().map(|r| w_vec[r.index]).collect();
+            let slot_arr = Array::from_u32(stream, &[1, m_miss], &miss_slots)?;
+            let exp_arr = Array::from_u32(stream, &[1, m_miss], &miss_experts)?;
+            let w_arr = Array::from_f32(stream, &[1, m_miss], &miss_weights)?;
+            let zm = eval_subset(w13, w2, &xe, &slot_arr, &exp_arr, false, false)?;
+            let mm = combine_subset(&zm, &w_arr, &exp_arr, w2_global_scale.as_ref())?;
+            return mh.add(&mm);
+        }
+
+        let (eff_inds_ref, eff_w_ref) = effective_route
+            .as_ref()
+            .map(|(i, w)| (i, w))
+            .unwrap_or((indices, weights));
+        let slot_ids: Vec<u32> = split.slots.iter().map(|&s| s as u32).collect();
+        let slot_arr = Array::from_u32(stream, eff_inds_ref.shape(), &slot_ids)?;
+        let z = eval_subset(w13, w2, &xe, &slot_arr, eff_inds_ref, false, false)?;
+        combine_subset(&z, eff_w_ref, eff_inds_ref, w2_global_scale.as_ref())
     }
 
     /// Execute one streamed MoE layer using three-tier resident/NVMe slots,
@@ -1478,6 +1695,167 @@ impl StreamedExperts {
             slots,
             l2,
         } = &mut *cache;
+
+        // Speculative decode verify fast path (`!pf`, 2..=9 tokens, all unique
+        // experts fit in L1): use `slots.ensure_split` with `Phase::Decode` so
+        // GPU compute on L1 hits overlaps L3/SSD fills directly into L1 with
+        // zero temporary buffer allocation and warm L1 recency updates.
+        if !pf && n_tokens <= 9 && unique.len() <= slots.capacity() {
+            let unique_usize: Vec<usize> = unique.iter().map(|&id| id as usize).collect();
+            let will_hit_disk = unique_usize
+                .iter()
+                .any(|&id| !slots.is_resident(id) && !l2.contains(id));
+
+            let mut z_hit: Option<Array> = None;
+            let mut hit_routes_eval: Vec<RouteEntry> = Vec::new();
+            let mut step_l2_hits = 0usize;
+            let mut step_disk_misses = 0usize;
+            let split = slots.ensure_split(
+                &unique_usize,
+                Phase::Decode,
+                |hit_slots: &[RouteSlot]| {
+                    if will_hit_disk && hit_slots.len() < unique_usize.len() {
+                        let mut slot_of_exp = [u32::MAX; EXPERTS];
+                        for h in hit_slots {
+                            slot_of_exp[h.expert] = h.slot as u32;
+                        }
+                        for (p, &expert) in raw_ids.iter().enumerate() {
+                            let s = slot_of_exp[expert as usize];
+                            if s != u32::MAX {
+                                hit_routes_eval.push(RouteEntry {
+                                    orig_pos: p,
+                                    tok: (p / top_k) as u32,
+                                    slot: s,
+                                    expert,
+                                });
+                            }
+                        }
+                        if !hit_routes_eval.is_empty() {
+                            let t_gpu = Instant::now();
+                            let zh = eval_sorted_routes(
+                                stream,
+                                flat,
+                                hidden,
+                                w13,
+                                w2,
+                                &mut hit_routes_eval,
+                                false,
+                                eval_subset,
+                            )?;
+                            stream.async_eval(std::slice::from_ref(&zh))?;
+                            self.stats.gpu_build_ns.set(
+                                self.stats
+                                    .gpu_build_ns
+                                    .get()
+                                    .saturating_add(t_gpu.elapsed().as_nanos() as u64),
+                            );
+                            z_hit = Some(zh);
+                            self.stats
+                                .decode_overlaps
+                                .set(self.stats.decode_overlaps.get() + 1);
+                        }
+                    }
+                    Ok(())
+                },
+                |writes| {
+                    let (h2, dm) = self.fill_layer_slots_with_l2(pools, l2, writes)?;
+                    step_l2_hits += h2;
+                    step_disk_misses += dm;
+                    Ok(())
+                },
+            )?;
+
+            self.stats
+                .decode_l1_hits
+                .set(self.stats.decode_l1_hits.get() + split.hits.len() as u64);
+            self.stats
+                .decode_l2_hits
+                .set(self.stats.decode_l2_hits.get() + step_l2_hits as u64);
+            self.stats
+                .decode_disk_misses
+                .set(self.stats.decode_disk_misses.get() + step_disk_misses as u64);
+
+            if let Some(zh) = z_hit {
+                let mut miss_slot_of_exp = [u32::MAX; EXPERTS];
+                for m in &split.misses {
+                    miss_slot_of_exp[m.expert] = m.slot as u32;
+                }
+                let mut miss_routes = Vec::with_capacity(total - hit_routes_eval.len());
+                for (p, &expert) in raw_ids.iter().enumerate() {
+                    let s = miss_slot_of_exp[expert as usize];
+                    if s != u32::MAX {
+                        miss_routes.push(RouteEntry {
+                            orig_pos: p,
+                            tok: (p / top_k) as u32,
+                            slot: s,
+                            expert,
+                        });
+                    }
+                }
+                let zm = eval_sorted_routes(
+                    stream,
+                    flat,
+                    hidden,
+                    w13,
+                    w2,
+                    &mut miss_routes,
+                    false,
+                    eval_subset,
+                )?;
+                let z_all = Array::concat(&[&zh, &zm], 0)?;
+                let mut inv = vec![0u32; total];
+                let n_hit = hit_routes_eval.len();
+                for (pos, r) in hit_routes_eval.iter().enumerate() {
+                    inv[r.orig_pos] = pos as u32;
+                }
+                for (pos, r) in miss_routes.iter().enumerate() {
+                    inv[r.orig_pos] = (n_hit + pos) as u32;
+                }
+                let inv_arr = Array::from_u32(stream, &[total], &inv)?;
+                return Ok(StreamedMoeOutput {
+                    z: z_all,
+                    inv: Some(inv_arr),
+                    w2_global_scale,
+                    effective_route: None,
+                });
+            }
+
+            let mut slot_of_exp = [u32::MAX; EXPERTS];
+            for (&exp, &slot) in unique_usize.iter().zip(split.slots.iter()) {
+                slot_of_exp[exp] = slot as u32;
+            }
+            let mut routes: Vec<RouteEntry> = raw_ids
+                .iter()
+                .enumerate()
+                .map(|(p, &expert)| RouteEntry {
+                    orig_pos: p,
+                    tok: (p / top_k) as u32,
+                    slot: slot_of_exp[expert as usize],
+                    expert,
+                })
+                .collect();
+            let z = eval_sorted_routes(
+                stream,
+                flat,
+                hidden,
+                w13,
+                w2,
+                &mut routes,
+                false,
+                eval_subset,
+            )?;
+            let mut inv = vec![0u32; total];
+            for (sorted_pos, r) in routes.iter().enumerate() {
+                inv[r.orig_pos] = sorted_pos as u32;
+            }
+            let inv_arr = Array::from_u32(stream, &[total], &inv)?;
+            return Ok(StreamedMoeOutput {
+                z,
+                inv: Some(inv_arr),
+                w2_global_scale,
+                effective_route: None,
+            });
+        }
 
         // Prefill cache-preservation policy:
         // 1. Experts already resident in L1 stay in L1 (zero I/O, zero eviction).

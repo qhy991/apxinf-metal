@@ -72,22 +72,24 @@ the shared `LoadedModel::generate_streaming` entry.
   `F_RDAHEAD=0`, using reusable 12 MiB 4 KiB-aligned per-lane bounce buffers
   for unaligned SafeTensors offsets so streaming does not double-buffer weights
   in the OS page cache.
-* **Compiled non-MoE decode & fused MoE epilogues (`APXINF_INKLING2_STREAM_COMPILED=1`)**:
+* **Compiled non-MoE decode & split-overlap MoE combine (`APXINF_INKLING2_STREAM_COMPILED=1`)**:
   single-token decode reuses compiled `_pre` / `decode_attention` /
   `_post_route` / `_post_tail` graphs with fused `moe_swiglu_scaled` and
-  `moe_combine_rows` / `moe_combine_sorted`, cutting per-token GPU/host
-  synchronization overhead.
-* **Three-tier exclusive expert cache + entropy slot allocation**:
+  split `m_hit + m_miss` `moe_combine_rows` overlap (hiding both hit expert
+  GEMMs and hit weighted reduction inside `async_eval` behind NVMe I/O).
+* **Three-tier exclusive expert cache + W-TinyLFU probation + entropy slot allocation**:
   * **L1 (`SlotArray` in Metal unified memory)**: preallocated per-layer
     `[capacity, ...]` MLX buffers directly indexed by `gather_qmm` with zero
-    per-step allocation, auto-sized below Metal's working-set cliff (`71` avg
-    with L2 on external storage, or `77` avg with L2 disabled when local NVMe
-    L3 is active) and managed by dual-timescale decayed LFU+LRU
+    per-step allocation, auto-sized right below Metal's working-set cliff (`71`
+    avg with L2 on external storage, or `82` avg / `3,936` slots with `L2=0`
+    when local NVMe L3 is active on 96 GiB unified RAM) and managed by
+    dual-timescale decayed LFU+LRU with W-TinyLFU probation admission
     (`ExpertSlots`).
-  * **L2 (exclusive host-RAM victim cache)**: holds evicted L1 victims in
-    reusable host buffers outside Metal's working-set limit when streaming
-    from slow external USB storage; automatically set to `0` when local NVMe
-    L3 is enabled so L1 gets the full unified-memory budget.
+  * **L2 (exclusive host-RAM victim cache)**: pre-allocated, page-touched host
+    buffers outside Metal's working-set limit using contiguous `memcpy`
+    promotions when streaming from slow external USB storage; automatically set
+    to `0` when local NVMe L3 is enabled so L1 gets the full Metal working-set
+    budget without host-RAM compression.
   * **L3 (opt-in persistent 4 KiB-aligned local NVMe cache)**: setting
     `APXINF_INKLING2_NVME_CACHE_DIR` caches both the `6.68 GiB` resident dense
     tensors (`resident.l3`, cutting cold load from `9.1 s` to `0.7 s`) and
@@ -108,12 +110,14 @@ the shared `LoadedModel::generate_streaming` entry.
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
-| `APXINF_INKLING2_EXPERT_SLOTS` | auto (`71` USB / `77` L3 on 96 GiB) | Average L1 Metal slots per layer (`0` disables cache; `8..=384`) |
+| `APXINF_INKLING2_EXPERT_SLOTS` | auto (`71` USB / `82` L3 on 96 GiB) | Average L1 Metal slots per layer (`0` disables cache; `8..=384`) |
 | `APXINF_INKLING2_L2_SLOTS` | auto (`18` USB / `0` L3 on 96 GiB) | Average exclusive host-RAM L2 victim slots per layer (`0..=384`) |
 | `APXINF_INKLING2_NVME_CACHE_DIR` | unset | Directory for persistent 4 KiB-aligned local NVMe L3 store (`resident.l3` + `experts.l3`); auto-adopts full `--pack-l3` capacity |
 | `APXINF_INKLING2_NVME_CACHE_GB` | `128` (or existing `index.bin` size) | Disk budget in GiB for `experts.l3` (`1..=320`; `320` holds 100% of all `18,432` experts) |
 | `APXINF_INKLING2_STREAM_COMPILED` | `1` | Set `0` to fall back to eager non-MoE decode |
-| `APXINF_INKLING2_MISS_PRUNE` | `0.0` | Opt-in cache-aware low-weight miss skipping (`0.0` = disabled/lossless; `0.06` achieves `98.44%` TF Top-1; range `0.0..=0.25`) |
+| `APXINF_INKLING2_SLOT_POLICY` | `tinylfu` | W-TinyLFU probation admission (`legacy` disables probation) |
+| `APXINF_INKLING2_MISS_PRUNE` | `0.0` | Opt-in cache-aware low-weight miss skipping (`0.0` = disabled/lossless; `0.06` achieves `99.22%` TF Top-1 at `L1=82`; range `0.0..=0.25`) |
+| `APXINF_INKLING2_STREAM_NGRAM` | `0` | Opt-in zero-RAM N-gram copy speculative verify (`0` default off; `1` enables) |
 | `APXINF_INKLING2_UNIFORM_SLOTS` | `0` | Set `1` to disable entropy-proportional per-layer slot sizing |
 | `APXINF_INKLING2_IO_LANES` | `4` | Concurrent direct positional I/O worker lanes (`1..=16`) |
 | `APXINF_INKLING2_NOCACHE` | `1` | Set `0` to allow OS page caching on shard descriptors |
@@ -135,18 +139,18 @@ Measured cold-RAM (`sudo purge` before every run, greedy, zero MTP, zero swap):
 | End OS file-backed cache | `75.77 GiB` | **`2.58 GiB`** | **`-96.6%`** |
 | Host swapouts (`vm_stat`) | `1.69 MiB` | **`0.00 MiB`** | **Zero swap** |
 
-#### 2. Full 100% local NVMe L3 store (`--pack-l3`, `18,432/18,432` experts) + compiled non-MoE (cold RAM, zero USB reads)
+#### 2. Full 100% local NVMe L3 store (`--pack-l3`, `18,432/18,432` experts, auto `L1=82` + W-TinyLFU + split combine, cold RAM, zero USB reads)
 
 | Metric | Uncached USB (`cf116fa9`) | **100% NVMe L3 Lossless (`MISS_PRUNE=0`)** | **Opt-In Fast (`MISS_PRUNE=0.06`)** |
 | --- | ---: | ---: | ---: |
-| Cold model load (`resident.l3`) | `9.13 s` | **`0.71 s` (`12.8×`)** | **`0.74 s` (`12.4×`)** |
-| 3-turn wall (`128+32+32` tok) | `528.59 s` | **`40.41 s` (`13.1×`)** | **`36.71 s` (`14.4×`)** |
-| Turn 1 (`128` tok) TTFT / decode (all / late) | `93.48 s` / `0.77 / 0.90 tok/s` | **`6.74 s` / `8.42 / 9.55 tok/s` (`10.9×`)** | **`6.64 s` / `10.26 / 11.92 tok/s` (`13.3×`)** |
-| Turn 2 (`32` tok) TTFT / decode | `74.80 s` / `0.54 tok/s` | **`4.70 s` / `8.82 tok/s` (`16.2×`)** | **`4.68 s` / `10.71 tok/s` (`19.7×`)** |
-| Turn 3 (`32` tok warm) TTFT / decode | `70.28 s` / `0.53 tok/s` | **`4.52 s` / `11.13 tok/s` (`20.8×`)** | **`4.36 s` / `13.70 tok/s` (`25.7×`)** |
-| 128-tok Teacher-Forced Top-1 vs `cf116fa9` | reference | **`127/128` (`99.22%`)** | **`126/128` (`98.44%`)** |
-| Long SVG generation (Pelican on bicycle, ~1.7K tok) | — | **`8.82 tok/s` (`1,654` tok, `197.4 s`, valid SVG)** | **`10.72 tok/s` (`1,693` tok, `169.0 s`, valid SVG)** |
-| End OS file-backed cache / swap | `75.77 GiB` / `1.69 MiB` | **`1.83 GiB` / `0.00 MiB`** | **`2.16 GiB` / `0.00 MiB`** |
+| Cold model load (`resident.l3`) | `9.13 s` | **`0.73 s` (`12.6×`)** | **`0.73 s` (`12.6×`)** |
+| 3-turn wall (`128+32+32` tok) | `528.59 s` | **`39.83 s` (`13.3×`)** | **`36.84 s` (`14.3×`)** |
+| Turn 1 (`128` tok) TTFT / decode (all / late) | `93.48 s` / `0.77 / 0.90 tok/s` | **`6.69 s` / `8.83 / 10.12 tok/s` (`11.5×`)** | **`6.67 s` / `9.90 / 10.53 tok/s` (`12.9×`)** |
+| Turn 2 (`32` tok) TTFT / decode | `74.80 s` / `0.54 tok/s` | **`4.68 s` / `10.30 tok/s` (`18.9×`)** | **`4.87 s` / `11.12 tok/s` (`20.4×`)** |
+| Turn 3 (`32` tok warm) TTFT / decode | `70.28 s` / `0.53 tok/s` | **`4.40 s` / `12.47 tok/s` (`23.4×`)** | **`4.22 s` / `16.38 tok/s` (`30.7×`)** |
+| 128-tok Teacher-Forced Top-1 vs `cf116fa9` | reference | **`127/128` (`99.22%`)** | **`127/128` (`99.22%`)** |
+| Long SVG generation (Pelican on bicycle, ~1.8K tok) | — | **`9.47 tok/s` (`1,857` tok, `206.3 s`, valid SVG)** | **`11.40 tok/s` (`1,829` tok, `171.5 s`, valid SVG)** |
+| MLX peak / swapouts (`vm_stat`) | `—` / `1.69 MiB` | **`74.38 GiB` / `0.00 MiB`** | **`74.38 GiB` / `0.00 MiB`** |
 
 Host routing remains a synchronization point between attention/router and
 streamed expert fills. This variant reports runtime-managed preparation and

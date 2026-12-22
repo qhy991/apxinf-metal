@@ -75,6 +75,10 @@ pub(super) struct ExpertSlots {
     step: u64,
     prefill_dampen_above: usize,
     batch_limit: usize,
+    /// W-TinyLFU probation admission: first-time cold decode misses receive a
+    /// lower initial score while recording ghost history, preventing 1-hit
+    /// wonders from evicting proven multi-hit experts.
+    probation_admission: bool,
 }
 
 impl ExpertSlots {
@@ -87,6 +91,10 @@ impl ExpertSlots {
         if capacity == 0 || capacity > experts || batch_limit == 0 {
             return Err(Error::Contract("invalid expert cache geometry"));
         }
+        let probation_admission = std::env::var("APXINF_INKLING2_SLOT_POLICY")
+            .ok()
+            .map(|v| !matches!(v.trim(), "legacy" | "0" | "off"))
+            .unwrap_or(true);
         Ok(Self {
             usage: (0..experts).map(|_| Usage::default()).collect(),
             resident: Vec::with_capacity(capacity),
@@ -94,6 +102,7 @@ impl ExpertSlots {
             step: 0,
             prefill_dampen_above,
             batch_limit,
+            probation_admission,
         })
     }
 
@@ -180,10 +189,24 @@ impl ExpertSlots {
         for id in needed {
             let usage = &mut self.usage[id];
             let (recent, sustained) = usage.decayed(self.step);
-            usage.recent = recent + weight;
-            usage.sustained = sustained + weight;
+            let is_resident = usage.slot.is_some();
+            if self.probation_admission
+                && !is_resident
+                && phase == Phase::Decode
+                && sustained < 0.45
+            {
+                // First-time cold miss: enter probation so 1-hit wonders are
+                // evicted before proven warm experts, while recording ghost
+                // history (`sustained += 0.50`) so a prompt 2nd hit promotes
+                // immediately to full residency.
+                usage.recent = recent + 0.10;
+                usage.sustained = sustained + 0.50;
+            } else {
+                usage.recent = recent + weight;
+                usage.sustained = sustained + weight;
+            }
             usage.last = self.step;
-            if usage.slot.is_some() {
+            if is_resident {
                 hits.push(id);
             } else {
                 misses.push(id);
