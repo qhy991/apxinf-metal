@@ -46,6 +46,9 @@ const EXPERTS: usize = 384;
 const TOP_K: usize = 8;
 const NUM_LAYERS: usize = 48;
 const DEFAULT_IO_LANES: usize = 4;
+/// Higher default direct-I/O concurrency when backed by local NVMe L3 (`~13 GB/s`),
+/// saturating multi-expert verify batches while keeping external USB at 4 lanes.
+const L3_DEFAULT_IO_LANES: usize = 8;
 const DEFAULT_L3_NVME_CACHE_GB: usize = 128;
 /// Safety headroom reserved below Metal's `recommendedMaxWorkingSetSize` when
 /// L2 host-RAM cache is also active (pure external SSD mode).
@@ -53,6 +56,10 @@ const DEFAULT_L1_HEADROOM_BYTES: usize = 14_500 * 1024 * 1024;
 /// Tighter L1 headroom when L3 NVMe replaces L2 host RAM (`L2 = 0`), allowing
 /// ~82 L1 slots/layer (~74.0 GiB MLX peak, safely below the ~75.5 GiB cliff).
 const L3_L1_HEADROOM_BYTES: usize = 5_200 * 1024 * 1024;
+/// Additional Metal working-set headroom reserved when the Q8 DSpark MTP
+/// drafter (`mtp.safetensors` / `draft_q8.l3`, ~1.8 GiB) is loaded, trimming
+/// auto L1 from ~82 to ~80 slots/layer (~74.2 GiB MLX peak, zero swap).
+const DRAFT_L1_HEADROOM_BYTES: usize = 1_600 * 1024 * 1024;
 /// Minimum experts kept per decode layer when opt-in `APXINF_INKLING2_MISS_PRUNE`
 /// skips low-weight cold misses.
 const MISS_PRUNE_MIN_KEEP: usize = 4;
@@ -106,7 +113,15 @@ pub fn inspect_streaming(dir: &Path) -> Result<StreamingInfo> {
 pub fn pack_l3_nvme(dir: &Path, cache_dir: &Path, cache_gb: usize) -> Result<L3PackSummary> {
     let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
     let layout = Layout::scan(dir, &config)?;
-    let io_lanes = resolve_io_lanes()?;
+    let nvme_cache_dir = std::env::var("APXINF_INKLING2_NVME_CACHE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let io_lanes = resolve_io_lanes_with_default(if nvme_cache_dir.is_some() {
+        L3_DEFAULT_IO_LANES
+    } else {
+        DEFAULT_IO_LANES
+    })?;
     let stream = Stream::metal(0)?;
     let files = DirectFiles::open_with_cache(&stream, &layout.paths, true)?;
     let expert_bytes_per_layer = layout
@@ -665,6 +680,7 @@ fn resolve_slot_capacities(
     num_layers: usize,
     expert_bytes_per_layer: usize,
     has_l3_nvme: bool,
+    has_draft: bool,
 ) -> Result<(Vec<usize>, Vec<usize>)> {
     let avg_l1 = if let Some(requested) = parse_env_usize("APXINF_INKLING2_EXPERT_SLOTS")? {
         if requested == 0 {
@@ -678,10 +694,14 @@ fn resolve_slot_capacities(
         }
     } else {
         let ws = recommended_working_set_size().unwrap_or(0);
-        let headroom = if has_l3_nvme {
+        let headroom = (if has_l3_nvme {
             L3_L1_HEADROOM_BYTES
         } else {
             DEFAULT_L1_HEADROOM_BYTES
+        }) + if has_draft {
+            DRAFT_L1_HEADROOM_BYTES
+        } else {
+            0
         };
         auto_l1_avg_slots_with_headroom(
             ws,
@@ -724,14 +744,18 @@ fn resolve_slot_capacities(
     plan_layer_capacities(num_layers, avg_l1, avg_l2, uniform)
 }
 
-fn resolve_io_lanes() -> Result<usize> {
+fn resolve_io_lanes_with_default(default_lanes: usize) -> Result<usize> {
     match parse_env_usize("APXINF_INKLING2_IO_LANES")? {
         Some(lanes) if (1..=16).contains(&lanes) => Ok(lanes),
         Some(_) => Err(Error::Contract(
             "APXINF_INKLING2_IO_LANES must be within 1..=16",
         )),
-        None => Ok(DEFAULT_IO_LANES),
+        None => Ok(default_lanes),
     }
+}
+
+fn resolve_io_lanes() -> Result<usize> {
+    resolve_io_lanes_with_default(DEFAULT_IO_LANES)
 }
 
 fn field_row_bytes(field: &FileRows) -> usize {
@@ -783,7 +807,15 @@ pub(super) fn load(
     config: &Config,
 ) -> Result<(HashMap<String, Array>, Vec<StreamedExperts>)> {
     let layout = Layout::scan(dir, config)?;
-    let io_lanes = resolve_io_lanes()?;
+    let nvme_cache_dir = std::env::var("APXINF_INKLING2_NVME_CACHE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let io_lanes = resolve_io_lanes_with_default(if nvme_cache_dir.is_some() {
+        L3_DEFAULT_IO_LANES
+    } else {
+        DEFAULT_IO_LANES
+    })?;
     let miss_prune_threshold = resolve_miss_prune_threshold()?;
     let nocache = match std::env::var("APXINF_INKLING2_NOCACHE") {
         Ok(v) if matches!(v.trim(), "0" | "false" | "no" | "off") => false,
@@ -800,11 +832,6 @@ pub(super) fn load(
         .first()
         .map(|l| l.fields.iter().map(field_row_bytes).sum::<usize>())
         .unwrap_or(0);
-
-    let nvme_cache_dir = std::env::var("APXINF_INKLING2_NVME_CACHE_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
 
     let (mut fixed, l3) = if let Some(dir_str) = nvme_cache_dir {
         let cache_dir = Path::new(&dir_str);
@@ -857,11 +884,15 @@ pub(super) fn load(
         (fixed, None)
     };
 
+    let has_draft = config.mtp_config.is_some()
+        && dir.join(super::draft::DRAFT_FILENAME).is_file()
+        && !std::env::var_os("APXINF_INKLING2_DISABLE_MTP").is_some_and(|v| v == "1");
     let (l1_caps, l2_caps) = resolve_slot_capacities(
         layout.info.resident_bytes,
         layout.layers.len(),
         expert_bytes_per_layer,
         l3.is_some(),
+        has_draft,
     )?;
     let l1_total_slots: usize = l1_caps.iter().sum();
     let l2_total_slots: usize = l2_caps.iter().sum();
@@ -1396,6 +1427,7 @@ impl StreamedExperts {
             stream,
             flat,
             indices,
+            weights,
             &raw_ids,
             n_tokens,
             hidden,
@@ -1656,6 +1688,7 @@ impl StreamedExperts {
         stream: &Stream,
         flat: &Array,
         indices: &Array,
+        weights: &Array,
         raw_ids: &[u32],
         n_tokens: usize,
         hidden: usize,
@@ -1701,6 +1734,114 @@ impl StreamedExperts {
         // GPU compute on L1 hits overlaps L3/SSD fills directly into L1 with
         // zero temporary buffer allocation and warm L1 recency updates.
         if !pf && n_tokens <= 9 && unique.len() <= slots.capacity() {
+            // Opt-in batch-aware low-weight miss pruning for multi-token verify
+            // (`miss_prune_threshold == 0.0` by default = 100% lossless). An
+            // expert is treated as free if it is already in L1/L2 OR any token
+            // in the verify batch assigns it weight >= threshold; only cold
+            // misses below threshold across the entire batch are pruned per
+            // token (always preserving >= 4 experts and >= 65% weight).
+            let mut active_raw_ids = raw_ids.to_vec();
+            let mut effective_route: Option<(Array, Array)> = None;
+            if self.miss_prune_threshold > 0.0
+                && unique
+                    .iter()
+                    .any(|&id| !slots.is_resident(id as usize) && !l2.contains(id as usize))
+            {
+                let raw_w = weights.to_f32_vec_ready()?;
+                let mut free_exp = [false; EXPERTS];
+                for tok in 0..n_tokens {
+                    let base = tok * top_k;
+                    let tok_ids = &raw_ids[base..base + top_k];
+                    let tok_w = &raw_w[base..base + top_k];
+                    let total_w: f32 = tok_w.iter().copied().sum();
+                    for (&id, &w) in tok_ids.iter().zip(tok_w.iter()) {
+                        let e = id as usize;
+                        let frac = if total_w > 0.0 { w / total_w } else { 1.0 };
+                        if slots.is_resident(e)
+                            || l2.contains(e)
+                            || frac >= self.miss_prune_threshold
+                        {
+                            free_exp[e] = true;
+                        }
+                    }
+                }
+                let mut eff_w = raw_w.clone();
+                let mut pruned_total = 0usize;
+                for tok in 0..n_tokens {
+                    let base = tok * top_k;
+                    let tok_ids = &raw_ids[base..base + top_k];
+                    let tok_w = &raw_w[base..base + top_k];
+                    let total_w: f32 = tok_w.iter().copied().sum();
+                    if !(total_w > 0.0) || !total_w.is_finite() {
+                        continue;
+                    }
+                    let mut cands: Vec<(usize, f32)> = tok_ids
+                        .iter()
+                        .zip(tok_w.iter())
+                        .enumerate()
+                        .filter(|&(_, (&id, &w))| {
+                            !free_exp[id as usize] && (w / total_w) < self.miss_prune_threshold
+                        })
+                        .map(|(j, (_, &w))| (j, w))
+                        .collect();
+                    if cands.is_empty() {
+                        continue;
+                    }
+                    cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+                    let mut dropped = [false; TOP_K];
+                    let mut kept_count = top_k;
+                    let mut kept_w = total_w;
+                    let mut tok_pruned = 0usize;
+                    let min_kept_w = total_w * MISS_PRUNE_MIN_WEIGHT_FRAC;
+                    for (j, w) in cands {
+                        if kept_count <= MISS_PRUNE_MIN_KEEP || kept_w - w < min_kept_w {
+                            break;
+                        }
+                        dropped[j] = true;
+                        kept_count -= 1;
+                        kept_w -= w;
+                        tok_pruned += 1;
+                    }
+                    if tok_pruned > 0 {
+                        pruned_total += tok_pruned;
+                        let anchor_exp = (0..top_k)
+                            .find(|&j| !dropped[j])
+                            .map(|j| tok_ids[j])
+                            .unwrap_or(tok_ids[0]);
+                        let scale = total_w / kept_w;
+                        for j in 0..top_k {
+                            if dropped[j] {
+                                // Redirect pruned route to an already-kept expert with
+                                // zero weight so no NVMe read occurs and combine output
+                                // is unchanged.
+                                active_raw_ids[base + j] = anchor_exp;
+                                eff_w[base + j] = 0.0;
+                            } else {
+                                eff_w[base + j] = tok_w[j] * scale;
+                            }
+                        }
+                    }
+                }
+                if pruned_total > 0 {
+                    self.stats
+                        .decode_pruned_misses
+                        .set(self.stats.decode_pruned_misses.get() + pruned_total as u64);
+                    counts.fill(0);
+                    unique.clear();
+                    for &id in &active_raw_ids {
+                        let idx = id as usize;
+                        if counts[idx] == 0 {
+                            unique.push(id);
+                        }
+                        counts[idx] += 1;
+                    }
+                    let eff_inds_arr = Array::from_u32(stream, indices.shape(), &active_raw_ids)?;
+                    let eff_w_arr = Array::from_f32(stream, weights.shape(), &eff_w)?;
+                    effective_route = Some((eff_inds_arr, eff_w_arr));
+                }
+            }
+
+            let raw_ids = active_raw_ids.as_slice();
             let unique_usize: Vec<usize> = unique.iter().map(|&id| id as usize).collect();
             let will_hit_disk = unique_usize
                 .iter()
@@ -1710,9 +1851,11 @@ impl StreamedExperts {
             let mut hit_routes_eval: Vec<RouteEntry> = Vec::new();
             let mut step_l2_hits = 0usize;
             let mut step_disk_misses = 0usize;
-            let split = slots.ensure_split(
+            let split = slots.ensure_split_weighted(
                 &unique_usize,
                 Phase::Decode,
+                n_tokens as u64,
+                |id| counts[id].max(1) as f64,
                 |hit_slots: &[RouteSlot]| {
                     if will_hit_disk && hit_slots.len() < unique_usize.len() {
                         let mut slot_of_exp = [u32::MAX; EXPERTS];
@@ -1816,7 +1959,7 @@ impl StreamedExperts {
                     z: z_all,
                     inv: Some(inv_arr),
                     w2_global_scale,
-                    effective_route: None,
+                    effective_route,
                 });
             }
 
@@ -1853,7 +1996,7 @@ impl StreamedExperts {
                 z,
                 inv: Some(inv_arr),
                 w2_global_scale,
-                effective_route: None,
+                effective_route,
             });
         }
 

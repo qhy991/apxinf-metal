@@ -155,6 +155,24 @@ impl ExpertSlots {
         ids: &[usize],
         phase: Phase,
         on_hits: impl FnOnce(&[RouteSlot]) -> Result<()>,
+        fill: impl FnMut(&[Fill]) -> Result<()>,
+    ) -> Result<SplitSlots> {
+        self.ensure_split_weighted(ids, phase, 1, |_| 1.0, on_hits, fill)
+    }
+
+    /// Weighted variant of [`Self::ensure_split`] for multi-token verify
+    /// batches: advances the decay clock by `step_inc` tokens and weights each
+    /// expert's recency/sustained increment by `weight_of(expert)` (e.g., its
+    /// occurrence count across tokens in the verify batch) so experts shared
+    /// across multiple tokens stay pinned while 1-hit cold misses stay in
+    /// probation.
+    pub(super) fn ensure_split_weighted(
+        &mut self,
+        ids: &[usize],
+        phase: Phase,
+        step_inc: u64,
+        weight_of: impl Fn(usize) -> f64,
+        on_hits: impl FnOnce(&[RouteSlot]) -> Result<()>,
         mut fill: impl FnMut(&[Fill]) -> Result<()>,
     ) -> Result<SplitSlots> {
         let capacity = self.capacity();
@@ -178,8 +196,8 @@ impl ExpertSlots {
             });
         }
 
-        self.step += 1;
-        let weight = if phase == Phase::Prefill && needed.len() > self.prefill_dampen_above {
+        self.step += step_inc.max(1);
+        let base_weight = if phase == Phase::Prefill && needed.len() > self.prefill_dampen_above {
             0.125
         } else {
             1.0
@@ -190,20 +208,22 @@ impl ExpertSlots {
             let usage = &mut self.usage[id];
             let (recent, sustained) = usage.decayed(self.step);
             let is_resident = usage.slot.is_some();
+            let w = base_weight * weight_of(id).max(0.1);
             if self.probation_admission
                 && !is_resident
                 && phase == Phase::Decode
                 && sustained < 0.45
+                && w <= 1.0
             {
-                // First-time cold miss: enter probation so 1-hit wonders are
-                // evicted before proven warm experts, while recording ghost
+                // First-time cold 1-hit miss: enter probation so 1-hit wonders
+                // are evicted before proven warm experts, while recording ghost
                 // history (`sustained += 0.50`) so a prompt 2nd hit promotes
                 // immediately to full residency.
                 usage.recent = recent + 0.10;
                 usage.sustained = sustained + 0.50;
             } else {
-                usage.recent = recent + weight;
-                usage.sustained = sustained + weight;
+                usage.recent = recent + w;
+                usage.sustained = sustained + w;
             }
             usage.last = self.step;
             if is_resident {

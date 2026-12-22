@@ -6,11 +6,21 @@ use super::config::Config;
 use super::weights::Inkling2Weights;
 use apxinf_core::{Error, Result};
 use apxinf_mlx::{
-    exact_gemv::ExactGemvKernels, load_safetensors, Array, Compiled, MlxDType, QuantMode, Stream,
+    exact_gemv::ExactGemvKernels, load_safetensors, Array, Compiled, DirectFiles, FileRows,
+    MlxDType, QuantMode, Stream,
 };
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom, Write},
+    path::Path,
+};
 
 pub const DRAFT_FILENAME: &str = "mtp.safetensors";
+const DRAFT_CACHE_MAGIC: &[u8; 8] = b"INK2DRF1";
+const ALIGN_4K: usize = 4096;
 
 /// Optional Gumbel-Max sampling parameters for coupling draft proposals with
 /// exact target Gumbel-Max verify at identical `(seed, pos, token)` noise.
@@ -185,13 +195,13 @@ struct MarkovHead {
     rank: usize,
     eps: f32,
     softcap: f32,
-    markov_w1: Array,          // [V, r] BF16
-    rnn_weight: Array,         // [3r, 2r + 2H] BF16
-    rnn_bias: Array,           // [3r] BF16
-    dflare_norm: Array,        // [H] BF16
-    alpha: Array,              // [T] BF16
-    fold_weight: Array,        // [V, r] BF16
-    fold_bias: Array,          // [V] BF16
+    markov_w1: Array,   // [V, r] BF16
+    rnn_weight: Array,  // [3r, 2r + 2H] BF16
+    rnn_bias: Array,    // [3r] BF16
+    dflare_norm: Array, // [H] BF16
+    alpha: Array,       // [T] BF16
+    fold_weight: Array, // [V, r] BF16
+    fold_bias: Array,   // [V] BF16
     fold_q4: Option<[Array; 3]>,
     head_bits: i32,
     vocab_bias: Option<Array>, // [V] F32
@@ -237,7 +247,10 @@ impl MarkovHead {
         };
         let inputs = Array::concat(&[state, &w1_tok, &h_row, &rf], 1)?;
         let wt = self.rnn_weight.transpose(&[1, 0])?;
-        let proj = inputs.matmul(&wt)?.add(&self.rnn_bias)?.cast(MlxDType::F32)?;
+        let proj = inputs
+            .matmul(&wt)?
+            .add(&self.rnn_bias)?
+            .cast(MlxDType::F32)?;
         let r = self.rank;
         let p0 = proj.slice_axis(1, 0, r)?;
         let p1 = proj.slice_axis(1, r, 2 * r)?;
@@ -249,7 +262,9 @@ impl MarkovHead {
         let new_state = kept.add(&blend)?;
         let latent = p2.tanh()?.cast(dtype)?;
         let bias = self.fold_matvec(&latent)?.add(&self.fold_bias)?;
-        let mut logits = base_logits.cast(MlxDType::F32)?.add(&bias.cast(MlxDType::F32)?)?;
+        let mut logits = base_logits
+            .cast(MlxDType::F32)?
+            .add(&bias.cast(MlxDType::F32)?)?;
         if self.softcap > 0.0 {
             let cap = Array::scalar(stream, self.softcap, MlxDType::F32)?;
             logits = logits.div(&cap)?.tanh()?.mul(&cap)?;
@@ -276,7 +291,13 @@ fn mix_rmsnorm(context: &Array, alpha: &Array, weight: &Array, eps: f32) -> Resu
 
 /// Write `src` (`[1, n_kv, n, head_dim]`) into ring buffer `[1, n_kv, capacity, head_dim]`
 /// starting at `base % capacity` with wrap-around via contiguous `slice_update_static`.
-fn write_ring_kv(ring: &Array, src: &Array, base: usize, n: usize, capacity: usize) -> Result<Array> {
+fn write_ring_kv(
+    ring: &Array,
+    src: &Array,
+    base: usize,
+    n: usize,
+    capacity: usize,
+) -> Result<Array> {
     let n_kv = ring.shape()[1];
     let head_dim = ring.shape()[3];
     let start = base % capacity;
@@ -288,7 +309,8 @@ fn write_ring_kv(ring: &Array, src: &Array, base: usize, n: usize, capacity: usi
         let second = n - first;
         let s1 = src.slice_axis(2, 0, first)?;
         let s2 = src.slice_axis(2, first, n)?;
-        let r1 = ring.slice_update_static(&s1, &[0, 0, start, 0], &[1, n_kv, capacity, head_dim])?;
+        let r1 =
+            ring.slice_update_static(&s1, &[0, 0, start, 0], &[1, n_kv, capacity, head_dim])?;
         r1.slice_update_static(&s2, &[0, 0, 0, 0], &[1, n_kv, second, head_dim])
     }
 }
@@ -351,6 +373,230 @@ fn pop_draft(map: &mut HashMap<String, Array>, key: &str) -> Result<Array> {
         .ok_or_else(|| Error::Other(format!("missing mtp.safetensors tensor `{key}`")))
 }
 
+fn align_up_4k(n: usize) -> usize {
+    (n + ALIGN_4K - 1) & !(ALIGN_4K - 1)
+}
+
+fn dtype_to_u8(dt: MlxDType) -> u8 {
+    match dt {
+        MlxDType::F32 => 0,
+        MlxDType::F16 => 1,
+        MlxDType::BF16 => 2,
+        MlxDType::I32 => 3,
+        MlxDType::U32 => 4,
+        MlxDType::Bool => 5,
+        MlxDType::U8 => 6,
+    }
+}
+
+fn u8_to_dtype(code: u8) -> Option<MlxDType> {
+    match code {
+        0 => Some(MlxDType::F32),
+        1 => Some(MlxDType::F16),
+        2 => Some(MlxDType::BF16),
+        3 => Some(MlxDType::I32),
+        4 => Some(MlxDType::U32),
+        5 => Some(MlxDType::Bool),
+        6 => Some(MlxDType::U8),
+        _ => None,
+    }
+}
+
+/// Fast fingerprint of `mtp.safetensors` + target `lm_head` + draft quant settings
+/// using file length + head/tail 64 KiB samples (avoids scanning 3.2 GiB on USB
+/// when the local NVMe `draft_q8.l3` cache is already populated).
+fn draft_cache_fingerprint(
+    mtp_path: &Path,
+    dcfg: &DSparkConfig,
+    vocab: usize,
+    head_bits: i32,
+    dense_head: bool,
+) -> Result<[u8; 32]> {
+    let mut f = File::open(mtp_path)?;
+    let len = f.metadata()?.len();
+    let mut hasher = Sha256::new();
+    hasher.update(DRAFT_CACHE_MAGIC);
+    hasher.update(len.to_le_bytes());
+    hasher.update((dcfg.num_hidden_layers as u64).to_le_bytes());
+    hasher.update((dcfg.hidden_size as u64).to_le_bytes());
+    hasher.update((dcfg.intermediate_size as u64).to_le_bytes());
+    hasher.update((dcfg.markov_rank as u64).to_le_bytes());
+    hasher.update((vocab as u64).to_le_bytes());
+    hasher.update(head_bits.to_le_bytes());
+    hasher.update([dense_head as u8]);
+    let mut sample = vec![0u8; 65536.min(len as usize)];
+    f.read_exact(&mut sample)?;
+    hasher.update(&sample);
+    if len > 65536 {
+        f.seek(SeekFrom::End(-(sample.len() as i64)))?;
+        f.read_exact(&mut sample)?;
+        hasher.update(&sample);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn load_draft_nvme_cache(
+    stream: &Stream,
+    cache_dir: &Path,
+    fingerprint: [u8; 32],
+) -> Result<Option<HashMap<String, Array>>> {
+    let data_path = cache_dir.join("draft_q8.l3");
+    let meta_path = cache_dir.join("draft_q8.idx");
+    let Ok(mut idx_bytes) = fs::read(&meta_path) else {
+        return Ok(None);
+    };
+    let Ok(data_meta) = fs::metadata(&data_path) else {
+        return Ok(None);
+    };
+    if idx_bytes.len() < 8 + 32 + 16 || &idx_bytes[0..8] != DRAFT_CACHE_MAGIC {
+        return Ok(None);
+    }
+    if idx_bytes[8..40] != fingerprint {
+        return Ok(None);
+    }
+    let count = u64::from_le_bytes(idx_bytes[40..48].try_into().unwrap()) as usize;
+    let total_bytes = u64::from_le_bytes(idx_bytes[48..56].try_into().unwrap()) as usize;
+    if data_meta.len() as usize != total_bytes {
+        return Ok(None);
+    }
+    let mut pos = 56usize;
+    let mut entries: Vec<(String, usize, Vec<usize>, MlxDType)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 2 > idx_bytes.len() {
+            return Ok(None);
+        }
+        let nlen = u16::from_le_bytes(idx_bytes[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if pos + nlen + 10 > idx_bytes.len() {
+            return Ok(None);
+        }
+        let Ok(name) = std::str::from_utf8(&idx_bytes[pos..pos + nlen]) else {
+            return Ok(None);
+        };
+        let name = name.to_string();
+        pos += nlen;
+        let offset = u64::from_le_bytes(idx_bytes[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        let Some(dtype) = u8_to_dtype(idx_bytes[pos]) else {
+            return Ok(None);
+        };
+        let ndim = idx_bytes[pos + 1] as usize;
+        pos += 2;
+        if pos + ndim * 8 > idx_bytes.len() {
+            return Ok(None);
+        }
+        let mut shape = Vec::with_capacity(ndim);
+        for _ in 0..ndim {
+            shape.push(u64::from_le_bytes(idx_bytes[pos..pos + 8].try_into().unwrap()) as usize);
+            pos += 8;
+        }
+        entries.push((name, offset, shape, dtype));
+    }
+    idx_bytes.clear();
+
+    let mut small_entries = Vec::new();
+    let mut big_entries = Vec::new();
+    for e in entries {
+        let nbytes = e.2.iter().copied().product::<usize>() * e.3.size_in_bytes();
+        if nbytes <= 256 {
+            small_entries.push((e, nbytes));
+        } else {
+            big_entries.push(e);
+        }
+    }
+
+    let mut map = HashMap::with_capacity(small_entries.len() + big_entries.len());
+    if !small_entries.is_empty() {
+        let mut f = File::open(&data_path)?;
+        let mut buf = Vec::with_capacity(256);
+        for ((name, offset, shape, dtype), nbytes) in small_entries {
+            f.seek(SeekFrom::Start(offset as u64))?;
+            buf.resize(nbytes, 0);
+            f.read_exact(&mut buf)?;
+            map.insert(name, Array::from_bytes(stream, &shape, dtype, &buf)?);
+        }
+    }
+
+    if !big_entries.is_empty() {
+        let reader = DirectFiles::open_with_cache(stream, std::slice::from_ref(&data_path), true)?;
+        let mut i = 0usize;
+        while i < big_entries.len() {
+            let end = (i + 32).min(big_entries.len());
+            let mut fields = Vec::with_capacity(end - i);
+            for (_, offset, shape, dtype) in &big_entries[i..end] {
+                let mut fshape = Vec::with_capacity(1 + shape.len());
+                fshape.push(1);
+                fshape.extend_from_slice(shape);
+                fields.push(FileRows {
+                    file: 0,
+                    offset: *offset,
+                    shape: fshape,
+                    dtype: *dtype,
+                });
+            }
+            let arrays = reader.read_rows(&fields, &[0], 4)?;
+            for ((name, _, shape, _), arr) in big_entries[i..end].iter().zip(arrays) {
+                map.insert(name.clone(), arr.reshape(shape)?);
+            }
+            i = end;
+        }
+    }
+    Ok(Some(map))
+}
+
+fn save_draft_nvme_cache(
+    cache_dir: &Path,
+    fingerprint: [u8; 32],
+    tensors: &[(&str, &Array)],
+) -> Result<()> {
+    fs::create_dir_all(cache_dir)?;
+    let data_tmp = cache_dir.join("draft_q8.l3.tmp");
+    let data_path = cache_dir.join("draft_q8.l3");
+    let meta_tmp = cache_dir.join("draft_q8.idx.tmp");
+    let meta_path = cache_dir.join("draft_q8.idx");
+
+    let mut data_file = File::create(&data_tmp)?;
+    let mut meta_buf = Vec::with_capacity(64 + tensors.len() * 64);
+    meta_buf.extend_from_slice(DRAFT_CACHE_MAGIC);
+    meta_buf.extend_from_slice(&fingerprint);
+    meta_buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    let total_pos = meta_buf.len();
+    meta_buf.extend_from_slice(&0u64.to_le_bytes());
+
+    let mut cursor = 0usize;
+    let zeros = [0u8; ALIGN_4K];
+    for &(name, arr) in tensors {
+        let bytes = arr.to_bytes()?;
+        let aligned = align_up_4k(bytes.len().max(1));
+        data_file.write_all(&bytes)?;
+        let pad = aligned - bytes.len();
+        if pad > 0 {
+            data_file.write_all(&zeros[..pad])?;
+        }
+        meta_buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        meta_buf.extend_from_slice(name.as_bytes());
+        meta_buf.extend_from_slice(&(cursor as u64).to_le_bytes());
+        meta_buf.push(dtype_to_u8(arr.dtype()));
+        let sh = arr.shape();
+        meta_buf.push(sh.len() as u8);
+        for &d in sh {
+            meta_buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        cursor += aligned;
+    }
+    data_file.sync_data()?;
+    drop(data_file);
+    meta_buf[total_pos..total_pos + 8].copy_from_slice(&(cursor as u64).to_le_bytes());
+    fs::rename(&data_tmp, &data_path)?;
+    {
+        let mut mf = File::create(&meta_tmp)?;
+        mf.write_all(&meta_buf)?;
+        mf.sync_data()?;
+    }
+    fs::rename(&meta_tmp, &meta_path)?;
+    Ok(())
+}
+
 impl DSparkDraft {
     /// Load `<dir>/mtp.safetensors` if present, quantize draft layers to Q8/g64,
     /// fold target `lm_head` into Markov head, and build Q4/g64 draft head copies.
@@ -365,120 +611,6 @@ impl DSparkDraft {
             return Ok(None);
         }
         let dcfg = DSparkConfig::from_config(config)?;
-        let mut raw = load_safetensors(stream, &[&path], |_| true)?;
-
-        let fuse_weight = pop_draft(&mut raw, "fuse_weight")?;
-        let mask_embed = pop_draft(&mut raw, "mask_embed")?;
-        let norm = pop_draft(&mut raw, "norm.weight")?;
-        let alpha_all = fuse_weight
-            .cast(MlxDType::F32)?
-            .softmax(-1)?
-            .cast(MlxDType::BF16)?;
-
-        let mut to_eval: Vec<Array> = vec![mask_embed.clone(), norm.clone(), alpha_all.clone()];
-        let mut layers = Vec::with_capacity(dcfg.num_hidden_layers);
-        for i in 0..dcfg.num_hidden_layers {
-            let pre = format!("layers.{i}.");
-            let q_w = pop_draft(&mut raw, &format!("{pre}self_attn.q_proj.weight"))?;
-            let k_w = pop_draft(&mut raw, &format!("{pre}self_attn.k_proj.weight"))?;
-            let v_w = pop_draft(&mut raw, &format!("{pre}self_attn.v_proj.weight"))?;
-            let q_dim = q_w.shape()[0];
-            let kv_dim = k_w.shape()[0];
-            let qkv_proj = DraftQuantLinear::from_dense(&Array::concat(&[&q_w, &k_w, &v_w], 0)?)?;
-            let o_proj = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}self_attn.o_proj.weight"))?)?;
-            let k_ctx_w = pop_draft(&mut raw, &format!("{pre}self_attn.k_proj_ctx.weight"))?;
-            let v_ctx_w = pop_draft(&mut raw, &format!("{pre}self_attn.v_proj_ctx.weight"))?;
-            let kv_ctx_proj = DraftQuantLinear::from_dense(&Array::concat(&[&k_ctx_w, &v_ctx_w], 0)?)?;
-            let q_norm = pop_draft(&mut raw, &format!("{pre}self_attn.q_norm.weight"))?;
-            let k_norm = pop_draft(&mut raw, &format!("{pre}self_attn.k_norm.weight"))?;
-            let k_norm_ctx = pop_draft(&mut raw, &format!("{pre}self_attn.k_norm_ctx.weight"))?;
-            let input_layernorm = pop_draft(&mut raw, &format!("{pre}input_layernorm.weight"))?;
-            let post_attention_layernorm = pop_draft(&mut raw, &format!("{pre}post_attention_layernorm.weight"))?;
-            let dflare_norm = pop_draft(&mut raw, &format!("{pre}dflare_norm.weight"))?;
-            let alpha = alpha_all
-                .slice_axis(0, i, i + 1)?
-                .reshape(&[dcfg.target_layer_ids.len()])?;
-
-            let gate_w = pop_draft(&mut raw, &format!("{pre}mlp.gate_proj.weight"))?;
-            let up_w = pop_draft(&mut raw, &format!("{pre}mlp.up_proj.weight"))?;
-            let inter_dim = gate_w.shape()[0];
-            let gate_up_proj = DraftQuantLinear::from_dense(&Array::concat(&[&gate_w, &up_w], 0)?)?;
-            let down_proj = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}mlp.down_proj.weight"))?)?;
-
-            for ql in [&qkv_proj, &o_proj, &kv_ctx_proj, &gate_up_proj, &down_proj] {
-                ql.push_arrays(&mut to_eval);
-            }
-            to_eval.extend([
-                q_norm.clone(),
-                k_norm.clone(),
-                k_norm_ctx.clone(),
-                input_layernorm.clone(),
-                post_attention_layernorm.clone(),
-                dflare_norm.clone(),
-                alpha.clone(),
-            ]);
-
-            layers.push(DraftLayer {
-                self_attn: DraftAttention {
-                    n_heads: dcfg.num_attention_heads,
-                    n_kv_heads: dcfg.num_key_value_heads,
-                    head_dim: dcfg.head_dim,
-                    q_dim,
-                    kv_dim,
-                    scale: (dcfg.head_dim as f32).powf(-0.5),
-                    eps: dcfg.rms_norm_eps,
-                    qkv_proj,
-                    o_proj,
-                    kv_ctx_proj,
-                    q_norm,
-                    k_norm,
-                    k_norm_ctx,
-                    alpha,
-                    mix_weight: dflare_norm,
-                },
-                mlp: DraftMlp {
-                    inter_dim,
-                    gate_up_proj,
-                    down_proj,
-                },
-                input_layernorm,
-                post_attention_layernorm,
-            });
-        }
-
-        let markov_w1 = pop_draft(&mut raw, "markov_head.markov_w1.weight")?;
-        let rnn_weight = pop_draft(&mut raw, "markov_head.rnn_proj.weight")?;
-        let rnn_bias = pop_draft(&mut raw, "markov_head.rnn_proj.bias")?;
-        let hidden_out_weight = pop_draft(&mut raw, "markov_head.hidden_out.weight")?;
-        let hidden_out_bias = pop_draft(&mut raw, "markov_head.hidden_out.bias")?;
-        let mh_dflare_norm = pop_draft(&mut raw, "markov_head.dflare_norm.weight")?;
-        let mh_alpha = alpha_all
-            .slice_axis(0, dcfg.num_hidden_layers, dcfg.num_hidden_layers + 1)?
-            .reshape(&[dcfg.target_layer_ids.len()])?;
-
-        // Fold target lm_head @ hidden_out in 16384-row chunks (matches mtp_draft.py:212-222).
-        let proj = hidden_out_weight.cast(MlxDType::F32)?;
-        let h_bias = hidden_out_bias.cast(MlxDType::F32)?;
-        let vocab = target.lm_head.out_features();
-        let mut fold_rows = Vec::new();
-        let mut fold_biases = Vec::new();
-        let mut r0 = 0usize;
-        while r0 < vocab {
-            let r1 = (r0 + 16384).min(vocab);
-            let head = target.lm_head.dequantize_slice(r0, r1)?.cast(MlxDType::F32)?;
-            let rw = head.matmul(&proj)?.cast(MlxDType::BF16)?;
-            let rb = head.matmul(&h_bias)?.cast(MlxDType::BF16)?;
-            stream.eval(&[rw.clone(), rb.clone()])?;
-            fold_rows.push(rw);
-            fold_biases.push(rb);
-            r0 = r1;
-        }
-        let rw_refs: Vec<&Array> = fold_rows.iter().collect();
-        let rb_refs: Vec<&Array> = fold_biases.iter().collect();
-        let fold_weight = Array::concat(&rw_refs, 0)?;
-        let fold_bias = Array::concat(&rb_refs, 0)?;
-        stream.eval(&[fold_weight.clone(), fold_bias.clone()])?;
-
         // Draft-only quantized copies when target lm_head is dense BF16
         // (default RUNTIME_D_HEAD_BITS = 6, zero-copy shared with VerifyHeadScreen when
         // screen bits match; `APXINF_INKLING2_DRAFT_HEAD_BITS=4|6|8|0` overrides).
@@ -487,40 +619,380 @@ impl DSparkDraft {
             .and_then(|v| v.parse::<i32>().ok())
             .filter(|&b| matches!(b, 0 | 4 | 6 | 8))
             .unwrap_or(RUNTIME_D_HEAD_BITS);
-        let (head_q4, fold_q4) = if let Some(w_bf16) = target.lm_head.dense_weight() {
-            if w_bf16.dtype() == MlxDType::BF16 && head_bits > 0 {
-                let hq = if let Some(screen) = &target.verify_screen {
-                    if screen.bits == head_bits && screen.group_size == D_HEAD_GROUP as usize {
-                        [screen.wq.clone(), screen.sc.clone(), screen.bi.clone()]
+        let vocab = target.lm_head.out_features();
+        let dense_head = target
+            .lm_head
+            .dense_weight()
+            .is_some_and(|w| w.dtype() == MlxDType::BF16);
+        let nvme_cache_dir = std::env::var("APXINF_INKLING2_NVME_CACHE_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cache_fp = if nvme_cache_dir.is_some() {
+            Some(draft_cache_fingerprint(
+                &path, &dcfg, vocab, head_bits, dense_head,
+            )?)
+        } else {
+            None
+        };
+
+        let cached_opt = match (&nvme_cache_dir, cache_fp) {
+            (Some(cdir), Some(fp)) => load_draft_nvme_cache(stream, Path::new(cdir), fp)?,
+            _ => None,
+        };
+
+        let (
+            mask_embed,
+            norm,
+            layers,
+            markov_w1,
+            rnn_weight,
+            rnn_bias,
+            mh_dflare_norm,
+            mh_alpha,
+            fold_weight,
+            fold_bias,
+            head_q4,
+            fold_q4,
+            fold_bits,
+        ) = if let Some(mut cm) = cached_opt {
+            fn take_ql(cm: &mut HashMap<String, Array>, prefix: &str) -> Result<DraftQuantLinear> {
+                Ok(DraftQuantLinear {
+                    weight: pop_draft(cm, &format!("{prefix}.w"))?,
+                    scales: pop_draft(cm, &format!("{prefix}.s"))?,
+                    biases: pop_draft(cm, &format!("{prefix}.b"))?,
+                })
+            }
+            let mask_embed = pop_draft(&mut cm, "mask_embed")?;
+            let norm = pop_draft(&mut cm, "norm")?;
+            let q_dim = dcfg.num_attention_heads * dcfg.head_dim;
+            let kv_dim = dcfg.num_key_value_heads * dcfg.head_dim;
+            let inter_dim = dcfg.intermediate_size;
+            let mut layers = Vec::with_capacity(dcfg.num_hidden_layers);
+            for i in 0..dcfg.num_hidden_layers {
+                let p = format!("l{i}");
+                layers.push(DraftLayer {
+                    self_attn: DraftAttention {
+                        n_heads: dcfg.num_attention_heads,
+                        n_kv_heads: dcfg.num_key_value_heads,
+                        head_dim: dcfg.head_dim,
+                        q_dim,
+                        kv_dim,
+                        scale: (dcfg.head_dim as f32).powf(-0.5),
+                        eps: dcfg.rms_norm_eps,
+                        qkv_proj: take_ql(&mut cm, &format!("{p}.qkv"))?,
+                        o_proj: take_ql(&mut cm, &format!("{p}.o"))?,
+                        kv_ctx_proj: take_ql(&mut cm, &format!("{p}.kv_ctx"))?,
+                        q_norm: pop_draft(&mut cm, &format!("{p}.q_norm"))?,
+                        k_norm: pop_draft(&mut cm, &format!("{p}.k_norm"))?,
+                        k_norm_ctx: pop_draft(&mut cm, &format!("{p}.k_norm_ctx"))?,
+                        alpha: pop_draft(&mut cm, &format!("{p}.alpha"))?,
+                        mix_weight: pop_draft(&mut cm, &format!("{p}.dflare_norm"))?,
+                    },
+                    mlp: DraftMlp {
+                        inter_dim,
+                        gate_up_proj: take_ql(&mut cm, &format!("{p}.gate_up"))?,
+                        down_proj: take_ql(&mut cm, &format!("{p}.down"))?,
+                    },
+                    input_layernorm: pop_draft(&mut cm, &format!("{p}.in_ln"))?,
+                    post_attention_layernorm: pop_draft(&mut cm, &format!("{p}.post_ln"))?,
+                });
+            }
+            let markov_w1 = pop_draft(&mut cm, "mh.w1")?;
+            let rnn_weight = pop_draft(&mut cm, "mh.rnn_w")?;
+            let rnn_bias = pop_draft(&mut cm, "mh.rnn_b")?;
+            let mh_dflare_norm = pop_draft(&mut cm, "mh.dflare_norm")?;
+            let mh_alpha = pop_draft(&mut cm, "mh.alpha")?;
+            let fold_bias = pop_draft(&mut cm, "mh.fold_b")?;
+            let fold_q4 = if cm.contains_key("mh.fold_q.w") {
+                Some([
+                    pop_draft(&mut cm, "mh.fold_q.w")?,
+                    pop_draft(&mut cm, "mh.fold_q.s")?,
+                    pop_draft(&mut cm, "mh.fold_q.b")?,
+                ])
+            } else {
+                None
+            };
+            let fold_weight = if cm.contains_key("mh.fold_w") {
+                pop_draft(&mut cm, "mh.fold_w")?
+            } else {
+                // Unused when `fold_q4.is_some()`; keep a tiny 1-element placeholder.
+                Array::zeros(stream, &[1, 1], MlxDType::BF16)?
+            };
+            let head_q4 = if cm.contains_key("head_q.w") {
+                Some([
+                    pop_draft(&mut cm, "head_q.w")?,
+                    pop_draft(&mut cm, "head_q.s")?,
+                    pop_draft(&mut cm, "head_q.b")?,
+                ])
+            } else {
+                None
+            };
+            let fold_bits = if dense_head {
+                head_bits
+            } else if head_bits > 0 {
+                DRAFT_QUANT_BITS
+            } else {
+                head_bits
+            };
+            (
+                mask_embed,
+                norm,
+                layers,
+                markov_w1,
+                rnn_weight,
+                rnn_bias,
+                mh_dflare_norm,
+                mh_alpha,
+                fold_weight,
+                fold_bias,
+                head_q4,
+                fold_q4,
+                fold_bits,
+            )
+        } else {
+            let mut raw = load_safetensors(stream, &[&path], |_| true)?;
+
+            let fuse_weight = pop_draft(&mut raw, "fuse_weight")?;
+            let mask_embed = pop_draft(&mut raw, "mask_embed")?;
+            let norm = pop_draft(&mut raw, "norm.weight")?;
+            let alpha_all = fuse_weight
+                .cast(MlxDType::F32)?
+                .softmax(-1)?
+                .cast(MlxDType::BF16)?;
+
+            let mut to_eval: Vec<Array> = vec![mask_embed.clone(), norm.clone(), alpha_all.clone()];
+            let mut layers = Vec::with_capacity(dcfg.num_hidden_layers);
+            for i in 0..dcfg.num_hidden_layers {
+                let pre = format!("layers.{i}.");
+                let q_w = pop_draft(&mut raw, &format!("{pre}self_attn.q_proj.weight"))?;
+                let k_w = pop_draft(&mut raw, &format!("{pre}self_attn.k_proj.weight"))?;
+                let v_w = pop_draft(&mut raw, &format!("{pre}self_attn.v_proj.weight"))?;
+                let q_dim = q_w.shape()[0];
+                let kv_dim = k_w.shape()[0];
+                let qkv_proj =
+                    DraftQuantLinear::from_dense(&Array::concat(&[&q_w, &k_w, &v_w], 0)?)?;
+                let o_proj = DraftQuantLinear::from_dense(&pop_draft(
+                    &mut raw,
+                    &format!("{pre}self_attn.o_proj.weight"),
+                )?)?;
+                let k_ctx_w = pop_draft(&mut raw, &format!("{pre}self_attn.k_proj_ctx.weight"))?;
+                let v_ctx_w = pop_draft(&mut raw, &format!("{pre}self_attn.v_proj_ctx.weight"))?;
+                let kv_ctx_proj =
+                    DraftQuantLinear::from_dense(&Array::concat(&[&k_ctx_w, &v_ctx_w], 0)?)?;
+                let q_norm = pop_draft(&mut raw, &format!("{pre}self_attn.q_norm.weight"))?;
+                let k_norm = pop_draft(&mut raw, &format!("{pre}self_attn.k_norm.weight"))?;
+                let k_norm_ctx = pop_draft(&mut raw, &format!("{pre}self_attn.k_norm_ctx.weight"))?;
+                let input_layernorm = pop_draft(&mut raw, &format!("{pre}input_layernorm.weight"))?;
+                let post_attention_layernorm =
+                    pop_draft(&mut raw, &format!("{pre}post_attention_layernorm.weight"))?;
+                let dflare_norm = pop_draft(&mut raw, &format!("{pre}dflare_norm.weight"))?;
+                let alpha = alpha_all
+                    .slice_axis(0, i, i + 1)?
+                    .reshape(&[dcfg.target_layer_ids.len()])?;
+
+                let gate_w = pop_draft(&mut raw, &format!("{pre}mlp.gate_proj.weight"))?;
+                let up_w = pop_draft(&mut raw, &format!("{pre}mlp.up_proj.weight"))?;
+                let inter_dim = gate_w.shape()[0];
+                let gate_up_proj =
+                    DraftQuantLinear::from_dense(&Array::concat(&[&gate_w, &up_w], 0)?)?;
+                let down_proj = DraftQuantLinear::from_dense(&pop_draft(
+                    &mut raw,
+                    &format!("{pre}mlp.down_proj.weight"),
+                )?)?;
+
+                for ql in [&qkv_proj, &o_proj, &kv_ctx_proj, &gate_up_proj, &down_proj] {
+                    ql.push_arrays(&mut to_eval);
+                }
+                to_eval.extend([
+                    q_norm.clone(),
+                    k_norm.clone(),
+                    k_norm_ctx.clone(),
+                    input_layernorm.clone(),
+                    post_attention_layernorm.clone(),
+                    dflare_norm.clone(),
+                    alpha.clone(),
+                ]);
+
+                layers.push(DraftLayer {
+                    self_attn: DraftAttention {
+                        n_heads: dcfg.num_attention_heads,
+                        n_kv_heads: dcfg.num_key_value_heads,
+                        head_dim: dcfg.head_dim,
+                        q_dim,
+                        kv_dim,
+                        scale: (dcfg.head_dim as f32).powf(-0.5),
+                        eps: dcfg.rms_norm_eps,
+                        qkv_proj,
+                        o_proj,
+                        kv_ctx_proj,
+                        q_norm,
+                        k_norm,
+                        k_norm_ctx,
+                        alpha,
+                        mix_weight: dflare_norm,
+                    },
+                    mlp: DraftMlp {
+                        inter_dim,
+                        gate_up_proj,
+                        down_proj,
+                    },
+                    input_layernorm,
+                    post_attention_layernorm,
+                });
+            }
+
+            let markov_w1 = pop_draft(&mut raw, "markov_head.markov_w1.weight")?;
+            let rnn_weight = pop_draft(&mut raw, "markov_head.rnn_proj.weight")?;
+            let rnn_bias = pop_draft(&mut raw, "markov_head.rnn_proj.bias")?;
+            let hidden_out_weight = pop_draft(&mut raw, "markov_head.hidden_out.weight")?;
+            let hidden_out_bias = pop_draft(&mut raw, "markov_head.hidden_out.bias")?;
+            let mh_dflare_norm = pop_draft(&mut raw, "markov_head.dflare_norm.weight")?;
+            let mh_alpha = alpha_all
+                .slice_axis(0, dcfg.num_hidden_layers, dcfg.num_hidden_layers + 1)?
+                .reshape(&[dcfg.target_layer_ids.len()])?;
+
+            // Fold target lm_head @ hidden_out in 16384-row chunks (matches mtp_draft.py:212-222).
+            let proj = hidden_out_weight.cast(MlxDType::F32)?;
+            let h_bias = hidden_out_bias.cast(MlxDType::F32)?;
+            let mut fold_rows = Vec::new();
+            let mut fold_biases = Vec::new();
+            let mut r0 = 0usize;
+            while r0 < vocab {
+                let r1 = (r0 + 16384).min(vocab);
+                let head = target
+                    .lm_head
+                    .dequantize_slice(r0, r1)?
+                    .cast(MlxDType::F32)?;
+                let rw = head.matmul(&proj)?.cast(MlxDType::BF16)?;
+                let rb = head.matmul(&h_bias)?.cast(MlxDType::BF16)?;
+                stream.eval(&[rw.clone(), rb.clone()])?;
+                fold_rows.push(rw);
+                fold_biases.push(rb);
+                r0 = r1;
+            }
+            let rw_refs: Vec<&Array> = fold_rows.iter().collect();
+            let rb_refs: Vec<&Array> = fold_biases.iter().collect();
+            let fold_weight = Array::concat(&rw_refs, 0)?;
+            let fold_bias = Array::concat(&rb_refs, 0)?;
+            stream.eval(&[fold_weight.clone(), fold_bias.clone()])?;
+
+            let (head_q4, fold_q4, fold_bits) = if let Some(w_bf16) = target.lm_head.dense_weight()
+            {
+                if w_bf16.dtype() == MlxDType::BF16 && head_bits > 0 {
+                    let hq = if let Some(screen) = &target.verify_screen {
+                        if screen.bits == head_bits && screen.group_size == D_HEAD_GROUP as usize {
+                            [screen.wq.clone(), screen.sc.clone(), screen.bi.clone()]
+                        } else {
+                            let q = w_bf16.quantize(D_HEAD_GROUP, head_bits)?;
+                            to_eval.extend(q.iter().cloned());
+                            q
+                        }
                     } else {
                         let q = w_bf16.quantize(D_HEAD_GROUP, head_bits)?;
                         to_eval.extend(q.iter().cloned());
                         q
-                    }
+                    };
+                    let fq = fold_weight.quantize(D_HEAD_GROUP, head_bits)?;
+                    to_eval.extend(fq.iter().cloned());
+                    (Some(hq), Some(fq), head_bits)
                 } else {
-                    let q = w_bf16.quantize(D_HEAD_GROUP, head_bits)?;
-                    to_eval.extend(q.iter().cloned());
-                    q
-                };
-                let fq = fold_weight.quantize(D_HEAD_GROUP, head_bits)?;
+                    (None, None, head_bits)
+                }
+            } else if head_bits > 0 {
+                // Target `lm_head` is already quantized (e.g., Q8 on Inkling-2-Small);
+                // quantize the folded Markov bias projection to Q8/g64 to halve its
+                // memory footprint (~50 MiB saved) and Markov RNN step bandwidth.
+                let fq = fold_weight.quantize(D_HEAD_GROUP, DRAFT_QUANT_BITS)?;
                 to_eval.extend(fq.iter().cloned());
-                (Some(hq), Some(fq))
+                (None, Some(fq), DRAFT_QUANT_BITS)
             } else {
-                (None, None)
+                (None, None, head_bits)
+            };
+
+            to_eval.extend([
+                markov_w1.clone(),
+                rnn_weight.clone(),
+                rnn_bias.clone(),
+                mh_dflare_norm.clone(),
+                mh_alpha.clone(),
+            ]);
+            stream.eval(&to_eval)?;
+
+            // Persist the Q8-quantized + folded draft weights to local NVMe
+            // (`draft_q8.l3` + `draft_q8.idx`) so subsequent cold starts load
+            // in ~0.2 s via F_NOCACHE with zero USB reads or OS page cache.
+            if let (Some(cdir), Some(fp)) = (&nvme_cache_dir, cache_fp) {
+                let mut owned_keys: Vec<(String, Array)> =
+                    Vec::with_capacity(16 + layers.len() * 21);
+                owned_keys.push(("mask_embed".into(), mask_embed.clone()));
+                owned_keys.push(("norm".into(), norm.clone()));
+                for (i, l) in layers.iter().enumerate() {
+                    let p = format!("l{i}");
+                    for (sub, ql) in [
+                        ("qkv", &l.self_attn.qkv_proj),
+                        ("o", &l.self_attn.o_proj),
+                        ("kv_ctx", &l.self_attn.kv_ctx_proj),
+                        ("gate_up", &l.mlp.gate_up_proj),
+                        ("down", &l.mlp.down_proj),
+                    ] {
+                        owned_keys.push((format!("{p}.{sub}.w"), ql.weight.clone()));
+                        owned_keys.push((format!("{p}.{sub}.s"), ql.scales.clone()));
+                        owned_keys.push((format!("{p}.{sub}.b"), ql.biases.clone()));
+                    }
+                    owned_keys.push((format!("{p}.q_norm"), l.self_attn.q_norm.clone()));
+                    owned_keys.push((format!("{p}.k_norm"), l.self_attn.k_norm.clone()));
+                    owned_keys.push((format!("{p}.k_norm_ctx"), l.self_attn.k_norm_ctx.clone()));
+                    owned_keys.push((format!("{p}.alpha"), l.self_attn.alpha.clone()));
+                    owned_keys.push((format!("{p}.dflare_norm"), l.self_attn.mix_weight.clone()));
+                    owned_keys.push((format!("{p}.in_ln"), l.input_layernorm.clone()));
+                    owned_keys.push((format!("{p}.post_ln"), l.post_attention_layernorm.clone()));
+                }
+                owned_keys.push(("mh.w1".into(), markov_w1.clone()));
+                owned_keys.push(("mh.rnn_w".into(), rnn_weight.clone()));
+                owned_keys.push(("mh.rnn_b".into(), rnn_bias.clone()));
+                owned_keys.push(("mh.dflare_norm".into(), mh_dflare_norm.clone()));
+                owned_keys.push(("mh.alpha".into(), mh_alpha.clone()));
+                owned_keys.push(("mh.fold_b".into(), fold_bias.clone()));
+                if let Some([wq, sc, bi]) = &fold_q4 {
+                    owned_keys.push(("mh.fold_q.w".into(), wq.clone()));
+                    owned_keys.push(("mh.fold_q.s".into(), sc.clone()));
+                    owned_keys.push(("mh.fold_q.b".into(), bi.clone()));
+                } else {
+                    owned_keys.push(("mh.fold_w".into(), fold_weight.clone()));
+                }
+                if let Some([wq, sc, bi]) = &head_q4 {
+                    owned_keys.push(("head_q.w".into(), wq.clone()));
+                    owned_keys.push(("head_q.s".into(), sc.clone()));
+                    owned_keys.push(("head_q.b".into(), bi.clone()));
+                }
+                let refs: Vec<(&str, &Array)> =
+                    owned_keys.iter().map(|(k, a)| (k.as_str(), a)).collect();
+                let _ = save_draft_nvme_cache(Path::new(cdir), fp, &refs);
             }
-        } else {
-            (None, None)
+            let fold_weight = if fold_q4.is_some() {
+                Array::zeros(stream, &[1, 1], MlxDType::BF16)?
+            } else {
+                fold_weight
+            };
+            (
+                mask_embed,
+                norm,
+                layers,
+                markov_w1,
+                rnn_weight,
+                rnn_bias,
+                mh_dflare_norm,
+                mh_alpha,
+                fold_weight,
+                fold_bias,
+                head_q4,
+                fold_q4,
+                fold_bits,
+            )
         };
 
         let vocab_bias = target.vocab_bias.clone();
-        to_eval.extend([
-            markov_w1.clone(),
-            rnn_weight.clone(),
-            rnn_bias.clone(),
-            mh_dflare_norm.clone(),
-            mh_alpha.clone(),
-        ]);
-        stream.eval(&to_eval)?;
 
         let block_size = dcfg.block_size;
         let depth = block_size - 1;
@@ -528,7 +1000,12 @@ impl DSparkDraft {
         let capacity = ring_slots + block_size;
         // Trailing `block_size` slots hold the current cycle's proposal KV in-place,
         // avoiding a full 4103-slot `Array::concat` copy on every draft layer & cycle.
-        let kv_shape = [1, dcfg.num_key_value_heads, capacity + block_size, dcfg.head_dim];
+        let kv_shape = [
+            1,
+            dcfg.num_key_value_heads,
+            capacity + block_size,
+            dcfg.head_dim,
+        ];
         let target_layer_ids = dcfg.target_layer_ids.clone();
 
         Ok(Some(Self {
@@ -548,7 +1025,7 @@ impl DSparkDraft {
                 fold_weight,
                 fold_bias,
                 fold_q4,
-                head_bits,
+                head_bits: fold_bits,
                 vocab_bias,
             },
             head_q4,
@@ -665,10 +1142,11 @@ impl DSparkDraft {
             .embed
             .embed(&anchor_2d)?
             .fast_rms_norm(&target.embed_norm, self.config.rms_norm_eps)?;
-        let fill = self
-            .mask_embed
-            .cast(h0.dtype())?
-            .broadcast_to(&[1, self.block_size - 1, h0.shape()[2]])?;
+        let fill = self.mask_embed.cast(h0.dtype())?.broadcast_to(&[
+            1,
+            self.block_size - 1,
+            h0.shape()[2],
+        ])?;
         let mut h = Array::concat(&[&h0, &fill], 1)?;
 
         let total = base + n;
@@ -689,8 +1167,12 @@ impl DSparkDraft {
             .logical_and(&pos.less(&max_valid)?)?;
         let true_scalar = Array::from_i32(stream, &[], &[1])?.cast(MlxDType::Bool)?;
         let ones_block = Array::full(stream, &[1, self.block_size], &true_scalar, MlxDType::Bool)?;
-        let mask = Array::concat(&[&ring_valid, &ones_block], 1)?
-            .reshape(&[1, 1, 1, self.capacity + self.block_size])?;
+        let mask = Array::concat(&[&ring_valid, &ones_block], 1)?.reshape(&[
+            1,
+            1,
+            1,
+            self.capacity + self.block_size,
+        ])?;
 
         let old_keys = std::mem::take(&mut state.keys);
         let old_values = std::mem::take(&mut state.values);
@@ -703,7 +1185,8 @@ impl DSparkDraft {
             let qkv = attn.qkv_proj.apply(&x)?;
             let queries = qkv.slice_axis(2, 0, attn.q_dim)?;
             let prop_k = qkv.slice_axis(2, attn.q_dim, attn.q_dim + attn.kv_dim)?;
-            let prop_v = qkv.slice_axis(2, attn.q_dim + attn.kv_dim, attn.q_dim + 2 * attn.kv_dim)?;
+            let prop_v =
+                qkv.slice_axis(2, attn.q_dim + attn.kv_dim, attn.q_dim + 2 * attn.kv_dim)?;
             let (ctx_k, ctx_v) = attn.project_context_kv(&context)?;
 
             let ctx_k = ctx_k
@@ -722,12 +1205,24 @@ impl DSparkDraft {
                 .reshape(&[1, self.block_size, attn.n_heads, attn.head_dim])?
                 .fast_rms_norm(&attn.q_norm, attn.eps)?
                 .transpose(&[0, 2, 1, 3])?
-                .rope(&query_offsets, attn.head_dim, false, self.config.rope_theta, 1.0)?;
+                .rope(
+                    &query_offsets,
+                    attn.head_dim,
+                    false,
+                    self.config.rope_theta,
+                    1.0,
+                )?;
             let prop_k = prop_k
                 .reshape(&[1, self.block_size, attn.n_kv_heads, attn.head_dim])?
                 .fast_rms_norm(&attn.k_norm, attn.eps)?
                 .transpose(&[0, 2, 1, 3])?
-                .rope(&query_offsets, attn.head_dim, false, self.config.rope_theta, 1.0)?;
+                .rope(
+                    &query_offsets,
+                    attn.head_dim,
+                    false,
+                    self.config.rope_theta,
+                    1.0,
+                )?;
             let prop_v = prop_v
                 .reshape(&[1, self.block_size, attn.n_kv_heads, attn.head_dim])?
                 .transpose(&[0, 2, 1, 3])?;
@@ -735,12 +1230,22 @@ impl DSparkDraft {
             let keys = ring_k.slice_update_static(
                 &prop_k,
                 &[0, 0, self.capacity, 0],
-                &[1, attn.n_kv_heads, self.capacity + self.block_size, attn.head_dim],
+                &[
+                    1,
+                    attn.n_kv_heads,
+                    self.capacity + self.block_size,
+                    attn.head_dim,
+                ],
             )?;
             let values = ring_v.slice_update_static(
                 &prop_v,
                 &[0, 0, self.capacity, 0],
-                &[1, attn.n_kv_heads, self.capacity + self.block_size, attn.head_dim],
+                &[
+                    1,
+                    attn.n_kv_heads,
+                    self.capacity + self.block_size,
+                    attn.head_dim,
+                ],
             )?;
             new_keys.push(keys.clone());
             new_values.push(values.clone());
@@ -766,12 +1271,8 @@ impl DSparkDraft {
 
         let normed = h.fast_rms_norm(&self.norm, self.config.rms_norm_eps)?;
         let draft_hidden = normed.slice_axis(1, 1, self.block_size)?;
-        let logits = if self.head_q4.is_some() {
-            let sub = draft_hidden.slice_axis(1, 0, n_steps)?;
-            self.draft_logits(&sub, target)?
-        } else {
-            self.draft_logits(&draft_hidden, target)?
-        };
+        let sub = draft_hidden.slice_axis(1, 0, n_steps)?;
+        let logits = self.draft_logits(&sub, target)?;
 
         let last_ctx = context.slice_axis(1, n - 1, n)?;
         let rows_f = self.markov_head.committed_row(&last_ctx)?;
@@ -802,9 +1303,9 @@ impl DSparkDraft {
             let h_row = draft_hidden
                 .slice_axis(1, step, step + 1)?
                 .reshape(&[1, h_dim])?;
-            let (step_logits, next_rnn) =
-                self.markov_head
-                    .step_logits(&base_l, &prev, &rnn, &h_row, &rows_f)?;
+            let (step_logits, next_rnn) = self
+                .markov_head
+                .step_logits(&base_l, &prev, &rnn, &h_row, &rows_f)?;
             rnn = next_rnn;
             prev = step_logits.argmax(-1)?;
             tokens.push(prev.clone());
@@ -856,7 +1357,10 @@ impl DSparkDraft {
                         let w1 = mh_c.markov_w1.take(&pf, 0)?.cast(dt)?;
                         let inputs = Array::concat(&[st_in, &w1, hr, rf], 1)?;
                         let wt = mh_c.rnn_weight.transpose(&[1, 0])?;
-                        let proj = inputs.matmul(&wt)?.add(&mh_c.rnn_bias)?.cast(MlxDType::F32)?;
+                        let proj = inputs
+                            .matmul(&wt)?
+                            .add(&mh_c.rnn_bias)?
+                            .cast(MlxDType::F32)?;
                         let r = mh_c.rank;
                         let p0 = proj.slice_axis(1, 0, r)?;
                         let p1 = proj.slice_axis(1, r, 2 * r)?;
@@ -979,10 +1483,11 @@ impl DSparkDraft {
             .embed
             .embed(&anchor_2d)?
             .fast_rms_norm(&target.embed_norm, self.config.rms_norm_eps)?;
-        let fill = self
-            .mask_embed
-            .cast(h0.dtype())?
-            .broadcast_to(&[1, self.block_size - 1, h0.shape()[2]])?;
+        let fill = self.mask_embed.cast(h0.dtype())?.broadcast_to(&[
+            1,
+            self.block_size - 1,
+            h0.shape()[2],
+        ])?;
         let mut h = Array::concat(&[&h0, &fill], 1)?;
 
         let base_arr = Array::from_i32(stream, &[1], &[base as i32])?;
@@ -1090,7 +1595,8 @@ impl DSparkDraft {
                 let qkv = attn.qkv_proj.apply(&x)?;
                 let queries = qkv.slice_axis(2, 0, attn.q_dim)?;
                 let prop_k = qkv.slice_axis(2, attn.q_dim, attn.q_dim + attn.kv_dim)?;
-                let prop_v = qkv.slice_axis(2, attn.q_dim + attn.kv_dim, attn.q_dim + 2 * attn.kv_dim)?;
+                let prop_v =
+                    qkv.slice_axis(2, attn.q_dim + attn.kv_dim, attn.q_dim + 2 * attn.kv_dim)?;
                 let (ctx_k, ctx_v) = attn.project_context_kv(&context)?;
 
                 let ctx_k = ctx_k
@@ -1105,12 +1611,24 @@ impl DSparkDraft {
                     .reshape(&[1, self.block_size, attn.n_heads, attn.head_dim])?
                     .fast_rms_norm(&attn.q_norm, attn.eps)?
                     .transpose(&[0, 2, 1, 3])?
-                    .rope(&query_offsets, attn.head_dim, false, self.config.rope_theta, 1.0)?;
+                    .rope(
+                        &query_offsets,
+                        attn.head_dim,
+                        false,
+                        self.config.rope_theta,
+                        1.0,
+                    )?;
                 let prop_k = prop_k
                     .reshape(&[1, self.block_size, attn.n_kv_heads, attn.head_dim])?
                     .fast_rms_norm(&attn.k_norm, attn.eps)?
                     .transpose(&[0, 2, 1, 3])?
-                    .rope(&query_offsets, attn.head_dim, false, self.config.rope_theta, 1.0)?;
+                    .rope(
+                        &query_offsets,
+                        attn.head_dim,
+                        false,
+                        self.config.rope_theta,
+                        1.0,
+                    )?;
                 let prop_v = prop_v
                     .reshape(&[1, self.block_size, attn.n_kv_heads, attn.head_dim])?
                     .transpose(&[0, 2, 1, 3])?;
@@ -1123,12 +1641,22 @@ impl DSparkDraft {
             let keys = ring_k.slice_update_static(
                 &prop_k,
                 &[0, 0, self.capacity, 0],
-                &[1, attn.n_kv_heads, self.capacity + self.block_size, attn.head_dim],
+                &[
+                    1,
+                    attn.n_kv_heads,
+                    self.capacity + self.block_size,
+                    attn.head_dim,
+                ],
             )?;
             let values = ring_v.slice_update_static(
                 &prop_v,
                 &[0, 0, self.capacity, 0],
-                &[1, attn.n_kv_heads, self.capacity + self.block_size, attn.head_dim],
+                &[
+                    1,
+                    attn.n_kv_heads,
+                    self.capacity + self.block_size,
+                    attn.head_dim,
+                ],
             )?;
             new_keys.push(keys.clone());
             new_values.push(values.clone());
@@ -1146,9 +1674,11 @@ impl DSparkDraft {
                         let res = &inp[0];
                         let att = &inp[1];
                         let a = &l_c.self_attn;
-                        let att_flat = att
-                            .transpose(&[0, 2, 1, 3])?
-                            .reshape(&[1, bs, a.n_heads * a.head_dim])?;
+                        let att_flat = att.transpose(&[0, 2, 1, 3])?.reshape(&[
+                            1,
+                            bs,
+                            a.n_heads * a.head_dim,
+                        ])?;
                         let o = a.o_proj.apply(&att_flat)?;
                         let h1 = res.add(&o)?;
                         let x = h1.fast_rms_norm(&l_c.post_attention_layernorm, eps)?;
@@ -1209,12 +1739,8 @@ impl DSparkDraft {
         } else {
             let normed = h.fast_rms_norm(&self.norm, self.config.rms_norm_eps)?;
             let draft_hidden = normed.slice_axis(1, 1, self.block_size)?;
-            let logits = if self.head_q4.is_some() {
-                let sub = draft_hidden.slice_axis(1, 0, n_steps)?;
-                self.draft_logits(&sub, target)?
-            } else {
-                self.draft_logits(&draft_hidden, target)?
-            };
+            let sub = draft_hidden.slice_axis(1, 0, n_steps)?;
+            let logits = self.draft_logits(&sub, target)?;
             let last_ctx = context.take(&offset_arr, 1)?;
             let rows_f = self.markov_head.committed_row(&last_ctx)?;
             (draft_hidden, logits, rows_f)
@@ -1249,7 +1775,10 @@ impl DSparkDraft {
                         let w1 = mh_c.markov_w1.take(&pf, 0)?.cast(dt)?;
                         let inputs = Array::concat(&[st_in, &w1, hr, rf], 1)?;
                         let wt = mh_c.rnn_weight.transpose(&[1, 0])?;
-                        let proj = inputs.matmul(&wt)?.add(&mh_c.rnn_bias)?.cast(MlxDType::F32)?;
+                        let proj = inputs
+                            .matmul(&wt)?
+                            .add(&mh_c.rnn_bias)?
+                            .cast(MlxDType::F32)?;
                         let r = mh_c.rank;
                         let p0 = proj.slice_axis(1, 0, r)?;
                         let p1 = proj.slice_axis(1, r, 2 * r)?;

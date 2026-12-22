@@ -139,23 +139,27 @@ Measured cold-RAM (`sudo purge` before every run, greedy, zero MTP, zero swap):
 | End OS file-backed cache | `75.77 GiB` | **`2.58 GiB`** | **`-96.6%`** |
 | Host swapouts (`vm_stat`) | `1.69 MiB` | **`0.00 MiB`** | **Zero swap** |
 
-#### 2. Full 100% local NVMe L3 store (`--pack-l3`, `18,432/18,432` experts, auto `L1=82` + W-TinyLFU + split combine, cold RAM, zero USB reads)
+#### 2. Full 100% local NVMe L3 store (`--pack-l3`, `18,432/18,432` experts, cold RAM, zero USB reads)
 
-| Metric | Uncached USB (`cf116fa9`) | **100% NVMe L3 Lossless (`MISS_PRUNE=0`)** | **Opt-In Fast (`MISS_PRUNE=0.06`)** |
-| --- | ---: | ---: | ---: |
-| Cold model load (`resident.l3`) | `9.13 s` | **`0.73 s` (`12.6×`)** | **`0.73 s` (`12.6×`)** |
-| 3-turn wall (`128+32+32` tok) | `528.59 s` | **`39.83 s` (`13.3×`)** | **`36.84 s` (`14.3×`)** |
-| Turn 1 (`128` tok) TTFT / decode (all / late) | `93.48 s` / `0.77 / 0.90 tok/s` | **`6.69 s` / `8.83 / 10.12 tok/s` (`11.5×`)** | **`6.67 s` / `9.90 / 10.53 tok/s` (`12.9×`)** |
-| Turn 2 (`32` tok) TTFT / decode | `74.80 s` / `0.54 tok/s` | **`4.68 s` / `10.30 tok/s` (`18.9×`)** | **`4.87 s` / `11.12 tok/s` (`20.4×`)** |
-| Turn 3 (`32` tok warm) TTFT / decode | `70.28 s` / `0.53 tok/s` | **`4.40 s` / `12.47 tok/s` (`23.4×`)** | **`4.22 s` / `16.38 tok/s` (`30.7×`)** |
-| 128-tok Teacher-Forced Top-1 vs `cf116fa9` | reference | **`127/128` (`99.22%`)** | **`127/128` (`99.22%`)** |
-| Long SVG generation (Pelican on bicycle, ~1.8K tok) | — | **`9.47 tok/s` (`1,857` tok, `206.3 s`, valid SVG)** | **`11.40 tok/s` (`1,829` tok, `171.5 s`, valid SVG)** |
-| MLX peak / swapouts (`vm_stat`) | `—` / `1.69 MiB` | **`74.38 GiB` / `0.00 MiB`** | **`74.38 GiB` / `0.00 MiB`** |
+With the bundled 5-layer DSpark MTP drafter (`mtp.safetensors`, cached on local
+NVMe as Q8 `draft_q8.l3` + compiled `L=2..=8` streamed verify + confidence-gated
+`k_min=0` fallback + auto `L1=80`, `lanes=8`), structured generation (such as
+long SVG code) achieves `~4.8–5.0 tok/cycle` with zero swap:
+
+| Metric | Uncached USB (`cf116fa9`) | **NVMe L3 No-MTP (`L1=82`, `DISABLE_MTP=1`)** | **NVMe L3 + DSpark MTP Lossless (`MISS_PRUNE=0`)** | **NVMe L3 + DSpark MTP Opt-In Fast (`MISS_PRUNE=0.06`)** |
+| --- | ---: | ---: | ---: | ---: |
+| Cold model load (`resident.l3` + `draft_q8.l3`) | `9.13 s` | `0.73 s` (`12.6×`) | **`0.86 s` (`10.6×`)** | **`0.82–0.91 s` (`10.1×`)** |
+| 3-turn prose wall (`128+32+32` tok) | `528.59 s` | `39.83 s` (`13.3×`) | **`41.96 s` (`12.6×`)** | **`35.86 s` (`14.7×`)** |
+| Turn 1 (`128` tok) TTFT / decode (all / late) | `93.48 s` / `0.77 / 0.90 tok/s` | `6.69 s` / `8.83 / 10.12 tok/s` | `6.25 s` / `7.96 / 9.00 tok/s` | **`6.34 s` / `9.09 / 9.64 tok/s`** |
+| Turn 3 (`32` tok warm) TTFT / decode | `70.28 s` / `0.53 tok/s` | `4.40 s` / `12.47 tok/s` | `4.12 s` / `10.35 tok/s` | **`4.07 s` / `13.96 tok/s` (`26.3×`)** |
+| 128-tok Teacher-Forced Top-1 vs `cf116fa9` | reference | `127/128` (`99.22%`) | **`127/128` (`99.22%`)** | **`126/128` (`98.44%`)** |
+| Long SVG (Pelican on bicycle, full EOS) | — | `9.47 tok/s` (`1,857` tok, `206.3 s`) | **`11.04–12.09 tok/s` (`tpc=5.00`, valid SVG)** | **`14.68 tok/s` (`1,678` tok, `125.0 s`, `tpc=4.76`, valid SVG)** |
+| MLX peak / swapouts (`vm_stat`) | `—` / `1.69 MiB` | `74.38 GiB` / `0.00 MiB` | **`74.24 GiB` / `0.00 MiB`** | **`74.15 GiB` / `0.00 MiB`** |
 
 Host routing remains a synchronization point between attention/router and
-streamed expert fills. This variant reports runtime-managed preparation and
-skips MTP, prefix reuse and batched decoding. Images, long contexts, sampling
-and serving remain outside this example's validation scope.
+streamed expert fills. Set `APXINF_INKLING2_DISABLE_MTP=1` to bypass DSpark MTP
+(restoring `L1=82` for purely single-token prose workloads). Images, long
+contexts, sampling and serving remain outside this example's validation scope.
 
 ## Inkling-2-Mini with resident weights
 
