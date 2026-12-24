@@ -38,6 +38,10 @@ fn assert_close(actual: &Array, expected: &Array, relative: f32, absolute: f32) 
 #[ignore = "requires shared Metal qualification lock and Metal 4 tensors"]
 fn layout_epilogues_match_the_plain_gemm_bitwise() -> Result<()> {
     let s = Stream::metal(0)?;
+    if !apxinf_mlx::fusions::mpp_matmul_supported(&s) {
+        eprintln!("skip: Metal 4 MPP matmul is unavailable on this device");
+        return Ok(());
+    }
     let (t, k, heads, text) = (128, 256, 2, 5);
     let n = heads * 128;
     let a = normal(&s, &[1, t, k], 1, 1.0)?;
@@ -69,6 +73,10 @@ fn layout_epilogues_match_the_plain_gemm_bitwise() -> Result<()> {
 #[ignore = "requires shared Metal qualification lock and Metal 4 tensors"]
 fn arithmetic_epilogues_match_composed_operators() -> Result<()> {
     let s = Stream::metal(0)?;
+    if !apxinf_mlx::fusions::mpp_matmul_supported(&s) {
+        eprintln!("skip: Metal 4 MPP matmul is unavailable on this device");
+        return Ok(());
+    }
     let (t, k, n) = (128, 256, 128);
     let a = normal(&s, &[1, t, k], 5, 1.0)?;
     let w = normal(&s, &[n, k], 6, 0.05)?;

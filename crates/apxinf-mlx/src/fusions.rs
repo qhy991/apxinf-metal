@@ -12,7 +12,7 @@ pub use crate::mpp_epilogues::{
     MppGemmDecodeQ4Rows, MppGemmGatedResidual, MppGemmHeadRmsRope, MppGemmHeadsWithPrefix,
     MppGemmSwigluPairs,
 };
-pub use crate::mpp_gemm::MppBf16GemmNt;
+pub use crate::mpp_gemm::{matmul_supported as mpp_matmul_supported, MppBf16GemmNt};
 pub use crate::mpp_f16_gemm::{MppF16Gemm, SplitMppF16Gemm};
 pub use crate::q4_f16::{
     padded_rows, F16Gemm, PadRowsF16, Q4DecodeArithmetic, Q4RowDecodeF16, Q4TransposeDecode,

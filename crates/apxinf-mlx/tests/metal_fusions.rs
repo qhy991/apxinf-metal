@@ -281,8 +281,12 @@ fn ane_tile_handoff_and_merge_match_host_references() -> Result<()> {
 #[test]
 #[ignore = "requires shared Metal qualification lock and Metal 4 tensors"]
 fn mpp_f16_gemms_split_into_bitwise_halves_and_match_fp32_reference() -> Result<()> {
-    use apxinf_mlx::fusions::{MppF16Gemm, PadRowsF16, SplitMppF16Gemm};
+    use apxinf_mlx::fusions::{mpp_matmul_supported, MppF16Gemm, PadRowsF16, SplitMppF16Gemm};
     let s = Stream::metal(0)?;
+    if !mpp_matmul_supported(&s) {
+        eprintln!("skip: Metal 4 MPP matmul is unavailable on this device");
+        return Ok(());
+    }
     let (tokens, k, half) = (70, 128, 64);
     let h = Array::from_f32(&s, &[1, tokens, k], &data(tokens * k, 13, 0.125))?.cast(D::BF16)?;
     let x = PadRowsF16::new(&s)?.call(&h)?;
@@ -627,8 +631,12 @@ fn interleaved_qk_norm_rope_matches_composed_operators() -> Result<()> {
 #[test]
 #[ignore = "requires shared Metal qualification lock"]
 fn mpp_bf16_gemm_reproduces_mlx_quantized_matmul_bitwise() -> Result<()> {
-    use apxinf_mlx::fusions::MppBf16GemmNt;
+    use apxinf_mlx::fusions::{mpp_matmul_supported, MppBf16GemmNt};
     let s = Stream::metal(0)?;
+    if !mpp_matmul_supported(&s) {
+        eprintln!("skip: Metal 4 MPP matmul is unavailable on this device");
+        return Ok(());
+    }
     let gemm = MppBf16GemmNt::new(&s)?;
     // The three Qwen-Image block projection shapes (K, N) at the 512x512 and
     // 1024x576 image token counts. Below about 64 rows MLX quantized matmul

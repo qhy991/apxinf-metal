@@ -97,6 +97,11 @@ See the [MLX architecture and supported profiles](doc/mlx-backend.md) and
 [native SDK setup](crates/apxinf-mlx/README.md) for build requirements,
 MiniCPM/DSpark commands and supported options.
 
+A macOS guest with Metal device `Apple Paravirtual device` reports an
+architecture such as `air64_v27`. Qwen3-0.6B text generation runs there on the
+existing Metal path. Architecture-qualified kernels keep their default, Metal 4
+MPP matmul is unavailable, and Core ML sees the paravirtual GPU and the CPU.
+
 ### Serve an LLM/VLM over HTTP
 
 Build with `--features server,cuda` and run `apxinf serve --model /path/to/checkpoint

@@ -397,6 +397,15 @@ and states the reason. Each architecture's values come from measurement on a
 device of that architecture, recorded with the policy. An unrecognized or
 unmeasured architecture keeps the existing default.
 
+A paravirtual macOS guest reports device name `Apple Paravirtual device` and a
+Metal architecture such as `air64_v27`. That architecture stays unclassified,
+so kernels qualified on `applegpu_g*` keep their default path.
+`MetalDeviceCaps::is_paravirtual` identifies the guest GPU by name. Qwen3-0.6B
+text generation runs on that guest GPU through the existing Metal path.
+`fusions::mpp_matmul_supported` probes Metal 4 MPP `matmul2d`; when the probe
+is false, the MPP qualification tests skip and Clef `gpu-ane-neurons` returns a
+contract error. Core ML on that guest lists the paravirtual GPU and the CPU.
+
 A choice that keeps each output's reduction order and rounding, such as output
 tiling, threadgroup shape or independent column splits, needs the paired timing
 gate on that architecture. A choice that changes reduction order or rounding
