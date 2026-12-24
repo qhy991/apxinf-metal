@@ -136,7 +136,9 @@ the device name and the `architecture` string that MLX's own Metal dispatch
 reads, for example `applegpu_g13s` on an M1 Pro and `applegpu_g16g` on an M4.
 A macOS guest whose Metal device is `Apple Paravirtual device` reports a Metal
 architecture such as `air64_v27`. `MetalDeviceCaps::is_paravirtual` matches that
-device name. `generation` and `device_class` are its two digits and final
+device name. MiniCPM5 DSpark on that guest uses the batched verification
+projection, because the M1-preserving projection changed greedy tokens there.
+`generation` and `device_class` are its two digits and final
 letter; any other string, including `air64_v27`, leaves them unset. MLX sizes
 command buffers and GEMM tiles by that letter, which is not a product tier: the
 M1 Pro reports `s`. `MLX_METAL_GPU_ARCH` overrides the string for MLX and

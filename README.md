@@ -99,12 +99,15 @@ MiniCPM/DSpark commands and supported options.
 
 A macOS guest with Metal device `Apple Paravirtual device` reports an
 architecture such as `air64_v27`. On that guest GPU the existing Metal path
-runs Qwen3-0.6B, MiniCPM5-2B and LFM3-1.7B text generation, d3-lite and Clef
-decisions, and Qwen3-TTS CustomVoice synthesis. `apxinf generate` renders LFM3
-with the family lane ChatML prompt and greedy decoding. Architecture-qualified
-kernels keep their default, Metal 4 MPP matmul is unavailable, and Core ML
-sees the paravirtual GPU and the CPU. Qwen-Image-2.1 stays outside this guest
-because the 4-bit export is about 20 GB.
+runs Qwen3-0.6B, MiniCPM5-2B, MiniCPM5 DSpark and LFM3-1.7B text generation,
+d3-lite text and image decisions, Clef decisions, Qwen3-TTS CustomVoice
+synthesis, and Qwen-Image-2.1 text-to-image. `apxinf generate` renders LFM3
+with the family lane ChatML prompt and greedy decoding. DSpark on that guest
+uses the batched verification projection so its greedy tokens match the DSpark
+target. Qwen-Image `auto` keeps quantized matmul on this architecture, and the
+default 1024 x 1024 request wrote an image on a guest with 10 GiB RAM.
+Architecture-qualified kernels keep their default, Metal 4 MPP matmul is
+unavailable, and Core ML sees the paravirtual GPU and the CPU.
 
 ### Serve an LLM/VLM over HTTP
 

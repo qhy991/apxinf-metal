@@ -401,12 +401,21 @@ A paravirtual macOS guest reports device name `Apple Paravirtual device` and a
 Metal architecture such as `air64_v27`. That architecture stays unclassified,
 so kernels qualified on `applegpu_g*` keep their default path.
 `MetalDeviceCaps::is_paravirtual` identifies the guest GPU by name. On that
-guest GPU the existing Metal path runs Qwen3-0.6B, MiniCPM5-2B and LFM3-1.7B
-text generation, d3-lite and Clef decisions, and Qwen3-TTS CustomVoice
-synthesis. Clef `auto` uses the reference composition. Qwen3-TTS `auto` keeps
-the reference SwiGLU. `apxinf generate` renders LFM3 with
+guest GPU the existing Metal path runs Qwen3-0.6B, MiniCPM5-2B, MiniCPM5
+DSpark and LFM3-1.7B text generation, d3-lite text and image decisions, Clef
+decisions, Qwen3-TTS CustomVoice synthesis, and Qwen-Image-2.1
+text-to-image. DSpark verification on that guest uses the ordinary batched
+projection so greedy tokens match the DSpark target. Clef `auto` uses the
+reference composition. Qwen3-TTS `auto` keeps the reference SwiGLU.
+Qwen-Image `auto` keeps quantized matmul because `air64_v27` is outside the
+measured set; the default 1024 x 1024 request wrote an image on a guest with
+10 GiB RAM. When available memory was below the text-encoder prefetch
+threshold, the encoder read weights on demand and the request still
+completed. `apxinf generate` renders LFM3 with
 `metal_lfm3::lane_chat_prompt` and selects greedy decoding with a neutral
-repetition penalty, which is the sampler this Metal path admits.
+repetition penalty, which is the sampler this Metal path admits. The
+`apxinf decide` command stays text-only; a d3-lite image request enters
+through `DecisionInput`.
 `fusions::mpp_matmul_supported` probes Metal 4 MPP `matmul2d`; when the probe
 is false, the MPP qualification tests skip and Clef `gpu-ane-neurons` returns a
 contract error. Core ML on that guest lists the paravirtual GPU and the CPU.

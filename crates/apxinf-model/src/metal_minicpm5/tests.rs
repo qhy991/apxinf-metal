@@ -321,3 +321,66 @@ fn real_checkpoint_ane_mlp_matches_the_gpu_mlp() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires official MiniCPM and DSpark checkpoints"]
+fn dspark_greedy_tokens_match_the_target() -> Result<()> {
+    let checkpoint = PathBuf::from(
+        env::var_os("APXINF_MINICPM_CHECKPOINT")
+            .ok_or(Error::Contract("set APXINF_MINICPM_CHECKPOINT"))?,
+    );
+    let draft = PathBuf::from(
+        env::var_os("APXINF_DSPARK_CHECKPOINT")
+            .ok_or(Error::Contract("set APXINF_DSPARK_CHECKPOINT"))?,
+    );
+    let tokenizer = apxinf_tokenizer::Tokenizer::from_file(checkpoint.join("tokenizer.json"))?;
+    let template_options =
+        serde_json::Map::from_iter([("enable_thinking".into(), serde_json::Value::Bool(false))]);
+    let config = Config::from_json(&std::fs::read_to_string(checkpoint.join("config.json"))?)?;
+    let load = |variant: Variant| -> Result<MiniCpm5> {
+        let backend = MlxBackend::new(0)?;
+        let (map, _) =
+            apxinf_loader::safetensors::load_native_path(&checkpoint).map_err(Error::Other)?;
+        let weights = Weights::load(&config, backend.stream(), map)?;
+        MiniCpm5::new(config.clone(), weights, backend, variant)
+    };
+    for prompt in ["Explain gravity briefly.", "Name three colors."] {
+        let rendered = tokenizer.apply_chat_template_with_options(
+            &[apxinf_tokenizer::ChatMessage::user(prompt)],
+            &template_options,
+        )?;
+        let ids = tokenizer.encode(&rendered)?;
+        let options = crate::GenerationOptions::greedy(32, tokenizer.eos_token_id());
+        let mut target = load(Variant::DSpark)?;
+        target.prepare(ids.len(), 32)?;
+        let target_ids = target
+            .generate_streaming_with_options(
+                crate::GenerationRequest {
+                    input: LlmInput::text(&ids),
+                    options: &options,
+                },
+                |_| {},
+            )?
+            .token_ids();
+        drop(target);
+        let mut dspark = super::DSpark::load(load(Variant::DSpark)?, &draft)?;
+        let dspark_ids = dspark
+            .generate_streaming_with_options(
+                crate::GenerationRequest {
+                    input: LlmInput::text(&ids),
+                    options: &options,
+                },
+                |_| {},
+            )?
+            .token_ids();
+        assert!(
+            dspark.last_stats.proposal_calls > 0,
+            "draft never ran for {prompt}"
+        );
+        assert_eq!(
+            dspark_ids, target_ids,
+            "DSpark tokens diverged from the target for {prompt}"
+        );
+    }
+    Ok(())
+}

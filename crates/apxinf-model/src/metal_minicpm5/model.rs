@@ -484,6 +484,15 @@ impl MiniCpm5 {
         let weights = self.weights.clone();
         let eps = self.epsilon.clone();
         let tapped = self.variant == Variant::DSpark;
+        // `math::project(..., true)` keeps each verification row on the M1
+        // reduction used by sequential decode. On the paravirtual guest that
+        // path changed DSpark greedy tokens; the ordinary batched projection
+        // matched the DSpark target on the same prompt. Other devices keep
+        // the M1-preserving projection.
+        let preserve_m1 = tapped
+            && !stream
+                .metal_caps()
+                .is_some_and(apxinf_mlx::MetalDeviceCaps::is_paravirtual);
         let exact = attention == DecodeAttention::Exact;
         Compiled::new(stream, 85 + usize::from(tapped), move |a| {
             let rows = a[0].shape()[1];
@@ -522,7 +531,7 @@ impl MiniCpm5 {
                 } else {
                     math::norm(&x, &w.input_norm, &eps)?
                 };
-                let project = |v: &Array, w: &Array| math::project(v, w, tapped);
+                let project = |v: &Array, w: &Array| math::project(v, w, preserve_m1);
                 let q = project(&n, &w.q)?
                     .reshape(&[1, rows, 16, 128])?
                     .transpose(&[0, 2, 1, 3])?;
@@ -559,7 +568,7 @@ impl MiniCpm5 {
                 }
             }
             let (_, normalized) = pack_rows(&x, delta.as_ref().unwrap(), &weights.norm)?;
-            let logits = math::project(&normalized, &weights.head, tapped)?;
+            let logits = math::project(&normalized, &weights.head, preserve_m1)?;
             let mut output = vec![logits];
             output.extend(states);
             if tapped {
