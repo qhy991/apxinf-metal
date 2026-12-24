@@ -98,9 +98,13 @@ See the [MLX architecture and supported profiles](doc/mlx-backend.md) and
 MiniCPM/DSpark commands and supported options.
 
 A macOS guest with Metal device `Apple Paravirtual device` reports an
-architecture such as `air64_v27`. Qwen3-0.6B text generation runs there on the
-existing Metal path. Architecture-qualified kernels keep their default, Metal 4
-MPP matmul is unavailable, and Core ML sees the paravirtual GPU and the CPU.
+architecture such as `air64_v27`. On that guest GPU the existing Metal path
+runs Qwen3-0.6B, MiniCPM5-2B and LFM3-1.7B text generation, d3-lite and Clef
+decisions, and Qwen3-TTS CustomVoice synthesis. `apxinf generate` renders LFM3
+with the family lane ChatML prompt and greedy decoding. Architecture-qualified
+kernels keep their default, Metal 4 MPP matmul is unavailable, and Core ML
+sees the paravirtual GPU and the CPU. Qwen-Image-2.1 stays outside this guest
+because the 4-bit export is about 20 GB.
 
 ### Serve an LLM/VLM over HTTP
 

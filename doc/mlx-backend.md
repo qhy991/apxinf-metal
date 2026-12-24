@@ -400,8 +400,13 @@ unmeasured architecture keeps the existing default.
 A paravirtual macOS guest reports device name `Apple Paravirtual device` and a
 Metal architecture such as `air64_v27`. That architecture stays unclassified,
 so kernels qualified on `applegpu_g*` keep their default path.
-`MetalDeviceCaps::is_paravirtual` identifies the guest GPU by name. Qwen3-0.6B
-text generation runs on that guest GPU through the existing Metal path.
+`MetalDeviceCaps::is_paravirtual` identifies the guest GPU by name. On that
+guest GPU the existing Metal path runs Qwen3-0.6B, MiniCPM5-2B and LFM3-1.7B
+text generation, d3-lite and Clef decisions, and Qwen3-TTS CustomVoice
+synthesis. Clef `auto` uses the reference composition. Qwen3-TTS `auto` keeps
+the reference SwiGLU. `apxinf generate` renders LFM3 with
+`metal_lfm3::lane_chat_prompt` and selects greedy decoding with a neutral
+repetition penalty, which is the sampler this Metal path admits.
 `fusions::mpp_matmul_supported` probes Metal 4 MPP `matmul2d`; when the probe
 is false, the MPP qualification tests skip and Clef `gpu-ane-neurons` returns a
 contract error. Core ML on that guest lists the paravirtual GPU and the CPU.

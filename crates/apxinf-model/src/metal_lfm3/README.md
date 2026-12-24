@@ -89,6 +89,11 @@ own reference capture, frozen answers and gate. Do not enable it by routing LFM3
 through the checkpoint chat template or by adding the thinking prefix to the
 renderer; it is a separate experiment.
 
+`apxinf generate` uses `lane_chat_prompt` for `lfm3` and `metal_lfm3`. The
+current Metal sampler admits greedy selection with neutral penalties, so that
+command selects greedy decoding and a repetition penalty of 1 unless the caller
+sets `--repetition-penalty`. `--sample` is rejected.
+
 ## Verification
 
 Reference: the already-verified Python/MLX lane (`enginetailor/models/lfm3`), used
