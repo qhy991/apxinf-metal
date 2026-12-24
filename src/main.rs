@@ -672,6 +672,20 @@ fn truncated_at_budget(generated: &[u32], budget: usize, resolved_eos: &[u32]) -
 }
 
 #[cfg(test)]
+mod lfm3_prompt_tests {
+    use super::is_lfm3_family;
+
+    #[test]
+    fn lfm3_selectors_use_the_lane_chat_renderer() {
+        for name in ["lfm3", "lfm3-mlx", "metal_lfm3"] {
+            assert!(is_lfm3_family(name), "{name}");
+        }
+        assert!(!is_lfm3_family("metal_qwen3"));
+        assert!(!is_lfm3_family("qwen3"));
+    }
+}
+
+#[cfg(test)]
 mod truncation_tests {
     use super::truncated_at_budget;
 
@@ -1213,15 +1227,19 @@ fn run_generate(
                 .map_err(|e| format!("invalid --chat-options object: {e}"))
         })
         .transpose()?;
-    let skip_special_tokens = !(keep_special_tokens
-        || template_options
-            .as_ref()
-            .is_some_and(|options| options.contains_key("tools")));
     let model_name = match model_name_override {
         Some(name) => name.to_owned(),
         None => AutoModel::detect_model_name(model_dir)
             .map_err(|error| format!("Failed to detect model type: {error}"))?,
     };
+    let skip_special_tokens = !(keep_special_tokens
+        || is_lfm3_family(&model_name)
+        || template_options
+            .as_ref()
+            .is_some_and(|options| options.contains_key("tools")));
+    if is_lfm3_family(&model_name) && sample {
+        return Err("LFM3 Metal generation supports greedy decoding; omit --sample".into());
+    }
     if image_path.is_some()
         && !matches!(
             model_name.as_str(),
@@ -1245,8 +1263,12 @@ fn run_generate(
     };
     let prepare_text = || {
         let tok = load_tokenizer()?;
-        let tokens = encode_prompt(&tok, prompt, system_prompt, template_options.as_ref())
-            .map_err(|error| format!("Failed to encode prompt: {error}"))?;
+        let tokens = if is_lfm3_family(&model_name) {
+            encode_lfm3_prompt(&tok, prompt, system_prompt, template_options.as_ref())
+        } else {
+            encode_prompt(&tok, prompt, system_prompt, template_options.as_ref())
+        }
+        .map_err(|error| format!("Failed to encode prompt: {error}"))?;
         Ok::<_, String>((tok, tokens))
     };
     let load_model = || {
@@ -1384,6 +1406,14 @@ fn run_generate(
     let mut decoder = tok.incremental_decoder(skip_special_tokens);
     let mut stream_status = Ok(());
 
+    // The current LFM3 Metal sampler admits greedy selection with neutral
+    // penalties. The checkpoint generation config requests sampling and a
+    // repetition penalty, so the CLI selects that admitted greedy path.
+    let (sample, greedy, repetition_penalty) = if is_lfm3_family(&model_name) {
+        (false, true, repetition_penalty.or(Some(1.0)))
+    } else {
+        (sample, greedy, repetition_penalty)
+    };
     let generation_options = GenerationOptions {
         max_new_tokens: max_tokens,
         eos_token_ids: if !eos_stop {
@@ -1681,6 +1711,43 @@ fn run_decide(
         );
     }
     Ok(())
+}
+
+fn is_lfm3_family(model_name: &str) -> bool {
+    matches!(model_name, "lfm3" | "lfm3-mlx" | "metal_lfm3")
+}
+
+/// LFM3 generate uses the family lane ChatML renderer. The checkpoint
+/// template is a different thinking-prefill protocol, and this CLI's template
+/// engine rejects its `generation` statement.
+fn encode_lfm3_prompt(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    template_options: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<Vec<u32>, String> {
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    {
+        if template_options
+            .and_then(|options| options.get("enable_thinking"))
+            .is_some_and(|value| value != &serde_json::Value::Bool(false))
+        {
+            return Err("LFM3 lane ChatML requires enable_thinking=false".into());
+        }
+        let mut messages = Vec::new();
+        if let Some(system) = system_prompt {
+            messages.push(serde_json::json!({"role": "system", "content": system}));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": prompt}));
+        let text = apxinf_model::metal_lfm3::lane_chat_prompt(&messages)
+            .map_err(|error| error.to_string())?;
+        tokenizer.encode(&text).map_err(|error| error.to_string())
+    }
+    #[cfg(not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = (tokenizer, prompt, system_prompt, template_options);
+        Err("LFM3 generation requires the mlx feature on Apple Silicon macOS".into())
+    }
 }
 
 fn encode_prompt(

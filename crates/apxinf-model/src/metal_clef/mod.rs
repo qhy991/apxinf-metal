@@ -130,6 +130,14 @@ pub fn load(
             "Clef: no optimized composition is qualified on {architecture:?}; using the reference composition"
         );
     }
+    #[cfg(feature = "coreml")]
+    if composition == Composition::GpuAneNeurons
+        && !apxinf_mlx::fusions::mpp_matmul_supported(&stream)
+    {
+        return Err(Error::Contract(
+            "Clef gpu-ane-neurons requires Metal 4 MPP matmul, which this GPU cannot load",
+        ));
+    }
     let backbone = weights::Backbone::load(&config, &stream, path)?;
     let head = weights::Head::load(&config, &stream, &path.join("joint_head.safetensors"))?;
     Ok(LoadedModel::Decision(DecisionModel::Schema(Box::new(
@@ -273,5 +281,43 @@ mod tests {
                 Composition::Reference
             );
         }
+    }
+
+    /// `gpu-ane-neurons` needs Metal 4 MPP. On a GPU that cannot load those
+    /// kernels, load fails with the contract error before reading weights.
+    #[cfg(feature = "coreml")]
+    #[test]
+    #[ignore = "requires shared Metal qualification lock and Clef metadata"]
+    fn gpu_ane_neurons_rejects_a_gpu_without_mpp_matmul() {
+        let Some(dir) = std::env::var_os("APXINF_CLEF_METADATA") else {
+            eprintln!("skip: set APXINF_CLEF_METADATA to Clef config and tokenizer files");
+            return;
+        };
+        let backend = std::sync::Arc::new(MlxBackend::new(0).expect("Metal backend"));
+        if apxinf_mlx::fusions::mpp_matmul_supported(backend.stream()) {
+            eprintln!("skip: this GPU loads Metal 4 MPP matmul");
+            return;
+        }
+        let err = match load(
+            Path::new(&dir),
+            backend.device(),
+            backend,
+            &LoadOptions {
+                model_variant: Some("gpu-ane-neurons".into()),
+                ..LoadOptions::default()
+            },
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("gpu-ane-neurons must fail when MPP matmul cannot load"),
+        };
+        assert!(
+            matches!(
+                err,
+                Error::Contract(
+                    "Clef gpu-ane-neurons requires Metal 4 MPP matmul, which this GPU cannot load"
+                )
+            ),
+            "{err}"
+        );
     }
 }

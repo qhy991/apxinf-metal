@@ -26,7 +26,7 @@ pub use array::{
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use backend::{greedy_token_arrays, MlxBackend};
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
-pub use device_caps::MetalDeviceCaps;
+pub use device_caps::{MetalDeviceCaps, PARAVIRTUAL_DEVICE_NAME};
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub mod fusions;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]

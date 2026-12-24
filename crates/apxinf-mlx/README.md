@@ -134,10 +134,15 @@ quantization parameter before use.
 A Metal `Stream` reads `MetalDeviceCaps` once from MLX's `gpu::device_info`:
 the device name and the `architecture` string that MLX's own Metal dispatch
 reads, for example `applegpu_g13s` on an M1 Pro and `applegpu_g16g` on an M4.
-`generation` and `device_class` are its two digits and final letter; any other
-string leaves them unset. MLX sizes command buffers and GEMM tiles by that
-letter, which is not a product tier: the M1 Pro reports `s`. `MLX_METAL_GPU_ARCH`
-overrides the string for MLX and therefore here; use it only in tests.
+A macOS guest whose Metal device is `Apple Paravirtual device` reports a Metal
+architecture such as `air64_v27`. `MetalDeviceCaps::is_paravirtual` matches that
+device name. MiniCPM5 DSpark on that guest uses the batched verification
+projection, because the M1-preserving projection changed greedy tokens there.
+`generation` and `device_class` are its two digits and final
+letter; any other string, including `air64_v27`, leaves them unset. MLX sizes
+command buffers and GEMM tiles by that letter, which is not a product tier: the
+M1 Pro reports `s`. `MLX_METAL_GPU_ARCH` overrides the string for MLX and
+therefore here; use it only in tests.
 `Stream::metal_caps()` returns `None` for a CPU stream. `MlxBackend::new` prints
 the device and architecture to stderr, as `CudaBackend::new` prints its device.
 The type holds hardware facts only; see the
@@ -179,8 +184,10 @@ small shapes. They do not qualify the Clef model.
 The Neural Engine boundary kernels are `AneTileHandoff` (padded FP16 rows
 and channel-first tiles) and `AneTileMerge` (both per-token scales plus the
 GPU share); `MppF16Gemm` and `SplitMppF16Gemm` are the Metal 4 projection
-pair. `Array::to_bytes_ready` waits for one row-contiguous array only and
-leaves later work on its stream running.
+pair. `fusions::mpp_matmul_supported` evaluates one 64 x 64 BF16 MPP product
+and caches whether this process can load those Metal 4 kernels. Qualification
+tests skip when the probe is false. `Array::to_bytes_ready` waits for one
+row-contiguous array only and leaves later work on its stream running.
 
 `InterleavedQkNormRope` adapts the mflux Qwen-Image attention prologue:
 per-head RMSNorm, interleaved-pair RoPE from FP32 tables and the

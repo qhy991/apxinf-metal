@@ -116,6 +116,9 @@ budget. Requests beyond these limits fail with an explicit DSpark error.
 Only greedy sampling without penalties/log-probability is currently implemented
 by the native backend. Unsupported sampling requests fail explicitly. DSpark is
 an explicit selection with a separately pinned drafter; it is never the default.
+On the paravirtual guest GPU, verification uses the ordinary batched projection.
+The M1-preserving projection changed greedy tokens relative to the DSpark target
+on that device. Other Metal devices keep the M1-preserving projection.
 
 Ordinary compiled BF16 generation uses device greedy IDs and one-step async
 lookahead. `APXINF_MLX_SYNC_DECODE=1` selects the synchronous fallback; public

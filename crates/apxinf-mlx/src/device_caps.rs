@@ -9,6 +9,8 @@ pub struct MetalDeviceCaps {
     /// Metal device name, such as `Apple M4`.
     pub device_name: String,
     /// The string MLX's own Metal dispatch reads, such as `applegpu_g16g`.
+    /// A paravirtual macOS guest reports the Metal architecture name instead,
+    /// for example `air64_v27` on `Apple Paravirtual device`.
     /// `MLX_METAL_GPU_ARCH` overrides it for MLX and therefore here.
     pub architecture: String,
     /// The two digits before the final letter (13 on M1, 16 on M4).
@@ -17,6 +19,9 @@ pub struct MetalDeviceCaps {
     /// not a product tier (an M1 Pro reports `s`, an M4 `g`).
     pub device_class: Option<char>,
 }
+
+/// Metal's device name inside a macOS guest under Apple's paravirtual GPU.
+pub const PARAVIRTUAL_DEVICE_NAME: &str = "Apple Paravirtual device";
 
 impl MetalDeviceCaps {
     /// Parses `applegpu_g<NN><letter>` as MLX does. Any other string leaves
@@ -39,6 +44,13 @@ impl MetalDeviceCaps {
             generation: parsed.map(|(generation, _)| generation),
             device_class: parsed.map(|(_, class)| class),
         }
+    }
+
+    /// True when Metal exposes the guest paravirtual GPU rather than a
+    /// physical Apple GPU. Architecture-qualified kernels stay on their
+    /// measured `applegpu_g*` defaults; this name is not a chip generation.
+    pub fn is_paravirtual(&self) -> bool {
+        self.device_name == PARAVIRTUAL_DEVICE_NAME
     }
 }
 
@@ -71,8 +83,18 @@ mod tests {
             "applegpu_g13sx",
             "applegpu_g013s",
             "nvidia_sm89",
+            "air64_v27",
         ] {
             assert_eq!(parse(architecture), (None, None), "{architecture:?}");
         }
+    }
+
+    #[test]
+    fn paravirtual_device_name_is_not_a_chip_generation() {
+        let caps = MetalDeviceCaps::new(PARAVIRTUAL_DEVICE_NAME.into(), "air64_v27".into());
+        assert!(caps.is_paravirtual());
+        assert_eq!((caps.generation, caps.device_class), (None, None));
+        let m4 = MetalDeviceCaps::new("Apple M4".into(), "applegpu_g16g".into());
+        assert!(!m4.is_paravirtual());
     }
 }

@@ -2,6 +2,26 @@
 //! Adapted from EngineTailor (MIT); see NOTICE.
 use crate::{Array, MetalKernel, MlxDType, Stream, TemplateArg};
 use apxinf_core::{Error, Result};
+use std::sync::OnceLock;
+
+/// Whether this process can load and run the Metal 4 MPP `matmul2d` kernels.
+///
+/// The probe evaluates one 64 x 64 BF16 product. A GPU that rejects the
+/// pipeline, including the paravirtual guest device, returns false and keeps
+/// the caller on a non-MPP path. The result is cached for the process.
+pub fn matmul_supported(stream: &Stream) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| probe(stream).unwrap_or(false))
+}
+
+fn probe(stream: &Stream) -> Result<bool> {
+    let gemm = MppBf16GemmNt::new(stream)?;
+    let a = Array::zeros(stream, &[1, 64, 64], MlxDType::BF16)?;
+    let w = Array::zeros(stream, &[64, 64], MlxDType::BF16)?;
+    let out = gemm.call(&a, &w)?;
+    stream.eval(&[out])?;
+    Ok(true)
+}
 
 /// BF16 `[1, M, K] x [N, K]^T -> [1, M, N]` with FP32 accumulation in
 /// 64 x 64 x 64 `matmul2d` tiles, rounded once to BF16. M, N and K must be

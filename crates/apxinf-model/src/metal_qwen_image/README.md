@@ -36,6 +36,10 @@ the MPP selection described below. `model_variant=reference` skips both and
 uses MLX quantized matmul for all Q4 projections. It changes neither
 checkpoint interpretation nor the schedule, text encoder, compilation or VAE.
 Select it from the CLI with `generate-image --model-variant reference`.
+On a macOS guest whose Metal device is `Apple Paravirtual device`,
+`air64_v27` stays outside that measured set, so `auto` keeps quantized
+matmul. On a guest with 10 GiB RAM, the default 1024 x 1024 request wrote
+an image.
 
 - `weights.rs` checks every DiT and VAE decoder key, dtype and shape at load.
   For the text encoder it checks every tensor header at load and reads one
