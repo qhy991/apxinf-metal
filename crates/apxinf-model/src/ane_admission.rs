@@ -373,16 +373,21 @@ impl<'a> Admission<'a> {
                     .usage
                     .as_ref()
                     .ok_or(Error::Contract("Core ML runtime placement is unknown"))?;
+                let preferred = usage.preferred.as_ref().map(|device| device.kind.clone());
+                let supported: Vec<ComputeDeviceKind> = usage
+                    .supported
+                    .iter()
+                    .map(|device| device.kind.clone())
+                    .collect();
+                let ane_preferred = preferred == Some(ComputeDeviceKind::NeuralEngine);
+                let ane_supported = supported.contains(&ComputeDeviceKind::NeuralEngine);
                 check(
-                    usage
-                        .preferred
-                        .as_ref()
-                        .is_some_and(|device| device.kind == ComputeDeviceKind::NeuralEngine)
-                        && usage
-                            .supported
-                            .iter()
-                            .any(|device| device.kind == ComputeDeviceKind::NeuralEngine),
-                    "runtime operation is not ANE-preferred and supported",
+                    ane_preferred && ane_supported,
+                    &format!(
+                        "runtime operation {} (compiled {}) at path {:?} is not ANE-preferred \
+                         and supported; the plan prefers {:?} and supports {:?}",
+                        source.r#type, compiled.operator, compiled.path, preferred, supported
+                    ),
                 )?;
             }
         }
@@ -574,6 +579,12 @@ mod tests {
                 }),
                 "{error}"
             );
+            if !unknown {
+                assert!(
+                    error.contains("reduce_max") && error.contains("Cpu"),
+                    "the refusal must name the operation and the placement it chose: {error}"
+                );
+            }
         }
     }
 
