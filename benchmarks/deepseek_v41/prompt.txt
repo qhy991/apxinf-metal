@@ -1,0 +1,8 @@
+Draw an original pelican riding a bicycle. Use plain SVG shapes and colors.
+Show a long beak, a throat pouch, a body, wings, and feet on the pedals.
+Show two bicycle wheels, a connected frame, a saddle, handlebars, and pedals.
+Place the pelican on the saddle with a wing reaching the handlebars.
+Use an SVG root with xmlns="http://www.w3.org/2000/svg" and viewBox="0 0 640 480".
+Add a direct <title> child with the exact text Pelican Riding a Bicycle.
+Keep the SVG self-contained. Do not use scripts, links, images, styles, or external assets.
+Return only compact SVG. Use as few paths as practical. No comments or Markdown.
