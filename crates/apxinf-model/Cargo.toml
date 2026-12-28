@@ -128,6 +128,10 @@ name = "cosmos_policy_bench"
 required-features = ["cuda"]
 
 [[example]]
+name = "muse_glimmer_greedy"
+required-features = ["mlx"]
+
+[[example]]
 name = "clef_decision_index"
 required-features = ["mlx"]
 
