@@ -258,7 +258,10 @@ version = "0.1.0"
 dependencies = [
  "apxinf-core",
  "apxinf-io",
+ "crc32fast",
+ "libc",
  "memmap2",
+ "rayon",
  "tempfile",
 ]
 
